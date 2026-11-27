@@ -1,0 +1,20 @@
+[package]
+name = "micro-reader-formats"
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+publish = false
+repository = "https://github.com/bugraoezdemir/micro-reader"
+description = "micro-reader's file-format parsers in pure Rust, for micro-reader and micro-glancer: file structure and pixel byte ranges, without reading pixels"
+
+[lib]
+name = "micro_reader_formats"
+
+[features]
+default = ["dicom"]
+dicom = ["dep:miniz_oxide"]
+
+[dependencies]
+# DICOM's Deflated Explicit VR Little Endian transfer syntax (raw deflate); pure
+# Rust, MIT / Zlib / Apache-2.0, already in micro-reader-codecs
+miniz_oxide = { version = "0.8", optional = true }

@@ -442,8 +442,16 @@ name = "micro-reader-core"
 version = "0.0.1"
 dependencies = [
  "micro-reader-codecs",
+ "micro-reader-formats",
  "pyo3",
  "rayon",
+]
+
+[[package]]
+name = "micro-reader-formats"
+version = "0.0.1"
+dependencies = [
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]

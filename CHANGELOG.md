@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- **micro-reader-core: a DICOM parser** (Workplan WP18, DCM3). It is the first module of
+  the new Rust crate `micro-reader-formats` (`formats/`): micro-reader's format parsers
+  in pure Rust, one module per format, shared with micro-glancer (decision MR-12).
+  In Python it is `micro_reader_core.DicomFile`.
+  - **What it reads:** a file's structure, without reading pixels. That covers every
+    transfer syntax's element encoding (implicit and explicit VR little endian,
+    explicit VR big endian, and deflated data sets), sequences of any depth with
+    defined or undefined length, and encapsulated pixel data.
+  - **Frames:** it gives each frame's byte ranges for read plans, from the Extended
+    Offset Table, the Basic Offset Table, or the fragments themselves.
+  - **Values:** Python receives only the elements it asks for, as plain values.
+  - **Identifying attributes:** the attributes the DICOM basic de-identification
+    profile lists (PS3.15 E.1-1, less what its Retain UIDs Option keeps) are refused
+    and left out of `elements()`. This is decision DCM-8.
+  - **Tables:** the data dictionary, the UID registry and the de-identification
+    table are generated from the 2026e edition of the standard.
+  - **Checked against pydicom:** on all 839 sample files, 837 match pydicom exactly,
+    in structure, raw element bytes, converted values and frame bytes. The other two
+    are rejected on purpose: one has a stray byte before its first element, and in
+    the other a value is cut short inside a nested sequence. The parser names the
+    place.
+  - **Speed:** the 839 files parse in 0.6 s, against pydicom's 1.9 s for a lazy
+    read. A whole-slide base level with 8,004 tiles is indexed in 30 ms.
+  - **Not readable yet:** DICOM images are not yet readable through `micro_reader.open`;
+    that is DCM4.
+
 ## 0.5.1 (2026-11-27)
 
 Requires the same micro-reader-core (`>=0.0.1,<0.1`) and micro-reader-codecs (`>=0.0.4,<0.1`)

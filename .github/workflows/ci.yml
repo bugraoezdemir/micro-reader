@@ -33,6 +33,19 @@ jobs:
     with:
       crate: core
 
+  formats:
+    # the format parsers (formats/, micro-reader-formats; DICOM first, DCM3) are pure Rust: unit tests
+    # and clippy run here; micro-reader-core builds the crate into the Python module
+    name: format parsers (cargo test, clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: unit tests and clippy
+        working-directory: formats
+        run: |
+          cargo test --locked
+          cargo clippy --all-targets --locked -- -D warnings
+
   licences:
     name: licence notices current
     runs-on: ubuntu-latest

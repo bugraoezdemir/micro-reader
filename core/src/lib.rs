@@ -9,6 +9,7 @@
 //! with bit for bit.
 
 mod cache;
+mod dicom_py;
 mod engine;
 mod files;
 
@@ -181,5 +182,6 @@ fn micro_reader_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PIECE_COLUMNS", columns.to_vec())?;
     m.add_class::<Codec>()?;
     m.add_class::<Engine>()?;
+    dicom_py::register(m)?;
     Ok(())
 }
