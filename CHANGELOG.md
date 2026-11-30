@@ -1,9 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.5.2 (2026-11-30)
+
+Requires micro-reader-codecs `>=0.0.6,<0.1` (was `>=0.0.4`) and the same micro-reader-core
+(`>=0.0.1,<0.1`). Released with micro-reader-codecs 0.0.6 and micro-reader-core 0.0.2.
 
 ### Fixed
 
+- micro-reader-codecs 0.0.5 could not be imported on 64-bit ARM Linux (aarch64: ARM servers,
+  Docker and Linux VMs on Apple silicon): `undefined symbol: jpeg_destroy_decompress`.
+  micro-reader then fell back to its reference decoders without saying so, which are slower
+  and, where imagecodecs is not installed, not there for every codec. The codecs' build named
+  libjpeg-turbo before the C shim that calls it, and the GNU linker of that platform resolves
+  static libraries in that order; the other platforms' linkers do not, so their wheels were
+  whole. micro-reader-codecs 0.0.6 links them in the right order, and CI now installs and
+  imports every wheel on its own platform before it can be published. micro-reader-core 0.0.2
+  is the same code as 0.0.1, rebuilt with the codecs it links (its 0.0.1 wheels were whole).
 - An OME companion's image without a `Name` is named after the companion without its whole
   suffix: `set.companion.ome` gives `set`, not `set.companion`. The same holds for the
   file's collection root (`File.collection.name`). ome_zarr_pyramid's `file_stem` follows
