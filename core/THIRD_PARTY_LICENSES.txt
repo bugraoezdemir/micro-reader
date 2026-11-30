@@ -233,7 +233,7 @@ lz4_flex 0.14.0
   source: https://github.com/pseitz/lz4_flex
   LICENSE: licence text [25]
 
-micro-reader-codecs 0.0.5
+micro-reader-codecs 0.0.6
   licence: MIT
   source: https://github.com/bugraoezdemir/micro-reader
   LICENSE: licence text [26]
