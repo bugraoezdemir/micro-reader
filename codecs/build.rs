@@ -70,7 +70,6 @@ fn libjpeg_turbo() {
     for dir in [build.join("Release"), build.clone()] {     // multi-config generators: Release/
         println!("cargo:rustc-link-search=native={}", dir.display());
     }
-    println!("cargo:rustc-link-lib=static={}", if msvc { "jpeg-static" } else { "jpeg" });
     if !simd_built(&build) {
         let text = "libjpeg-turbo was built without SIMD (no NASM?): JPEG decodes \
                     several times slower";
@@ -87,6 +86,10 @@ fn libjpeg_turbo() {
         .warnings(false)
         .opt_level(2)
         .compile("mr_jpeg_shim");
+    // libjpeg AFTER the shim that calls it: GNU ld (aarch64 Linux; x86_64 links with rust-lld) resolves static
+    // libraries in command-line order, so naming libjpeg first left the shim's jpeg_* calls undefined and the
+    // module failed to import (the 0.0.5 aarch64 wheel). LLD, MSVC and Apple ld accept either order.
+    println!("cargo:rustc-link-lib=static={}", if msvc { "jpeg-static" } else { "jpeg" });
 }
 
 /// Whether libjpeg-turbo built its SIMD extensions: object files under build/simd
