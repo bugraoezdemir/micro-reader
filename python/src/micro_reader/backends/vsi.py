@@ -49,12 +49,14 @@ import warnings
 
 import numpy as np
 
+from .. import _routes
 from .. import _parts
 from .._base import File, Image
 from .._errors import CompositeWarning, CorruptFileError, UnsupportedFormatError
 from .._metadata import Channel, Metadata, color_hex, quantity
 from . import _ets
 from ._vsi_tree import read_tree
+from . import _rules
 
 NAME = "vsi"
 #: the first volume header right after the TIFF header: size 24, magic "IS"
@@ -238,51 +240,67 @@ class _VsiImage(Image):
         return out, read
 
     def _read_metadata(self):
-        volume = self._volume
-        if volume is None:
+        facts = self._facts()
+        if facts is None:
             return None
-        props = volume.props
         sizes = {}
-        scale = props.child(FRAME_SCALE) if props else None
-        unit = props.child(FRAME_UNIT) if props else None
-        if scale is not None and isinstance(scale.value, list) and len(scale.value) == 2:
-            for axis, v in zip("xy", scale.value):
-                q = _length(v, unit.value if unit else None)
+        scale, unit = facts["scale"], facts["unit"]
+        if isinstance(scale, list) and len(scale) == 2:
+            for axis, v in zip("xy", scale):
+                q = _length(v, unit)
                 if q:
                     sizes[axis] = q
-        if "z" in volume.steps and self.shape[2] > 1:
-            q = _length(*volume.steps["z"])
+        steps = facts["steps"]
+        if "z" in steps and self.shape[2] > 1:
+            q = _length(*steps["z"])
             if q:
                 sizes["z"] = q
-        if "t" in volume.steps and self.shape[0] > 1:
-            value, unit_text = volume.steps["t"]
+        if "t" in steps and self.shape[0] > 1:
+            value, unit_text = steps["t"]
             kind, factor = _unit(unit_text)
             if kind == "second" and value:
                 sizes["t"] = quantity(abs(float(value)) * factor, "second")
         channels = []
-        for c in range(self.shape[1]):
-            node = volume.channels.get(c)
-            if self.shape[1] == 1 and props is not None and props.child(CHANNEL_NAME) is not None \
-                    and (node is None or node.child(CHANNEL_NAME) is None):
-                node = props                                   # a single channel: the stack's
-            name = node.child(CHANNEL_NAME).value if node is not None and \
-                node.child(CHANNEL_NAME) is not None else None
-            wave = node.path(CHANNEL_WAVELENGTH, VALUE) if node is not None else None
-            color = None
-            if node is not None and node is not props:
-                display = node.child(DISPLAY_COLOR)
-                lut = node.path(DISPLAY_LUT, VALUE)
-                for source in (display, lut):
-                    if source is not None and isinstance(source.value, list) and source.value:
-                        color = color_hex(source.value[-1])
-                        break
+        for name, wave, color in facts["channels"]:
             channels.append(Channel(                # the image's name on a channel says nothing
                 name=None if not name or name == getattr(self, "_own_name", None) else name,
-                color=color,
-                emission_wavelength=quantity(wave.value, "nanometer")
-                if wave is not None and isinstance(wave.value, (int, float)) and wave.value > 0
-                else None))
+                color=color_hex(color) if color is not None else None,
+                emission_wavelength=quantity(wave, "nanometer")
+                if isinstance(wave, (int, float)) and wave > 0 else None))
         return Metadata(pixel_sizes={a: q for a, q in sizes.items() if q}, channels=tuple(channels))
+
+    def _facts(self):
+        """What the metadata reads of the image's volume (the Rust route: ``VsiModel``'s)."""
+        return None if self._volume is None else _volume_facts(self._volume, self.shape[1])
+
+
+def _volume_facts(volume, n_c: int) -> dict:
+    """{"scale", "unit", "steps" {dimension: (value, unit)}, "channels" [(name, emission
+    wavelength, colour)]} of a volume (``VsiModel`` gives the same)."""
+    props = volume.props
+    scale = props.child(FRAME_SCALE) if props else None
+    unit = props.child(FRAME_UNIT) if props else None
+    channels = []
+    for c in range(n_c):
+        node = volume.channels.get(c)
+        if (n_c == 1 and props is not None and props.child(CHANNEL_NAME) is not None
+                and (node is None or node.child(CHANNEL_NAME) is None)):
+            node = props                                   # a single channel: the stack's
+        named = node is not None and node.child(CHANNEL_NAME) is not None
+        name = node.child(CHANNEL_NAME).value if named else None
+        wave = node.path(CHANNEL_WAVELENGTH, VALUE) if node is not None else None
+        color = None
+        if node is not None and node is not props:
+            display = node.child(DISPLAY_COLOR)
+            lut = node.path(DISPLAY_LUT, VALUE)
+            for source in (display, lut):
+                if source is not None and isinstance(source.value, list) and source.value:
+                    color = source.value[-1]
+                    break
+        channels.append((name, wave.value if wave is not None else None, color))
+    return {"scale": scale.value if scale is not None else None,
+            "unit": unit.value if unit else None,
+            "steps": dict(volume.steps), "channels": channels}
 
 
 class _VsiFile(File):
@@ -303,6 +321,16 @@ def _halved(n: int, level: int) -> int:
     """A level's size: level 0's halved *level* times, rounded up (as
     Bio-Formats; the ETS tile grid covers that many pixels)."""
     return -(-n // (1 << level))
+
+
+def _rust():
+    """The Rust route (``MICRO_READER_VSI=rust``, the default since the speed session,
+    decision MR-16): ``_vsi_rust`` when micro-reader-core has the model, else None."""
+    if _routes.rust("VSI"):
+        from . import _vsi_rust
+        if _vsi_rust.available():
+            return _vsi_rust
+    return None
 
 
 def _pyramid(position, name, ets, size, slots, extents, volume, fill) -> _VsiImage:
@@ -334,12 +362,14 @@ def _extents(ets, slots: dict, where: str) -> dict:
 
 # -- the backend protocol ------------------------------------------------------------------
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     if head[:4] == b"II*\x00" and head[8:12] == TREE_MAGIC:
         return True
     return head[:4] == b"SIS\x00" and len(head) >= 8 and head[4:8] == b"\x40\x00\x00\x00"
 
 
+@_rules.rule
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test (reads nothing): a file two folders below
     a ``_<name>_`` folder may be a part (*folder*: the file's, absolute)."""
@@ -347,6 +377,7 @@ def may_own(folder: str, name: str, folders) -> bool:
     return len(base) > 2 and base.startswith("_") and base.endswith("_")
 
 
+@_rules.rule
 def owner(path: str, head):
     """The parts of a VSI (docs/COMPOSITE.md): its ``_<name>_`` folder, the
     ``stack<N>`` folders and the files in them open ``<name>.vsi``.  A
@@ -373,6 +404,9 @@ def owner(path: str, head):
 
 
 def open(path: str, tiles: str = "separate", resolutions: str = "base") -> _VsiFile:  # noqa: A001 - backend protocol
+    rust = _rust()
+    if rust is not None:
+        return rust.open_file(path)
     head = _parts.read_head(path)
     if head[:3] == b"SIS":
         return _open_bare_ets(path)

@@ -241,6 +241,95 @@ pub fn zlib(input: &[u8], output: &mut [u8]) -> Result<usize, String> {
         .map_err(|e| format!("zlib: {e:?}"))
 }
 
+/// An LZMA stream (TIFF compression 34925) -> `output`, as Python's
+/// `lzma.decompress` reads one: an .xz container (several streams concatenated) or the
+/// older LZMA-alone format, by its first bytes. Returns the bytes written: all of them
+/// that fit (a segment that decodes short leaves the rest of `output` as it was).
+pub fn lzma(input: &[u8], output: &mut [u8]) -> Result<usize, String> {
+    let mut data = Vec::with_capacity(output.len());
+    if input.starts_with(b"\xfd7zXZ\x00") {
+        // .xz: streams one after another (padding of zeros between them allowed)
+        let mut rest = input;
+        while !rest.is_empty() {
+            let start = rest.iter().position(|&b| b != 0).unwrap_or(rest.len());
+            rest = &rest[start..];
+            if rest.is_empty() {
+                break;
+            }
+            let mut r = std::io::Cursor::new(rest);
+            lzma_rs::xz_decompress(&mut r, &mut data).map_err(|e| format!("lzma: {e}"))?;
+            rest = &rest[r.position() as usize..];
+        }
+    } else {
+        lzma_rs::lzma_decompress(&mut std::io::BufReader::new(input), &mut data).map_err(|e| format!("lzma: {e}"))?;
+    }
+    let n = data.len().min(output.len());
+    output[..n].copy_from_slice(&data[..n]);
+    Ok(n)
+}
+
+/// `zlib` into a buffer that grows: the whole stream, however much it decodes to (for a
+/// message naming the size when a stream does not fit; `zlib` is the fast path).
+pub fn zlib_to_vec(input: &[u8]) -> Result<Vec<u8>, String> {
+    miniz_oxide::inflate::decompress_to_vec_zlib(input).map_err(|e| format!("zlib: {:?}", e.status))
+}
+
+/// bzip2 data -> `output`; returns the bytes written. One stream or several
+/// concatenated, as Python's `bz2.decompress` reads them (KLB blocks). Err: the data is
+/// damaged, ends before a stream's end, or holds more than `output`.
+pub fn bzip2(input: &[u8], output: &mut [u8]) -> Result<usize, String> {
+    let (mut consumed, mut done) = (0usize, 0usize);
+    while consumed < input.len() {
+        let mut d = bzip2::Decompress::new(false);
+        loop {
+            let (i, o) = (consumed + d.total_in() as usize, done + d.total_out() as usize);
+            let status = d.decompress(&input[i..], &mut output[o..]).map_err(|e| format!("bzip2: {e}"))?;
+            if status == bzip2::Status::StreamEnd {
+                break;
+            }
+            let (i2, o2) = (consumed + d.total_in() as usize, done + d.total_out() as usize);
+            if (i2, o2) == (i, o) {
+                return Err(if o2 == output.len() {
+                    format!("bzip2: the data decodes to more than {} bytes", output.len())
+                } else {
+                    "bzip2: the data ends before its end-of-stream marker".to_string()
+                });
+            }
+        }
+        consumed += d.total_in() as usize;
+        done += d.total_out() as usize;
+    }
+    Ok(done)
+}
+
+/// `bzip2` into a buffer that grows (`size_hint`: the bytes expected): the whole data,
+/// however much it decodes to.
+pub fn bzip2_to_vec(input: &[u8], size_hint: usize) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; size_hint.max(64)];
+    let (mut consumed, mut done) = (0usize, 0usize);
+    while consumed < input.len() {
+        let mut d = bzip2::Decompress::new(false);
+        loop {
+            let (i, o) = (consumed + d.total_in() as usize, done + d.total_out() as usize);
+            if o == out.len() {
+                out.resize(out.len() * 2, 0);
+            }
+            let status = d.decompress(&input[i..], &mut out[o..]).map_err(|e| format!("bzip2: {e}"))?;
+            if status == bzip2::Status::StreamEnd {
+                break;
+            }
+            let (i2, o2) = (consumed + d.total_in() as usize, done + d.total_out() as usize);
+            if (i2, o2) == (i, o) && o2 < out.len() {
+                return Err("bzip2: the data ends before its end-of-stream marker".to_string());
+            }
+        }
+        consumed += d.total_in() as usize;
+        done += d.total_out() as usize;
+    }
+    out.truncate(done);
+    Ok(out)
+}
+
 /// PackBits (Apple / TIFF run-length) -> `output`; returns the bytes written.
 /// Stops when `output` is full, as TIFF readers do.
 pub fn packbits(input: &[u8], output: &mut [u8]) -> Result<usize, String> {
@@ -377,7 +466,7 @@ fn sycc_planes(comps: &[jpeg2k::ImageComponent], x0: usize, y0: usize)
 /// says so, or (as OpenJPEG and imagecodecs decide) a codestream whose chroma
 /// is subsampled horizontally, e.g. Aperio's TIFF compression 33003 -- are
 /// upsampled and converted to RGB, as imagecodecs does.
-fn j2k_write(image: &jpeg2k::Image, output: &mut [u8], skip: (usize, usize))
+fn j2k_write(image: &jpeg2k::Image, output: &mut [u8], skip: (usize, usize), force_sycc: bool)
     -> Result<(usize, usize, usize, usize, bool), String> {
     let comps = image.components();
     let first = comps.first().ok_or("jpeg 2000: no components")?;
@@ -386,7 +475,7 @@ fn j2k_write(image: &jpeg2k::Image, output: &mut [u8], skip: (usize, usize))
     let differ = comps.iter().any(|c| c.width() as usize != fw || c.height() as usize != fh
                                       || c.precision() as usize != bits || c.is_signed() != signed);
     let sycc = comps.len() == 3
-        && (matches!(image.color_space(), jpeg2k::ColorSpace::SYCC)
+        && (force_sycc || matches!(image.color_space(), jpeg2k::ColorSpace::SYCC)
             || (comps[1].width() as usize) < fw);
     let converted = if sycc {
         match sycc_planes(comps, image.x_offset() as usize, image.y_offset() as usize) {
@@ -454,7 +543,15 @@ fn j2k_write(image: &jpeg2k::Image, output: &mut [u8], skip: (usize, usize))
 /// complement when signed).  Returns (width, height, components, bits, signed).
 pub fn jpeg2k(input: &[u8], output: &mut [u8]) -> Result<(usize, usize, usize, usize, bool), String> {
     let image = jpeg2k::Image::from_bytes(input).map_err(|e| format!("jpeg 2000: {e}"))?;
-    j2k_write(&image, output, (0, 0))
+    j2k_write(&image, output, (0, 0), false)
+}
+
+/// `jpeg2k` for a codestream whose three components are Y, Cb, Cr without a colour
+/// transform, and that says so nowhere itself (DICOM's YBR_FULL and YBR_FULL_422
+/// with JPEG 2000): converted to RGB as OpenJPEG converts sYCC.
+pub fn jpeg2k_ycbcr(input: &[u8], output: &mut [u8]) -> Result<(usize, usize, usize, usize, bool), String> {
+    let image = jpeg2k::Image::from_bytes(input).map_err(|e| format!("jpeg 2000: {e}"))?;
+    j2k_write(&image, output, (0, 0), true)
 }
 
 /// The rectangle x0 <= x < x1, y0 <= y < y1 of a JPEG 2000 codestream or JP2
@@ -473,7 +570,7 @@ pub fn jpeg2k_area(input: &[u8], output: &mut [u8], x0: u32, y0: u32, x1: u32, y
     let params = jpeg2k::DecodeParameters::new().decode_area(Some(area));
     let image = jpeg2k::Image::from_bytes_with(input, params)
         .map_err(|e| format!("jpeg 2000: {e}"))?;
-    j2k_write(&image, output, ((x0 - ax) as usize, (y0 - ay) as usize))
+    j2k_write(&image, output, ((x0 - ax) as usize, (y0 - ay) as usize), false)
 }
 
 /// The argument check of `unpack_bits`, on its own so the Python wrapper can run it
@@ -514,6 +611,141 @@ pub fn unpack_bits(input: &[u8], output: &mut [u8], bits: u32, runlen: usize, it
         }
     }
     Ok(runs * runlen)
+}
+
+/// A BMP's pixel layout (what its header says; micro-reader's raster backend reads it).
+#[derive(Clone, Debug)]
+pub struct BmpParams {
+    /// where the pixels start in the file's bytes
+    pub offset: usize,
+    pub width: usize,
+    pub height: usize,
+    /// bits per pixel: 1, 2, 4, 8 (palette indices), 16, 24 or 32
+    pub bpp: u32,
+    /// 0 none, 1 RLE8, 2 RLE4, 3 / 6 bit fields
+    pub compression: u32,
+    /// rows stored top first (a negative height); else bottom first
+    pub top_down: bool,
+    /// 16 / 32 bits: each sample's bit mask (3, or 4 with alpha)
+    pub masks: Vec<u32>,
+}
+
+impl BmpParams {
+    /// Samples per pixel of the result: 1 (indices), 3 (24 bits) or the masks'.
+    pub fn samples(&self) -> usize {
+        match self.bpp {
+            24 => 3,
+            16 | 32 => self.masks.len(),
+            _ => 1,
+        }
+    }
+}
+
+/// A BMP's pixels (`data`: the whole file) -> `output`, (height, width[, samples]) bytes,
+/// top row first: palette indices (1-8 bits, uncompressed, RLE8 or RLE4; pixels an RLE
+/// stream skips stay 0), R G B (24 bits), or each mask's field scaled to 8 bits when
+/// narrower (16 / 32 bits: `(v * 255 + top / 2) / top`). As micro-reader's Python reader.
+pub fn bmp(data: &[u8], p: &BmpParams, output: &mut [u8]) -> Result<(), String> {
+    let (w, h, s) = (p.width, p.height, p.samples());
+    if output.len() != w * h * s {
+        return Err(format!("BMP: an output of {} bytes for {h} x {w} x {s}", output.len()));
+    }
+    let row_out = w * s;
+    // stored row r (bottom first unless top_down) -> output row
+    let out_row = |r: usize| if p.top_down { r } else { h - 1 - r };
+    if p.compression == 1 || p.compression == 2 {
+        output.fill(0);
+        let src = data.get(p.offset..).unwrap_or(&[]);
+        let (mut x, mut y, mut i) = (0usize, 0usize, 0usize);
+        let n = src.len();
+        let put = |vals: &mut dyn Iterator<Item = u8>, count: usize, x: &mut usize, y: usize, output: &mut [u8]| {
+            if y < h && *x < w {
+                let k = count.min(w - *x);
+                let row = out_row(y) * row_out;
+                for (j, v) in vals.take(k).enumerate() {
+                    output[row + *x + j] = v;
+                }
+            }
+            *x += count;
+        };
+        while i + 1 < n {
+            let (count, value) = (src[i] as usize, src[i + 1]);
+            i += 2;
+            if count > 0 {
+                if p.bpp == 8 {
+                    put(&mut std::iter::repeat_n(value, count), count, &mut x, y, output);
+                } else {
+                    let mut it = (0..count).map(|k| if k % 2 == 0 { value >> 4 } else { value & 15 });
+                    put(&mut it, count, &mut x, y, output);
+                }
+            } else if value == 0 {
+                x = 0;
+                y += 1;
+            } else if value == 1 {
+                break;
+            } else if value == 2 {
+                if i + 1 >= n {
+                    break;
+                }
+                x += src[i] as usize;
+                y += src[i + 1] as usize;
+                i += 2;
+            } else {
+                let count = value as usize;
+                let size = if p.bpp == 8 { count } else { count.div_ceil(2) };
+                if i + size > n {
+                    return Err("BMP RLE data ends early".to_string());
+                }
+                let chunk = &src[i..i + size];
+                if p.bpp == 8 {
+                    put(&mut chunk.iter().copied(), count, &mut x, y, output);
+                } else {
+                    let mut it = (0..count).map(|k| if k % 2 == 0 { chunk[k / 2] >> 4 } else { chunk[k / 2] & 15 });
+                    put(&mut it, count, &mut x, y, output);
+                }
+                i += size + (size & 1);
+            }
+        }
+        return Ok(());
+    }
+    let bpp = p.bpp as usize;
+    let stride = (w * bpp).div_ceil(32) * 4;
+    if data.len() < p.offset + stride * h {
+        return Err("BMP pixel data ends early".to_string());
+    }
+    for r in 0..h {
+        let raw = &data[p.offset + r * stride..p.offset + (r + 1) * stride];
+        let dst = &mut output[out_row(r) * row_out..(out_row(r) + 1) * row_out];
+        match bpp {
+            8 => dst.copy_from_slice(&raw[..w]),
+            1 | 2 | 4 => {
+                unpack_bits(&raw[..(w * bpp).div_ceil(8)], dst, p.bpp, w, 1)?;
+            }
+            24 => {
+                for (d, s3) in dst.as_chunks_mut::<3>().0.iter_mut().zip(raw[..w * 3].as_chunks::<3>().0) {
+                    *d = [s3[2], s3[1], s3[0]];
+                }
+            }
+            16 | 32 => {
+                let item = bpp / 8;
+                for xk in 0..w {
+                    let b = &raw[xk * item..(xk + 1) * item];
+                    let v = if item == 2 { u16::from_le_bytes([b[0], b[1]]) as u32 } else { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) };
+                    for (j, m) in p.masks.iter().enumerate() {
+                        let shift = m.trailing_zeros();
+                        let top = (1u64 << m.count_ones()) - 1;
+                        let mut c = ((v >> shift) as u64) & top;
+                        if top < 255 {
+                            c = (c * 255 + top / 2) / top;
+                        }
+                        dst[xk * s + j] = c as u8;
+                    }
+                }
+            }
+            other => return Err(format!("BMP with {other} bits per pixel")),
+        }
+    }
+    Ok(())
 }
 
 /// The parameters of an EER stream (see `eer`).
@@ -655,4 +887,62 @@ pub fn jpegxr(input: &[u8], output: &mut [u8], bgr: bool) -> Result<JxrInfo, Str
 pub fn zstd_version() -> String {
     let v = ::zstd::zstd_safe::version_number();
     format!("{}.{}.{}", v / 10000, v / 100 % 100, v % 100)
+}
+
+#[cfg(test)]
+mod bzip2_tests {
+    use super::{bzip2, bzip2_to_vec};
+    use std::io::Write;
+
+    fn compressed(data: &[u8]) -> Vec<u8> {
+        let mut e = ::bzip2::write::BzEncoder::new(Vec::new(), ::bzip2::Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn data(n: usize) -> Vec<u8> {
+        (0..n).map(|k| (k * 7 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn one_stream_into_its_size() {
+        let raw = data(100_000);
+        let mut out = vec![0u8; raw.len()];
+        assert_eq!(bzip2(&compressed(&raw), &mut out).unwrap(), raw.len());
+        assert_eq!(out, raw);
+        assert_eq!(bzip2_to_vec(&compressed(&raw), 10).unwrap(), raw);
+    }
+
+    #[test]
+    fn concatenated_streams_as_python_reads_them() {
+        let (a, b) = (data(5000), data(7000));
+        let mut both = compressed(&a);
+        both.extend(compressed(&b));
+        let want: Vec<u8> = a.iter().chain(&b).copied().collect();
+        let mut out = vec![0u8; want.len()];
+        assert_eq!(bzip2(&both, &mut out).unwrap(), want.len());
+        assert_eq!(out, want);
+        assert_eq!(bzip2_to_vec(&both, 0).unwrap(), want);
+    }
+
+    #[test]
+    fn empty_input_is_empty() {
+        assert_eq!(bzip2(&[], &mut []).unwrap(), 0);
+        assert!(bzip2_to_vec(&[], 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn more_than_the_output_or_cut_or_damaged_is_refused() {
+        let raw = data(20_000);
+        let c = compressed(&raw);
+        let mut small = vec![0u8; 1000];
+        assert!(bzip2(&c, &mut small).unwrap_err().contains("more than 1000"));
+        let mut out = vec![0u8; raw.len()];
+        assert!(bzip2(&c[..c.len() / 2], &mut out).unwrap_err().contains("ends before"));
+        assert!(bzip2_to_vec(&c[..c.len() / 2], 0).unwrap_err().contains("ends before"));
+        let mut bad = c.clone();
+        bad[20] ^= 0xff;
+        assert!(bzip2(&bad, &mut out).is_err());
+        assert!(bzip2(b"not bzip2 data", &mut out).is_err());
+    }
 }

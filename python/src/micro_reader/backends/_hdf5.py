@@ -29,6 +29,7 @@ from typing import Optional
 
 import numpy as np
 
+from .. import _routes
 from .. import _codecs, _memory, _pool
 from .._errors import CorruptFileError, MicroReaderError, UnsupportedFormatError
 from .._io import DecodeCache
@@ -71,10 +72,28 @@ SO_PARAMETERS, SO_HEADER, SO_INTEGER, SO_INT_SCALE = 20, 21, 0, 2
 #: (a file with millions of datasets is not walked whole to classify it; the
 #: listing of a file's images walks it whole)
 MAX_VISITED = 2000
+#: the read engine's plan columns (micro_reader_core.PIECE_COLUMNS)
+NCOL_ENGINE = 17
+#: a chunk's last axis this short is planned as the pixels' samples (``_plan_engine``)
+SAMPLE_AXIS_MAX = 64
 #: bytes a decoding stage's output may exceed the decoded chunk by: room for
 #: scaleoffset's header (a full-precision chunk is header + values) and
 #: Fletcher-32 checksums; a stage claiming more is damage
 STAGE_SLACK = 64
+
+
+def rust_rules():
+    """micro-reader-core on the HDF5 Rust route (``MICRO_READER_HDF5=rust``): the layout
+    test, the sniffs and the Imaris / Luxendo owner rules in Rust (Workplan MR5 / MR19 /
+    MR56, no h5py), else None."""
+    from .. import _routes
+    if not _routes.rust("HDF5"):
+        return None
+    try:
+        import micro_reader_core as core
+    except ImportError:
+        return None
+    return core if hasattr(core, "hdf5_sniff") else None
 
 
 def is_hdf5(head: bytes) -> bool:
@@ -83,7 +102,13 @@ def is_hdf5(head: bytes) -> bool:
 
 
 def h5py_module(what: str = "reading HDF5 files"):
-    """h5py, or the error naming the extra to install."""
+    """h5py, or the error naming the extra to install.  With ``MICRO_READER_HDF5=rust``
+    the stand-in on the Rust parser (``_h5_rust``, Workplan MR5), which gives the same
+    names (File, Group, Dataset, the link classes; h5py's own classes count as its)."""
+    if _routes.rust("HDF5"):
+        from . import _h5_rust
+        if _h5_rust.available():
+            return _h5_rust
     try:
         import h5py
     except ImportError as exc:
@@ -122,7 +147,11 @@ TIMEPOINT = re.compile(r"^t\d{5,}$")
 def kind(path: str) -> Optional[str]:
     """"ims", "bdv", "ilastik-project", "ilastik", "luxendo", "fiji-hdf5", or
     None (an HDF5 file of another layout, or h5py missing / the file
-    unreadable).  Cached per file (path, size, modification time)."""
+    unreadable).  Cached per file (path, size, modification time); on the Rust route
+    worked out and cached in Rust."""
+    core = rust_rules()
+    if core is not None:
+        return core.hdf5_kind(path)
     try:
         st = os.stat(path)
     except OSError:
@@ -132,10 +161,10 @@ def kind(path: str) -> Optional[str]:
         if key in _kinds:
             return _kinds[key]
     try:
-        import h5py
+        h5py = h5py_module()
         with h5py.File(path, "r") as h5:
             found = classify(h5)
-    except (ImportError, OSError, CorruptFileError):
+    except (ImportError, OSError, MicroReaderError):
         # not readable here: the ``ims`` backend, which takes every HDF5 file
         # the others do not, opens it and raises the typed error
         found = None
@@ -151,7 +180,7 @@ def classify(h5) -> Optional[str]:
     unexpected kind (a dataset where a layout has a group) or a broken link
     only means "not this layout"; the file failing to read raises
     CorruptFileError."""
-    import h5py
+    h5py = h5py_module()
     try:
         names = set(h5.keys())
         imaris = _member(h5, "DataSet", h5py.Group)
@@ -209,7 +238,7 @@ def axistags_datasets(h5, limit: Optional[int] = None, cap: Optional[int] = None
 
 
 def _datasets_with(h5, attribute: str, limit: Optional[int], cap: Optional[int]) -> list:
-    import h5py
+    h5py = h5py_module()
     found, seen = [], [0]
 
     def visit(name, obj):
@@ -227,7 +256,7 @@ def _datasets_with(h5, attribute: str, limit: Optional[int], cap: Optional[int])
 
 def datasets(h5, limit: int = 20) -> list:
     """'name shape dtype' of the first datasets of a file, for error messages."""
-    import h5py
+    h5py = h5py_module()
     out = []
 
     def visit(name, obj):
@@ -490,8 +519,11 @@ class Layout:
         threshold = (NATIVE_MIN_CHUNK_SCALEOFFSET if FILTER_SCALEOFFSET in self.filters
                      else NATIVE_MIN_CHUNK_LZF if FILTER_LZF in self.filters
                      else NATIVE_MIN_CHUNK)
+        # on the Rust route (MICRO_READER_HDF5=rust) the read engine decodes chunks of any
+        # size without the GIL: every chunk it can decode is decoded here
         self.prefer_native = self.native and (
-            any(f not in H5PY_FILTERS for f in self.filters) or self.chunk_nbytes >= threshold)
+            any(f not in H5PY_FILTERS for f in self.filters) or self.chunk_nbytes >= threshold
+            or _routes.rust("HDF5"))
         self.n_chunks = int(np.prod([-(-n // c) for n, c in zip(self.shape, self.chunks)])) \
             if self.chunks else 0
         self._ds = ds
@@ -749,8 +781,111 @@ class ChunkReader:
                 return self._refused(key, layout, slices, dest, data)
             dest[...] = data.view(view) if view is not None else data
             return dest.size
+        if self._plan_engine(layout, slices, dest, jobs, located):
+            return 0
         self._plan_chunks(key, layout, slices, dest, jobs, located)
         return 0
+
+    #: the key of a job holding the engine's plan rows of a whole read (``_plan_engine``)
+    ENGINE_ROWS = ("engine rows",)
+
+    def _plan_engine(self, layout: Layout, slices: tuple, dest: np.ndarray, jobs: list,
+                     located: Optional[dict]) -> bool:
+        """On the Rust route (``MICRO_READER_HDF5=rust``): every chunk *slices* covers --
+        compressed or not -- planned for the read engine at once, in numpy (one engine
+        row per leading index of each chunk's part; chunks never written take the fill
+        value at once). A Python job per chunk cost 45 us each: a BigDataViewer file of
+        32 x 32 chunks read 6x slower than h5py's C path (2026-11-29). False when the
+        engine cannot take the read (``_engine_takes``), and the chunks are planned one
+        by one (``_plan_chunks``)."""
+        if not _routes.rust("HDF5") or len(layout.chunks) < 2 \
+                or not self._engine_takes(layout, dest):
+            return False
+        from .. import _engine
+        if _engine.engine() is None:
+            return False
+        origins = self._origins(layout, slices)
+        if located is None:
+            located = layout.locate(origins)
+        if not layout.native:
+            return False
+        d = len(layout.chunks)
+        chunks = np.array(layout.chunks, np.int64)
+        starts = np.array([s.start for s in slices], np.int64)
+        stops = np.array([s.stop for s in slices], np.int64)
+        where = [located.get(origin) for origin in origins]
+        for origin, w in zip(origins, where):
+            if w is None:                       # never written: the fill value
+                lo = [max(s.start, o) for s, o in zip(slices, origin)]
+                hi = [min(s.stop, o + c) for s, o, c in zip(slices, origin, layout.chunks)]
+                dest[tuple(slice(a - s.start, b - s.start) for a, b, s in zip(lo, hi, slices))] = layout.fill
+        present = np.array([w is not None for w in where], bool)
+        if not present.any():
+            return True
+        o = np.array(origins, np.int64).reshape(-1, d)[present]
+        stored = np.array([w for w in where if w is not None], np.int64).reshape(-1, 3)   # offset, size, mask
+        lo, hi = np.maximum(starts, o), np.minimum(stops, o + chunks)
+        a, b = lo - o, hi - o                       # each part, in its chunk
+        strides = np.array(dest.strides, np.int64)
+        address = dest.__array_interface__["data"][0] + ((lo - starts) * strides).sum(axis=1)
+        # trailing axes read whole, one chunk across, fold into the axis before them: a
+        # chunk's rows of one value each (channels last) become long rows -- fewer engine
+        # rows, the same bytes (a chunk is C-ordered, so its segment does not change)
+        extent = list(stops - starts)
+        chunks, strides = list(chunks), list(strides)
+        while len(chunks) > 2:
+            c = chunks[-1]
+            if extent[-1] != c or strides[-2] != strides[-1] * c or not (
+                    np.all(a[:, -1] == 0) and np.all(b[:, -1] == c)):
+                break
+            a = np.concatenate([a[:, :-2], a[:, -2:-1] * c], axis=1)
+            b = np.concatenate([b[:, :-2], b[:, -2:-1] * c], axis=1)
+            chunks = chunks[:-2] + [chunks[-2] * c]
+            strides = strides[:-2] + [strides[-1]]
+            extent = extent[:-2] + [extent[-2] * extent[-1]]
+        chunks, strides = np.array(chunks, np.int64), np.array(strides, np.int64)
+        # a short last axis read in part (channels last, one of them read) is the pixels'
+        # samples: an engine row is then a row of pixels taking those samples -- not one
+        # row per value (an ilastik export of (1, 33, 33, 33, 2) chunks made millions)
+        samples, s0, s1, sample_stride = 1, np.zeros(len(o), np.int64), np.ones(len(o), np.int64), strides[-1]
+        if len(chunks) >= 3 and chunks[-1] <= SAMPLE_AXIS_MAX:
+            samples, s0, s1, sample_stride = int(chunks[-1]), a[:, -1], b[:, -1], strides[-1]
+            chunks, strides, a, b = chunks[:-1], strides[:-1], a[:, :-1], b[:, :-1]
+        d = len(chunks)
+        counts = b - a
+        lead = d - 2
+        seg_rows = int(np.prod(chunks[:-1]))
+        # one engine row per leading index of each chunk's part, all made at once: a chunk
+        # whose rows are short (channels last: one value per row) has thousands of them
+        per = np.prod(counts[:, :lead], axis=1) if lead else np.ones(len(o), np.int64)
+        idx = np.repeat(np.arange(len(o)), per)                 # the chunk of each row
+        first = np.repeat(np.cumsum(per) - per, per)
+        k = np.arange(len(idx), dtype=np.int64) - first         # its place in its chunk's part
+        jj = np.zeros((len(idx), max(lead, 0)), np.int64)
+        for dim in range(lead - 1, -1, -1):                     # the part's leading index (C order)
+            n = counts[idx, dim]
+            jj[:, dim] = k % n
+            k //= n
+        if lead:
+            chunk_strides = np.array([int(np.prod(chunks[dim + 1:-2])) for dim in range(lead)], np.int64)
+            flat = ((a[idx, :lead] + jj) * chunk_strides).sum(axis=1)
+        else:
+            flat = np.zeros(len(idx), np.int64)
+        r0 = flat * chunks[-2] + a[idx, -2]
+        rows = np.zeros((len(idx), NCOL_ENGINE), np.int64)
+        rows[:, 1:3] = stored[idx, :2]
+        rows[:, 3] = stored[idx, 2]                 # the filter mask: a codec id at run()
+        rows[:, 4] = -1
+        rows[:, 5], rows[:, 6] = seg_rows, chunks[-1]
+        rows[:, 7], rows[:, 8] = r0, r0 + counts[idx, -2]
+        rows[:, 9], rows[:, 10] = a[idx, -1], b[idx, -1]
+        rows[:, 11], rows[:, 12] = s0[idx], s1[idx]
+        rows[:, 13] = address[idx] + ((jj * strides[:lead]).sum(axis=1) if lead else 0)
+        rows[:, 14], rows[:, 15] = strides[-2], strides[-1]
+        rows[:, 16] = sample_stride if samples > 1 else layout.dtype.itemsize
+        if len(rows):
+            jobs.append((self.ENGINE_ROWS, layout, (rows, o[idx], samples), dest, None))
+        return True
 
     @staticmethod
     def _origins(layout: Layout, slices: tuple) -> list:
@@ -957,8 +1092,145 @@ class ChunkReader:
 
     def run(self, jobs: list) -> int:
         """Decode the planned chunks (cached ones are copied at once) on the
-        decode pool.  -> pixels decoded."""
-        return _pool.run(self._tasks(self._batched(jobs)))
+        decode pool -- on the Rust route (``MICRO_READER_HDF5=rust``) the chunks the
+        read engine decodes go to it in one call (``_engine_jobs``).  -> pixels decoded."""
+        read, jobs = self._engine_jobs(jobs)
+        return read + _pool.run(self._tasks(self._batched(jobs)))
+
+    def _engine_jobs(self, jobs: list):
+        """(pixels decoded, the jobs left) after the read engine took the chunk jobs it
+        decodes: the filters of ``hdf5_filters.rs`` (those ``Layout.native`` takes),
+        numbers of 1, 2, 4 or 8 bytes, a destination of the stored type in native byte
+        order.  An N-dimensional chunk is a segment of rows (its leading indices times
+        its rows) and columns (its last axis): one piece per leading index of the part
+        read, all decoded once.  Only on the Rust route (Workplan MR5) for now."""
+        if not _routes.rust("HDF5"):
+            return 0, jobs
+        from .. import _engine
+        eng = _engine.engine()
+        if eng is None:
+            return 0, jobs
+        groups: dict = {}                   # id(root array) -> [root, Batch, [row arrays]]
+        found_at: dict = {}                 # (file, byte offset) -> (layout, chunk origin)
+        rest = []
+        planned = []                        # (layout, rows, chunk origins) of _plan_engine's jobs
+        for job in jobs:
+            key, layout, where, dst, part = job
+            if key == self.ENGINE_ROWS:
+                rows, at, samples = where
+                root = dst
+                while isinstance(root.base, np.ndarray):
+                    root = root.base
+                group = groups.get(id(root))
+                if group is None:
+                    group = groups[id(root)] = [root, _engine.Batch(eng), []]
+                batch = group[1]
+                batch.max_segment = max(batch.max_segment, layout.chunk_nbytes)
+                stored = layout.dtype
+                masks = rows[:, 3].copy()
+                for mask in np.unique(masks):
+                    spec = _engine.codec("hdf5", stored.itemsize, samples, big_endian=stored.byteorder == ">",
+                                         hdf5=tuple((int(f), tuple(int(v) for v in prm))
+                                                    for f, prm in zip(layout.filters, layout.parameters)),
+                                         hdf5_mask=int(mask))
+                    rows[masks == mask, 3] = batch._codec(spec)
+                rows[:, 0] = self.handles.get(layout.path).engine_file(eng)
+                group[2].append(rows)
+                planned.append((layout, rows, at))
+                continue
+            if key is None or not self._engine_takes(layout, dst):
+                rest.append(job)
+                continue
+            chunk = self.cache.get(key)
+            if chunk is not None:
+                dst[...] = chunk[part]
+                continue
+            root = dst
+            while isinstance(root.base, np.ndarray):
+                root = root.base
+            group = groups.get(id(root))
+            if group is None:
+                group = groups[id(root)] = [root, _engine.Batch(eng), []]
+            batch = group[1]
+            batch.max_segment = max(batch.max_segment, layout.chunk_nbytes)
+            offset, size, mask = where
+            stored = layout.dtype
+            spec = _engine.codec("hdf5", stored.itemsize, 1, big_endian=stored.byteorder == ">",
+                                 hdf5=tuple((int(f), tuple(int(v) for v in prm))
+                                            for f, prm in zip(layout.filters, layout.parameters)),
+                                 hdf5_mask=int(mask))
+            codec = batch._codec(spec)
+            number = self.handles.get(layout.path).engine_file(eng)
+            found_at[(layout.path, int(offset))] = (layout, key[-1])
+            group[2].append(self._engine_rows(number, offset, size, codec, layout.chunks,
+                                              stored.itemsize, part, dst))
+        read = 0
+        threads = _pool.decode_threads()
+        for root, batch, rows in groups.values():
+            pieces = np.concatenate(rows)
+            hold = min(_memory.memory_limit(),
+                       min(threads, len(pieces)) * (batch.max_segment + (4 << 20)))
+            try:
+                with _memory.reserve(hold, "HDF5 chunks decoded by the read engine"):
+                    read += eng.read(pieces, batch.codecs, [], root, threads)
+            except (ValueError, OSError) as exc:          # the engine names file and offset
+                for layout, rows, at in planned:            # the chunks planned at once, named
+                    for offset, origin in zip(rows[:, 1].tolist(), map(tuple, at.tolist())):
+                        found_at.setdefault((layout.path, int(offset)), (layout, origin))
+                raise CorruptFileError(self._engine_error(str(exc), found_at)) from exc
+        return read, rest
+
+    @staticmethod
+    def _engine_error(message: str, found_at: dict) -> str:
+        """The engine's error about a chunk ("'file': segment at byte N: ...") named as
+        the Python path names it: file, dataset and chunk."""
+        m = re.match(r"^'(.*)': segment at byte (\d+): (.*)$", message, re.S)
+        if m is not None:
+            for (path, offset), (layout, origin) in found_at.items():
+                if offset == int(m.group(2)) and repr(path) == f"'{m.group(1)}'":
+                    return f"{layout.where_text(origin)}: {m.group(3)}"
+            for (path, offset), (layout, origin) in found_at.items():
+                if offset == int(m.group(2)):
+                    return f"{layout.where_text(origin)}: {m.group(3)}"
+        return message
+
+    @staticmethod
+    def _engine_rows(number, offset, size, codec, chunks, item, part, dst) -> np.ndarray:
+        """The engine's plan rows of one chunk: a segment of prod(chunks[:-1]) rows of
+        chunks[-1] columns, one row per leading index of *part* (numpy, no Python loop)."""
+        address = dst.__array_interface__["data"][0]
+        if len(chunks) == 1:
+            seg_rows, r0 = 1, np.zeros(1, np.int64)
+            n_rows, dst_row, dsts = 1, 0, np.array([address], np.int64)
+        else:
+            seg_rows = int(np.prod(chunks[:-1], dtype=np.int64))
+            lead = part[:-2]
+            if lead:
+                counts = [s.stop - s.start for s in lead]
+                grid = np.indices(counts).reshape(len(lead), -1)          # relative indices
+                absolute = grid + np.array([s.start for s in lead])[:, None]
+                flat = np.ravel_multi_index(absolute, chunks[:-2])
+                dsts = address + (grid * np.array(dst.strides[:-2], np.int64)[:, None]).sum(axis=0)
+            else:
+                flat = np.zeros(1, np.int64)
+                dsts = np.array([address], np.int64)
+            r0 = flat.astype(np.int64) * chunks[-2] + part[-2].start
+            n_rows, dst_row = part[-2].stop - part[-2].start, dst.strides[-2]
+        k = len(r0)
+        rows = np.empty((k, NCOL_ENGINE), np.int64)
+        rows[:] = (number, offset, size, codec, -1, seg_rows, chunks[-1], 0, 0,
+                   part[-1].start, part[-1].stop, 0, 1, 0, dst_row, dst.strides[-1], item)
+        rows[:, 7] = r0
+        rows[:, 8] = r0 + n_rows
+        rows[:, 13] = dsts
+        return rows
+
+    @staticmethod
+    def _engine_takes(layout: "Layout", dst: np.ndarray) -> bool:
+        stored = layout.view if layout.view is not None else layout.dtype
+        return (layout.native and bool(layout.chunks) and stored.kind in "biuf"
+                and stored.itemsize in (1, 2, 4, 8) and dst.dtype.isnative
+                and dst.dtype == stored.newbyteorder("=") and layout.dtype.itemsize == stored.itemsize)
 
     def _batched(self, jobs):
         """Contiguous-read jobs (key None) grouped into batches of about

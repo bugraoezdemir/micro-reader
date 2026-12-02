@@ -1,0 +1,256 @@
+//! Text and file-name helpers the formats share: Python's repr of a string (messages
+//! quote paths and values as the Python reader does) and `_parts.find` (a file a format
+//! names, found apart from letter case).
+
+use std::path::{Path, PathBuf};
+
+/// Python's repr of a str.
+pub fn repr(s: &str) -> String {
+    let q = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+    let mut out = String::from(q);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == q => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(q);
+    out
+}
+
+/// Python's repr of a path string, as messages quote it.
+pub fn quoted(p: &Path) -> String {
+    repr(&p.to_string_lossy())
+}
+
+/// Python's repr of a float: the shortest digits that read back, in fixed notation
+/// for exponents -4..15, else as `1.5e-05` / `1e+16`.
+pub fn float_repr(v: f64) -> String {
+    if v.is_nan() {
+        return "nan".to_string();
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "inf" } else { "-inf" }.to_string();
+    }
+    if v == 0.0 {
+        return if v.is_sign_negative() { "-0.0" } else { "0.0" }.to_string();
+    }
+    let e = format!("{v:e}");
+    let (mantissa, exp) = e.split_once('e').unwrap();
+    let exp: i32 = exp.parse().unwrap();
+    let sign = if mantissa.starts_with('-') { "-" } else { "" };
+    let digits: String = mantissa.trim_start_matches('-').replace('.', "");
+    if !(-4..16).contains(&exp) {
+        let m = if digits.len() > 1 { format!("{}.{}", &digits[..1], &digits[1..]) } else { digits };
+        return format!("{sign}{m}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
+    }
+    if exp >= 0 {
+        let point = exp as usize + 1;
+        if digits.len() <= point {
+            format!("{sign}{digits}{}.0", "0".repeat(point - digits.len()))
+        } else {
+            format!("{sign}{}.{}", &digits[..point], &digits[point..])
+        }
+    } else {
+        format!("{sign}0.{}{digits}", "0".repeat((-exp - 1) as usize))
+    }
+}
+
+/// What `find` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// The file, spelled as the folder spells it.
+    File(PathBuf),
+    /// No such file.
+    None,
+    /// Several entries match apart from letter case (sorted): the rule names one file,
+    /// so none is used (`_parts.find` warns with a CompositeWarning).
+    Several(Vec<String>),
+}
+
+impl Found {
+    pub fn file(self) -> Option<PathBuf> {
+        match self {
+            Found::File(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+/// `_parts.find`: `name` in `folder`, the exact name, else the one entry whose name
+/// differs only in letter case.
+pub fn find(folder: &Path, name: &str) -> Found {
+    let Ok(rd) = std::fs::read_dir(if folder.as_os_str().is_empty() { Path::new(".") } else { folder }) else {
+        let exact = folder.join(name);
+        return if exact.exists() { Found::File(exact) } else { Found::None };
+    };
+    let entries: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    if entries.iter().any(|e| e == name) {
+        return Found::File(folder.join(name));
+    }
+    let lower = name.to_lowercase();
+    let mut matches: Vec<String> = entries.into_iter().filter(|e| e.to_lowercase() == lower).collect();
+    match matches.len() {
+        0 => Found::None,
+        1 => Found::File(folder.join(&matches[0])),
+        _ => {
+            matches.sort();
+            Found::Several(matches)
+        }
+    }
+}
+
+/// The message `_parts.find` warns with when several entries match.
+pub fn several_message(folder: &Path, name: &str, matches: &[String]) -> String {
+    let listed: Vec<String> = matches.iter().map(|m| repr(m)).collect();
+    format!("{}: {} files match {} apart from letter case ([{}]): none is used",
+            quoted(folder), matches.len(), repr(name), listed.join(", "))
+}
+
+/// `os.path.splitext(name)[0]`: the name without its last extension (a leading dot
+/// starts no extension).
+pub fn stem(name: &str) -> &str {
+    let lead = name.len() - name.trim_start_matches('.').len();
+    match name[lead..].rfind('.') {
+        Some(k) => &name[..lead + k],
+        None => name,
+    }
+}
+
+/// `os.path.splitext(name)[1]`: the extension `stem` leaves ("" without one).
+pub fn extension(name: &str) -> &str {
+    &name[stem(name).len()..]
+}
+
+/// `urllib.parse.unquote`: %XX escapes decoded as UTF-8 (invalid bytes replaced).
+pub fn unquote(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut k = 0;
+    while k < b.len() {
+        if b[k] == b'%' && k + 2 < b.len() {
+            let hex = std::str::from_utf8(&b[k + 1..k + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
+            if let Some(v) = hex {
+                out.push(v);
+                k += 3;
+                continue;
+            }
+        }
+        out.push(b[k]);
+        k += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `os.path.normpath` of a relative reference written with `/` (Windows separators
+/// on Windows): `.` dropped, `..` folded where it can be, leading `..` kept.
+pub fn normpath(rel: &str) -> String {
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    let text = if cfg!(windows) { rel.replace('/', "\\") } else { rel.to_string() };
+    let rooted = text.starts_with(sep);
+    let mut parts: Vec<&str> = Vec::new();
+    for p in text.split(sep) {
+        match p {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|l| *l != "..") {
+                    parts.pop();
+                } else if !rooted {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join(&sep.to_string());
+    match (rooted, joined.is_empty()) {
+        (true, _) => format!("{sep}{joined}"),
+        (false, true) => ".".to_string(),
+        (false, false) => joined,
+    }
+}
+
+/// `_parts.resolve`: a file a format references by a relative path (URL-quoted,
+/// possibly with backslashes and another letter case): the path joined, else each
+/// level found with `find`. Err: the message `CorruptFileError` carries.
+pub fn resolve(folder: &Path, reference: &str, where_: &str) -> std::result::Result<PathBuf, String> {
+    let rel = normpath(&unquote(reference).replace('\\', "/"));
+    let path = folder.join(&rel);
+    if path.exists() {
+        return Ok(path);
+    }
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    let mut current = folder.to_path_buf();
+    for part in rel.split(sep) {
+        match find(&current, part) {
+            Found::File(p) => current = p,
+            _ => return Err(format!("{where_}: referenced file {} not found", repr(reference))),
+        }
+    }
+    Ok(current)
+}
+
+/// Python's `'{:g}'.format(v)`.
+pub fn fmt_g(v: f64) -> String {
+    if v == 0.0 {
+        return if v.is_sign_negative() { "-0".into() } else { "0".into() };
+    }
+    if !v.is_finite() {
+        return if v.is_nan() { "nan".into() } else if v > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    let e = format!("{v:.5e}");
+    let (mant, exp) = e.split_once('e').unwrap();
+    let exp: i32 = exp.parse().unwrap();
+    if !(-4..6).contains(&exp) {
+        let m = mant.trim_end_matches('0').trim_end_matches('.');
+        return format!("{m}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
+    }
+    let s = format!("{:.*}", (5 - exp).max(0) as usize, v);
+    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
+}
+
+/// Bytes decoded as cp1252 (Python's codec: the five bytes it leaves undefined fail ->
+/// None).
+pub fn cp1252(raw: &[u8]) -> Option<String> {
+    const HIGH: [u16; 32] = [
+        0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0,
+        0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178,
+    ];
+    raw.iter().map(|&b| if (0x80..0xA0).contains(&b) {
+        match HIGH[(b - 0x80) as usize] { 0 => None, u => char::from_u32(u as u32) }
+    } else {
+        Some(b as char)
+    }).collect()
+}
+
+/// Python's repr of bytes (`str(b"...")`).
+pub fn bytes_repr(b: &[u8]) -> String {
+    let q = if b.contains(&b'\'') && !b.contains(&b'"') { '"' } else { '\'' };
+    let mut out = format!("b{q}");
+    for &c in b {
+        match c {
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            c if c as char == q => {
+                out.push('\\');
+                out.push(q);
+            }
+            0x20..=0x7e => out.push(c as char),
+            c => out.push_str(&format!("\\x{c:02x}")),
+        }
+    }
+    out.push(q);
+    out
+}

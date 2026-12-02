@@ -41,12 +41,14 @@ import threading
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
 
+from .. import _routes
 from .. import _parts
 from .._base import File
 from .._errors import CorruptFileError, UnsupportedFormatError
 from .._fileset import Members, PlaneImage
 from .._metadata import Channel, Metadata, quantity
 from .._plate import Plate, Well, layout, row_label, well_system, well_systems
+from . import _rules
 
 NAME = "flex"
 #: takes multifile=False: the one file instead of its folder's plate
@@ -62,16 +64,19 @@ FILE_CACHE = 4096
 OPEN_MEMBERS = 64
 
 
+@_rules.rule
 def may_index(name: str) -> bool:
     """``group_files``' cheap test (reads nothing): a ``.flex`` file, which
     opens its folder's plate."""
     return name.lower().endswith(SUFFIX)
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return path.lower().endswith(SUFFIX) and head[:4] in TIFF_MAGIC
 
 
+@_rules.rule
 def owner(path: str, head):
     """A folder holding ``.flex`` files is a part of the plate they make: it
     opens the first of them, which opens the folder (module docstring)."""
@@ -268,6 +273,12 @@ class _FlexFile(File):
     format = "opera-flex"
 
     def __init__(self, path: str, multifile: bool = True):
+        if _routes.rust("FLEX"):
+            # the Rust route (the default since the speed session, decision MR-16)
+            from . import _flex_rust
+            if _flex_rust.available():
+                _flex_rust.build(self, path, multifile)
+                return
         folder = os.path.dirname(os.path.abspath(path))
         paths = _flex_files(folder) if multifile else [os.path.abspath(path)]
         parsed = [parse(p) for p in paths]

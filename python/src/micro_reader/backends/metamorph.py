@@ -57,12 +57,13 @@ from typing import NamedTuple, Optional
 
 import numpy as np
 
-from .. import _parts
+from .. import _parts, _routes
 from .._base import File
-from .._errors import (CompositeWarning, CorruptFileError, MicroReaderError,
+from .._errors import (CompositeWarning, CorruptFileError, MicroReaderError, MissingImagesWarning,
                        UnsupportedFormatError)
-from .._fileset import Members, PlaneImage, keep_fields, ragged_field, z_parts
-from .._metadata import Channel, Metadata, quantity
+from .._fileset import OLDER, Members, PlaneImage, _set_error, keep_fields, ragged_field, z_parts
+from .._metadata import Channel, Metadata, Quantity, quantity
+from . import _rules
 
 NAME = "metamorph"
 #: the index file of a set: a folder holding it opens it (docs/COMPOSITE.md)
@@ -82,11 +83,13 @@ _KEY_LINE = re.compile(r'^\s*"(?P<key>[^"]*)"\s*(?:,\s*(?P<value>.*?))?\s*$')
 
 # -- the .nd file -------------------------------------------------------------
 
+@_rules.rule
 def may_index(name: str) -> bool:
     """``group_files``' cheap test (reads nothing): the set is an ``.nd`` file."""
     return name.lower().endswith(".nd")
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return head.lstrip(b"\xef\xbb\xbf \t\r\n")[:len(MAGIC)] == MAGIC
 
@@ -301,6 +304,7 @@ def _claims(nd: str, name: str) -> bool:
             _REST.fullmatch(stem[len(base):]) is not None
 
 
+@_rules.rule
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test (reads nothing but the folder listing
     *folders* caches): a TIFF / STK file next to an ``.nd`` file its name
@@ -316,6 +320,10 @@ def owner(path: str, head):
     """A TIFF / STK file the naming rule derives from an ``.nd`` file next to
     it is a part of that set (opening it opens the set); ``_thumb`` previews
     are not.  Looks only for ``<base>.nd`` of the bases the name allows."""
+    from . import _rust_owner
+    part = _rust_owner.owner("metamorph", "MICRO_READER_METAMORPH", path, head)   # the Rust rule, on the Rust route
+    if part is not _rust_owner.PYTHON:
+        return part
     from . import tiff
     if head is None or head[:4] not in tiff.MAGIC:
         return None
@@ -388,8 +396,23 @@ class _NDImage(PlaneImage):
                 f"{self.name!r} is ragged and its parts do not share a z grid: read its "
                 f"parts (image.parts)")
 
+    def _rust_set(self):
+        """The members' Rust plane set with this image added (its planes: planes of their
+        members' one stack), or None (the Python path)."""
+        rs = self._members.rust()
+        if rs is None or not self._readable:
+            return None
+        if self._set_image is None:
+            self._set_image = rs.add_stack_image(
+                [(key, m[0], int(m[1]), int(m[2])) for key, m in self._planes.items()],
+                int(self.shape[3]), int(self.shape[4]), str(self.dtype), self.name)
+        return rs
+
     def _read_block(self, block):
         self._check_readable()
+        found = self._rust_read(block)
+        if found is not None:
+            return found
         from .. import _engine
         (t0, t1), (c0, c1), (z0, z1) = ((s.start, s.stop) for s in block[:3])
         ys, xs = block[3], block[4]
@@ -405,6 +428,17 @@ class _NDImage(PlaneImage):
 
     def _plan_into(self, block, out, stack):
         self._check_readable()
+        rs = self._rust_set()
+        if rs is not None:
+            try:
+                plan = self._rust_plan(rs, block, out)
+                held = self._members.hold(plan[0][:, 0].tolist())
+                stack.callback(self._members.release_files, held)
+                return [(self, plan)]
+            except ValueError as exc:
+                if OLDER not in str(exc):
+                    raise _set_error(exc) from None
+                self._members.python()
         entries: list = []
         stack.callback(self._release, entries)
         return self._plan_planes(block, out, entries)
@@ -453,6 +487,16 @@ class _NDImage(PlaneImage):
             yield lambda path=path, n=n: self._check_one(path, n)
 
     def _check_one(self, path: str, n):
+        rs = self._rust_set()
+        if rs is not None:
+            try:
+                found = rs.check(self._set_image, path, None, int(n))
+            except ValueError as exc:
+                if OLDER not in str(exc):
+                    raise _set_error(exc) from None
+                self._members.python()
+            else:
+                return 1 if found is None else found
         entry = self._members.acquire(path)
         try:
             self._fits_member(path, entry[0], n)
@@ -470,7 +514,7 @@ class _NDImage(PlaneImage):
             try:
                 sizes = {a: q for a, q in entry[0].images[0].metadata.pixel_sizes.items()
                          if a in "xy"}
-                stage = _stage_position(entry[0]._tif)
+                stage = self._owner._member_tags(first, _stage_position, entry)
             finally:
                 self._members.release(entry)
         if self.shape[2] > 1:
@@ -496,20 +540,61 @@ class _NDImage(PlaneImage):
         if last is None or last[0] == first[0]:
             return None
         stamps = []
+        from ._tiff_metadata import metaseries_plane_info
         for key in (first, last):
-            path = self._planes[key][0]
-            entry = self._members.acquire(path)
-            try:
-                from ._tiff_metadata import metaseries_plane_info
-                stamps.append(None if entry[0]._tif.is_stk
-                              else metaseries_plane_info(entry[0]._tif).get("acquisition-time-local"))
-            finally:
-                self._members.release(entry)
+            stamps.append(self._owner._member_tags(self._planes[key][0], lambda tif: None if tif.is_stk
+                          else metaseries_plane_info(tif).get("acquisition-time-local")))
         if self._planes[first][0] == self._planes[last][0] or not all(
                 hasattr(s, "timestamp") for s in stamps):
             return None
         seconds = (stamps[1] - stamps[0]).total_seconds() / (last[0] - first[0])
         return quantity(seconds, "second")
+
+
+#: a model's warning kinds
+_KINDS = {"composite": CompositeWarning, "missing": MissingImagesWarning, "user": UserWarning}
+
+
+def _model(path: str):
+    """The set on the Rust model (Workplan MR56: images, metadata and the members' plane
+    set made in Rust; ``MICRO_READER_METAMORPH=rust``), or None: the Python route, or a
+    member the Rust TIFF model sends to the older route."""
+    if not _routes.rust("METAMORPH"):
+        return None
+    try:
+        import micro_reader_core as core
+    except ImportError:
+        return None
+    if not hasattr(core, "MetamorphFiles"):
+        return None
+    from .. import _codecs
+    try:
+        return core.MetamorphFiles(path, bool(_codecs.has_libjpeg_turbo()))
+    except ValueError as exc:
+        if OLDER in str(exc):
+            return None
+        from . import _rust_error
+        raise _rust_error.error(exc) from None
+
+
+class _NDModelImage(_NDImage):
+    """An image of the Rust model: its metadata made there (``NdFiles::metadata``)."""
+
+    def __init__(self, *args, model_k: int, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._model_k = model_k
+
+    def _read_metadata(self):
+        try:
+            found = self._owner._model.metadata(self._model_k)
+        except ValueError as exc:
+            from . import _rust_error
+            raise _rust_error.error(exc) from None
+        for kind, text in found["warnings"]:
+            warnings.warn(_KINDS.get(kind, UserWarning)(text), stacklevel=4)
+        return Metadata(pixel_sizes={a: Quantity(v, u) for a, v, u in found["pixel_sizes"]},
+                        stage_position={a: Quantity(v, u) for a, v, u in found["stage_position"]},
+                        channels=tuple(Channel(name=n) for n in found["channels"]))
 
 
 class _NDFile(File):
@@ -529,6 +614,10 @@ class _NDFile(File):
         super().__init__(path, images)
 
     def _images(self, path: str) -> list:
+        model = _model(path)
+        if model is not None:
+            return self._model_images(model)
+        # the Python route (the reference)
         self._lay = lay = layout(read_nd(path), path)
         self._folder = os.path.dirname(os.path.abspath(path))
         try:
@@ -599,6 +688,52 @@ class _NDFile(File):
             images[-1]._label = self._lay.stages[s] if self._lay.stage_on else None
         return images
 
+    def _model_images(self, model) -> list:
+        """The images of the Rust model (``_model``): Python only wraps them."""
+        self._model = model
+        info = model.info()
+        self._lay = Layout(**info["layout"])
+        self._folder, self._entries = info["folder"], list(info["entries"])
+        self._side = set(info["side_files"])
+        for kind, text in info["warnings"]:
+            warnings.warn(_KINDS[kind](text), stacklevel=4)
+        self._members.share(model.plane_set())
+        dtype, shape_yx = np.dtype(info["dtype"]), tuple(info["shape_yx"])
+        unit = tuple(info["read_unit"]) if info["read_unit"] is not None else None
+        images, made = [], []
+        for k, e in enumerate(model.images()):
+            planes = {tuple(key): (p, int(i), int(n)) for key, (p, i, n) in e["planes"].items()}
+            index = {"series": e["series"]}
+            if e["part"] is not None:
+                index["part"] = e["part"]
+            whole = None if e["whole"] is None else made[e["whole"]]
+            image = _NDModelImage(self._members, len(images) - (whole is not None), planes,
+                                  tuple(e["shape"]) + shape_yx, dtype, e["name"], unit, index,
+                                  readable=e["readable"], owner=self, channels=list(e["channels"]),
+                                  dz=e["dz"], model_k=k)
+            made.append(image)
+            if whole is None:
+                if e["parts"]:
+                    image._parts = []
+                # _naming: the .nd's name for one stage position, its Stage label for several
+                image._own_name, image._label = e["own_name"], e["label"]
+                images.append(image)
+            else:
+                image._whole = whole
+                whole._parts.append(image)
+        return images
+
+    def _member_tags(self, path: str, use, entry=None):
+        """``use`` of the member file's tags (``TiffFile``; the Python route). *entry*: the
+        member, when the caller holds it."""
+        if entry is not None:
+            return use(entry[0]._tif)
+        entry = self._members.acquire(path)
+        try:
+            return use(entry[0]._tif)
+        finally:
+            self._members.release(entry)
+
     def _image_name(self, s: int) -> str:
         lay = self._lay
         if not lay.stage_on:
@@ -623,30 +758,30 @@ class _NDFile(File):
     def _member_focus(self, path: str):
         """The focus position of each plane of member *path* (MetaSeries
         ``z-position`` per page, STK ``AbsoluteZ`` when valid), or None."""
-        import tifffile
-        entry = self._members.acquire(path)
-        try:
-            tif = entry[0]._tif
-            if tif.is_stk:
-                md = tif.stk_metadata or {}
-                absolute, valid = md.get("AbsoluteZ"), md.get("AbsoluteZValid")
-                if absolute is None or valid is None or not np.all(np.asarray(valid)):
-                    return None
-                return [float(v) for v in np.atleast_1d(absolute)]
-            if getattr(tif, "is_metaseries", False):
-                # tifffile parses the first page only (``metaseries_metadata``)
-                parse = getattr(tifffile, "metaseries_description_metadata", None) or \
-                    tifffile.tifffile.metaseries_description_metadata
-                out = []
-                for page in tif.pages:
-                    try:
-                        out.append(float(parse(page.description)["PlaneInfo"]["z-position"]))
-                    except Exception:                   # noqa: BLE001 - no position on this page
-                        out.append(None)
-                return out
-            return None
-        finally:
-            self._members.release(entry)
+        return self._member_tags(path, self._focus_of)
+
+    @staticmethod
+    def _focus_of(tif):
+        """``_member_focus`` of a member's tags (tifffile's, or the Rust parser's)."""
+        if tif.is_stk:
+            md = tif.stk_metadata or {}
+            absolute, valid = md.get("AbsoluteZ"), md.get("AbsoluteZValid")
+            if absolute is None or valid is None or not np.all(np.asarray(valid)):
+                return None
+            return [float(v) for v in np.atleast_1d(absolute)]
+        if getattr(tif, "is_metaseries", False):
+            # tifffile parses the first page only (``metaseries_metadata``)
+            import tifffile
+            parse = getattr(tifffile, "metaseries_description_metadata", None) or \
+                tifffile.tifffile.metaseries_description_metadata
+            out = []
+            for page in tif.pages:
+                try:
+                    out.append(float(parse(page.description)["PlaneInfo"]["z-position"]))
+                except Exception:                   # noqa: BLE001 - no position on this page
+                    out.append(None)
+            return out
+        return None
 
     def _z_size(self, dz, name: str):
         """The z step: ``ZStepSize`` (the ``.nd`` file wins), else the members'
@@ -680,12 +815,8 @@ class _NDFile(File):
                 break
         told = []
         for w, path in sorted(firsts.items()):
-            entry = self._members.acquire(path)
-            try:
-                tif = entry[0]._tif
-                setting = metaseries_plane_info(tif).get("_IllumSetting_") if not tif.is_stk else None
-            finally:
-                self._members.release(entry)
+            setting = self._member_tags(path, lambda tif: None if tif.is_stk
+                                        else metaseries_plane_info(tif).get("_IllumSetting_"))
             setting = _name(setting)
             if setting is None:
                 continue
@@ -704,6 +835,8 @@ class _NDFile(File):
     def _side_files(self) -> set:
         """The set's ``_thumb`` previews (associated images, docs/COMPOSITE.md):
         parts of the set for ``group_files``, images on their own when opened."""
+        if getattr(self, "_model", None) is not None:
+            return set(self._side)
         prefix = self._lay.base.lower() + "_"
         return {os.path.join(self._folder, e) for e in self._entries
                 if e.lower().startswith(prefix) and THUMB in e.lower()

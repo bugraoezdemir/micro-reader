@@ -73,6 +73,13 @@ pub enum Kind {
     /// CZI's zstd with a header (compression 6): the header's first byte is its
     /// length; hi-lo byte packing of 16-bit samples when its flag is set
     ZstdCzi,
+    /// an HDF5 chunk through its filter pipeline (`Codec::hdf5`; hdf5_filters.rs)
+    Hdf5,
+    /// LZMA / xz (TIFF compression 34925)
+    Lzma,
+    /// CZI's chunked compression (7): a varint header (chunk sizes, method zstd / LZ4,
+    /// hi-lo packing), then the chunks back to back
+    ChunkedCzi,
 }
 
 impl Kind {
@@ -92,6 +99,9 @@ impl Kind {
             "eer" => Self::Eer,
             "jpegxr" => Self::JpegXr,
             "zstd-czi" => Self::ZstdCzi,
+            "hdf5" => Self::Hdf5,
+            "lzma" => Self::Lzma,
+            "chunked-czi" => Self::ChunkedCzi,
             _ => return None,
         })
     }
@@ -99,7 +109,7 @@ impl Kind {
     /// Codecs that give the stored bytes (the predictor and byte order apply after).
     fn bytes(self) -> bool {
         matches!(self, Self::None | Self::Lzw | Self::Zlib | Self::PackBits | Self::Zstd
-                       | Self::ZstdCzi)
+                       | Self::ZstdCzi | Self::Hdf5 | Self::Lzma | Self::ChunkedCzi)
     }
 }
 
@@ -127,6 +137,39 @@ pub struct Codec {
     pub gap: usize,
     /// the segment holds B, G, R(, A) samples (CZI): placed as R, G, B(, A)
     pub bgr: bool,
+    /// HDF5: the dataset's filter pipeline, (filter id, parameters) in the order
+    /// written, and the chunks' filter mask (bit i: filter i skipped)
+    pub hdf5: Vec<(u16, Vec<u32>)>,
+    pub hdf5_mask: u32,
+    /// byte codecs: samples packed at this many bits (TIFF BitsPerSample below the
+    /// sample type's: 1-bit masks, 12-bit cameras, 24-bit in 32), unpacked after
+    /// decoding to unsigned native samples; 0: whole samples
+    pub bits: u32,
+    /// byte codecs: the bits of every stored byte reversed (TIFF FillOrder 2)
+    pub reverse_bits: bool,
+    /// byte codecs: the stored samples are scaled values, given as float32 measured
+    /// values (`itemsize` 4; MD Gel, Workplan MR-18)
+    pub scaled: Option<Scaled>,
+    /// bytes from one stored row to the next when rows are padded to more than their
+    /// pixels (ND2 rows that are no whole number of pixels); 0: rows of whole pixels,
+    /// back to back. Raw reads and the codecs giving stored bytes without a predictor.
+    pub row_bytes: usize,
+    /// JPEG 2000 segments too large to decode whole: each piece decodes only its own
+    /// rectangle (OpenJPEG decodes the code-blocks covering it), in bands of at most
+    /// this many bytes, never cached (legacy ND2 frames over the memory budget); 0: whole
+    pub area: usize,
+}
+
+/// Stored integer samples given as float32 measured values, as tifffile's MD Gel
+/// transform computes them (in float32): squared then times `scale`, or times `scale`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scaled {
+    /// bytes per stored sample (1, 2 or 4) and whether they are signed
+    pub stored: usize,
+    pub signed: bool,
+    /// the stored value is the square root of the measured one (MDFileTag 2)
+    pub square: bool,
+    pub scale: f64,
 }
 
 impl Codec {
@@ -147,11 +190,48 @@ impl Codec {
                 return Err("codec eer: one sample per pixel".into());
             }
         }
+        if self.kind == Kind::Hdf5 {
+            if let Some((id, _)) = self.hdf5.iter().find(|(id, p)| !crate::hdf5_filters::supported(*id, p)) {
+                return Err(format!("codec hdf5: filter {id} (parameters not decoded by the engine)"));
+            }
+        }
+        if self.bits != 0 {
+            if !self.kind.bytes() || self.predictor != 1 {
+                return Err(format!("codec {:?}: packed samples need a byte codec without predictor", self.kind));
+            }
+            decode::unpack_bits_check(self.bits, 1, self.itemsize)?;
+        }
+        if self.reverse_bits && !self.kind.bytes() {
+            return Err(format!("codec {:?}: reversed bits need a byte codec", self.kind));
+        }
+        if let Some(s) = self.scaled {
+            if !self.kind.bytes() || self.kind == Kind::Raw || self.bits != 0 || self.itemsize != 4
+                || ![1, 2, 4].contains(&s.stored) {
+                return Err(format!("codec {:?}: scaled values need a byte codec, whole stored samples of \
+                                    1, 2 or 4 bytes and float32 output", self.kind));
+            }
+        }
+        if self.row_bytes != 0 && (!matches!(self.kind, Kind::Raw | Kind::None | Kind::Zlib | Kind::Zstd
+                                                     | Kind::Lzw | Kind::PackBits | Kind::Lzma)
+                                    || self.predictor != 1 || self.bits != 0 || self.scaled.is_some()
+                                    || !self.row_bytes.is_multiple_of(self.itemsize)) {
+            return Err(format!("codec {:?}: padded rows ({} bytes) need raw or byte-codec samples \
+                                without predictor, the row a whole number of samples", self.kind, self.row_bytes));
+        }
+        if self.area != 0 && (self.kind != Kind::Jpeg2k || self.colour == JpegColour::YCbCr) {
+            return Err(format!("codec {:?}: area decoding is for JPEG 2000", self.kind));
+        }
         if self.bgr && !matches!(self.samples, 3 | 4) {
             return Err(format!("codec {:?}: B, G, R order with {} samples", self.kind,
                                self.samples));
         }
         Ok(())
+    }
+
+    /// Bytes from one stored row of `cols` pixels to the next.
+    #[inline]
+    fn row_len(&self, cols: usize) -> usize {
+        if self.row_bytes != 0 { self.row_bytes } else { cols * self.samples * self.itemsize }
     }
 
     /// The stored sample that destination sample `c` takes.
@@ -212,6 +292,10 @@ impl Piece {
             return Err(format!("read plan row {row}: no table {}", r[TABLE]));
         }
         let rows_ok = codec.kind == Kind::Raw || p.y1 <= p.seg_rows;
+        if codec.row_bytes != 0 && codec.row_bytes < p.seg_cols * codec.samples * codec.itemsize {
+            return Err(format!("read plan row {row}: rows of {} bytes cannot hold {} pixels of {} bytes",
+                               codec.row_bytes, p.seg_cols, codec.samples * codec.itemsize));
+        }
         if p.y0 >= p.y1 || p.x0 >= p.x1 || p.c0 >= p.c1 || !rows_ok || p.x1 > p.seg_cols
             || p.c1 > codec.samples {
             return Err(format!("read plan row {row}: rectangle rows {}..{}, columns {}..{}, \
@@ -286,6 +370,8 @@ impl Plan {
 enum Job {
     Raw(usize),
     Segment(Vec<usize>),
+    /// a piece decoded alone, its rectangle only (`Codec::area`)
+    Area(usize),
 }
 
 impl Engine {
@@ -327,6 +413,10 @@ impl Engine {
                 jobs.push(Job::Raw(i));
                 continue;
             }
+            if plan.codecs[p.codec].area != 0 {
+                jobs.push(Job::Area(i));
+                continue;
+            }
             match at.get(&(p.file, p.offset)) {
                 Some(&j) => {
                     if let Job::Segment(v) = &mut jobs[j] {
@@ -346,17 +436,21 @@ impl Engine {
                     raw(&sources[&p.file], p, &plan.codecs[p.codec])
                 }
                 Job::Segment(v) => self.segment(plan, &sources, v),
+                Job::Area(i) => {
+                    let p = &plan.pieces[*i];
+                    area(&sources[&p.file], p, &plan.codecs[p.codec])
+                }
             }
         };
         let counted = |job: &Job| -> Result<(usize, usize), String> {
             let first = match job {
-                Job::Raw(i) => *i,
+                Job::Raw(i) | Job::Area(i) => *i,
                 Job::Segment(v) => v[0],
             };
             run(job).map(|n| (first, n))
         };
         let work: usize = jobs.iter().map(|job| match job {
-            Job::Raw(i) => {
+            Job::Raw(i) | Job::Area(i) => {
                 let p = &plan.pieces[*i];
                 let c = &plan.codecs[p.codec];
                 p.rows() * (p.x1 - p.x0) * c.samples * c.itemsize
@@ -380,7 +474,7 @@ impl Engine {
         let codec = &plan.codecs[first.codec];
         let source = &sources[&first.file];
         let key = (first.file, first.offset);
-        let need = first.seg_rows * first.seg_cols * codec.samples * codec.itemsize;
+        let need = first.seg_rows * codec.row_len(first.seg_cols);
         let (cached, keep) = {
             let mut cache = self.cache.lock().unwrap();
             (cache.get(key), need <= cache.item_limit && need <= cache.room())
@@ -437,7 +531,7 @@ impl Engine {
                     *buf = Vec::new();               // a rare large segment: not held on to
                 }
             }
-            result.map(|()| need / codec.itemsize)
+            result.map(|()| first.seg_rows * first.seg_cols * codec.samples)
         })
     }
 }
@@ -456,7 +550,8 @@ thread_local! {
 /// decoded straight into it.
 fn whole_segment(p: &Piece, codec: &Codec) -> bool {
     let px = codec.samples * codec.itemsize;
-    p.y0 == 0 && p.y1 == p.seg_rows && p.x0 == 0 && p.x1 == p.seg_cols && p.c0 == 0
+    codec.row_len(p.seg_cols) == p.seg_cols * px
+        && p.y0 == 0 && p.y1 == p.seg_rows && p.x0 == 0 && p.x1 == p.seg_cols && p.c0 == 0
         && p.c1 == codec.samples && !codec.bgr && p.dst_sample == codec.itemsize
         && p.dst_col == px && p.dst_row == p.seg_cols * px
 }
@@ -466,7 +561,7 @@ fn whole_segment(p: &Piece, codec: &Codec) -> bool {
 /// jxrlib copies the whole rectangle or errs.  The others may stop short, and a
 /// short segment must read as zeros (not as what the memory held before).
 fn fills_whole(kind: Kind) -> bool {
-    matches!(kind, Kind::Zstd | Kind::ZstdCzi | Kind::Jpeg | Kind::JpegXr)
+    matches!(kind, Kind::Zstd | Kind::ZstdCzi | Kind::Jpeg | Kind::JpegXr | Kind::Hdf5 | Kind::ChunkedCzi)
 }
 
 /// Read `p.count` bytes of a segment and decode them to native-order samples,
@@ -476,7 +571,7 @@ fn decode_segment(source: &Source, p: &Piece, codec: &Codec, table: Option<&[u8]
     if !fills_whole(codec.kind) {
         seg.clear();
     }
-    seg.resize(p.seg_rows * p.seg_cols * codec.samples * codec.itemsize, 0);
+    seg.resize(p.seg_rows * codec.row_len(p.seg_cols), 0);
     decode_into(source, p, codec, table, data, seg)
 }
 
@@ -484,10 +579,23 @@ fn decode_segment(source: &Source, p: &Piece, codec: &Codec, table: Option<&[u8]
 /// the decoder may stop short: [`fills_whole`]).
 fn decode_into(source: &Source, p: &Piece, codec: &Codec, table: Option<&[u8]>,
                data: &mut Vec<u8>, seg: &mut [u8]) -> Result<(), String> {
+    if let Some(s) = codec.scaled {
+        // the stored samples decoded, then given as the measured values
+        let stored_codec = Codec { itemsize: s.stored, scaled: None, ..codec.clone() };
+        let mut stored = vec![0u8; seg.len() / 4 * s.stored];
+        decode_into(source, p, &stored_codec, table, data, &mut stored)?;
+        scale_values(&stored, s, seg);
+        return Ok(());
+    }
     data.clear();
     data.resize(p.count, 0);
     if !source.read_exact_at(data, p.offset).map_err(|e| io_error(source, p.offset, e))? {
         return Err(source.ends_early(p.offset));
+    }
+    if codec.reverse_bits {
+        for b in data.iter_mut() {
+            *b = b.reverse_bits();
+        }
     }
     let data: &[u8] = data;
     let (rows, cols, ns, item) = (p.seg_rows, p.seg_cols, codec.samples, codec.itemsize);
@@ -500,6 +608,9 @@ fn decode_into(source: &Source, p: &Piece, codec: &Codec, table: Option<&[u8]>,
         }
         Ok(())
     };
+    if codec.bits != 0 {
+        return decode_packed(data, codec, rows, cols, seg, &corrupt);
+    }
     match codec.kind {
         Kind::Raw => unreachable!("raw pieces are read in place"),
         Kind::None => {
@@ -541,7 +652,12 @@ fn decode_into(source: &Source, p: &Piece, codec: &Codec, table: Option<&[u8]>,
             check((w, h, n))?;
         }
         Kind::Jpeg2k => {
-            let (w, h, n, _, _) = decode::jpeg2k(data, seg).map_err(corrupt)?;
+            // "ycbcr": Y, Cb, Cr without a colour transform the codestream would name (DICOM)
+            let (w, h, n, _, _) = if codec.colour == JpegColour::YCbCr {
+                decode::jpeg2k_ycbcr(data, seg)
+            } else {
+                decode::jpeg2k(data, seg)
+            }.map_err(corrupt)?;
             check((w, h, n))?;
         }
         Kind::WebP => {
@@ -597,6 +713,16 @@ fn decode_into(source: &Source, p: &Piece, codec: &Codec, table: Option<&[u8]>,
         Kind::JpegXr => {
             jpegxr(data, seg, codec, ns, item, &corrupt, &check)?;
         }
+        Kind::ChunkedCzi => chunked_czi(data, seg, item).map_err(corrupt)?,
+        Kind::Hdf5 => {
+            let out = crate::hdf5_filters::decode(&codec.hdf5, data, codec.hdf5_mask, item, seg.len())
+                .map_err(corrupt)?;
+            seg.copy_from_slice(&out);
+        }
+        // a short stream leaves zeros, as for LZW
+        Kind::Lzma => {
+            decode::lzma(data, seg).map_err(|e| corrupt(format!("corrupt LZMA data: {e}")))?;
+        }
     }
     if codec.kind.bytes() {
         match codec.predictor {
@@ -615,6 +741,178 @@ fn decode_into(source: &Source, p: &Piece, codec: &Codec, table: Option<&[u8]>,
         }
     } else if item > 1 && cfg!(target_endian = "big") {
         swap_bytes(seg, item);                   // image codecs write little-endian
+    }
+    Ok(())
+}
+
+/// A CZI subblock of chunked compression (7; Zeiss, "Chunked compression", experimental
+/// in libCZI): varint header fields {1: compressed sizes, 2: method 0 zstd / 1 LZ4, 3:
+/// decompressed sizes ([C]: every chunk C bytes; [C, L]: all C but the last, L; or one per
+/// chunk), 4: preprocessing 1 = hi-lo byte packing}, then the chunks back to back.
+fn chunked_czi(data: &[u8], seg: &mut [u8], item: usize) -> Result<(), String> {
+    fn varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
+        let (mut value, mut shift) = (0u64, 0u32);
+        loop {
+            let byte = *buf.get(*pos).ok_or("chunked subblock header ends early")?;
+            *pos += 1;
+            if shift < 64 {
+                value |= ((byte & 0x7f) as u64) << shift;
+            }
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+            shift += 7;
+        }
+    }
+    let mut pos = 0;
+    let mut fields: Vec<(u64, &[u8])> = Vec::new();
+    loop {
+        let kind = varint(data, &mut pos)?;
+        if kind == 0 {
+            break;
+        }
+        let length = varint(data, &mut pos)? as usize;
+        let body = data.get(pos..pos + length).ok_or("chunked subblock header ends early")?;
+        match fields.iter_mut().find(|(k, _)| *k == kind) {
+            Some(f) => f.1 = body,
+            None => fields.push((kind, body)),
+        }
+        pos += length;
+    }
+    let field = |k: u64| fields.iter().find(|(f, _)| *f == k).map(|(_, v)| *v);
+    let (Some(f1), Some(f3)) = (field(1), field(3)) else {
+        return Err("chunked subblock without chunk sizes".into());
+    };
+    let list = |b: &[u8]| -> Result<Vec<u64>, String> {
+        let (mut out, mut p) = (Vec::new(), 0);
+        while p < b.len() {
+            out.push(varint(b, &mut p)?);
+        }
+        Ok(out)
+    };
+    let compressed = list(f1)?;
+    let sizes = list(f3)?;
+    let mut decompressed = vec![*sizes.first().unwrap_or(&0); compressed.len()];
+    if sizes.len() == 2 {
+        if let Some(last) = decompressed.last_mut() {
+            *last = sizes[1];
+        }
+    } else if sizes.len() != 1 && sizes.len() != compressed.len() {
+        return Err(format!("chunked sizes {sizes:?}"));
+    } else if sizes.len() == compressed.len() {
+        decompressed = sizes.clone();
+    }
+    let method = field(2).and_then(|b| b.first().copied()).unwrap_or(0);
+    if method > 1 {
+        return Err(format!("chunked method {method}"));
+    }
+    let hilo = field(4).and_then(|b| b.first().copied()) == Some(1);
+    let total: u64 = decompressed.iter().sum();
+    if total != seg.len() as u64 {
+        return Err(format!("chunked data decodes to {total} bytes, expected {}", seg.len()));
+    }
+    let body = &data[pos..];
+    let decode = |out: &mut [u8]| -> Result<(), String> {
+        let (mut src, mut dst) = (0usize, 0usize);
+        for (&c, &d) in compressed.iter().zip(&decompressed) {
+            let chunk = body.get(src..src + c as usize).ok_or("chunked data ends early")?;
+            let target = &mut out[dst..dst + d as usize];
+            if method == 0 {
+                decode::zstd(chunk, target).map_err(|e| format!("corrupt zstd data: {e}"))?;
+            } else {
+                decode::lz4_block(chunk, target).map_err(|e| format!("corrupt LZ4 data: {e}"))?;
+            }
+            src += c as usize;
+            dst += d as usize;
+        }
+        Ok(())
+    };
+    if hilo && item == 2 {
+        let mut packed = vec![0u8; seg.len()];
+        decode(&mut packed)?;
+        let half = seg.len() / 2;
+        let (lo, hi) = packed.split_at(half);
+        for ((v, &l), &h) in seg.as_chunks_mut::<2>().0.iter_mut().zip(lo).zip(hi) {
+            *v = [l, h];
+        }
+        Ok(())
+    } else {
+        decode(seg)
+    }
+}
+
+/// Native stored samples -> float32 measured values (tifffile's transform: the value as
+/// float32, squared, times the scale as float32).
+fn scale_values(stored: &[u8], s: Scaled, out: &mut [u8]) {
+    let scale = s.scale as f32;
+    let value = |b: &[u8]| -> f32 {
+        match (s.stored, s.signed) {
+            (1, false) => b[0] as f32,
+            (1, true) => b[0] as i8 as f32,
+            (2, false) => u16::from_ne_bytes([b[0], b[1]]) as f32,
+            (2, true) => i16::from_ne_bytes([b[0], b[1]]) as f32,
+            (4, false) => u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as f32,
+            _ => i32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as f32,
+        }
+    };
+    for (src, dst) in stored.chunks_exact(s.stored).zip(out.as_chunks_mut::<4>().0.iter_mut()) {
+        let v = value(src);
+        let m = if s.square { v * v * scale } else { v * scale };
+        dst.copy_from_slice(&m.to_ne_bytes());
+    }
+}
+
+/// A segment of packed samples (`Codec::bits`): its bytes decoded by the byte codec,
+/// rows starting on a byte boundary, then unpacked to native unsigned samples as
+/// micro-reader's TIFF reader unpacks them -- whole bytes of a little-endian file
+/// (24-bit) assembled little-endian, anything else as one bit stream, most
+/// significant bit first. A stream that decodes short leaves zeros.
+fn decode_packed(data: &[u8], codec: &Codec, rows: usize, cols: usize, seg: &mut [u8],
+                 corrupt: &dyn Fn(String) -> String) -> Result<(), String> {
+    let (ns, item, bits) = (codec.samples, codec.itemsize, codec.bits as usize);
+    let runlen = cols * ns;
+    let run_bytes = (runlen * bits).div_ceil(8);
+    let mut packed = vec![0u8; rows * run_bytes];
+    match codec.kind {
+        Kind::None => {
+            let n = data.len().min(packed.len());
+            packed[..n].copy_from_slice(&data[..n]);
+        }
+        Kind::Lzw => {
+            decode::lzw(data, &mut packed).map_err(|e| corrupt(format!("corrupt LZW data: {e}")))?;
+        }
+        Kind::Zlib => {
+            decode::zlib(data, &mut packed).map_err(|e| corrupt(format!("corrupt deflate data: {e}")))?;
+        }
+        Kind::PackBits => {
+            decode::packbits(data, &mut packed).map_err(|e| corrupt(format!("corrupt PackBits data: {e}")))?;
+        }
+        Kind::Zstd => {
+            decode::zstd(data, &mut packed).map_err(|e| corrupt(format!("corrupt zstd data: {e}")))?;
+        }
+        Kind::Lzma => {
+            decode::lzma(data, &mut packed).map_err(|e| corrupt(format!("corrupt LZMA data: {e}")))?;
+        }
+        other => return Err(corrupt(format!("packed samples with {other:?}"))),
+    }
+    if bits % 8 == 0 && !codec.big_endian {
+        let nb = bits / 8;
+        for r in 0..rows {
+            let src = &packed[r * run_bytes..(r + 1) * run_bytes];
+            let dst = &mut seg[r * runlen * item..(r + 1) * runlen * item];
+            for k in 0..runlen {
+                let mut v = 0u32;
+                for b in 0..nb {
+                    v |= (src[k * nb + b] as u32) << (8 * b);
+                }
+                dst[k * item..(k + 1) * item].copy_from_slice(&v.to_le_bytes()[..item]);
+            }
+        }
+    } else {
+        decode::unpack_bits(&packed, seg, codec.bits, runlen, item).map_err(corrupt)?;
+    }
+    if item > 1 && cfg!(target_endian = "big") {
+        swap_bytes(seg, item);                   // unpacked little-endian
     }
     Ok(())
 }
@@ -653,15 +951,13 @@ fn io_error(source: &Source, offset: u64, e: std::io::Error) -> String {
     format!("{}: reading at byte {offset}: {e}", quoted(&source.path))
 }
 
-fn swap_bytes(buf: &mut [u8], item: usize) {
-    for v in buf.chunks_exact_mut(item) {
-        v.reverse();
-    }
+pub(crate) fn swap_bytes(buf: &mut [u8], item: usize) {
+    micro_reader_formats::swap::swap_units(buf, item);
 }
 
 /// TIFF predictor 2: each sample is the difference to the one a pixel left of it
 /// (native-order samples, wrapping integer sums).
-fn horizontal_predictor(seg: &mut [u8], rows: usize, cols: usize, ns: usize, item: usize) {
+pub(crate) fn horizontal_predictor(seg: &mut [u8], rows: usize, cols: usize, ns: usize, item: usize) {
     macro_rules! run {
         ($t:ty) => {{
             let row_len = cols * ns * item;
@@ -687,7 +983,7 @@ fn horizontal_predictor(seg: &mut [u8], rows: usize, cols: usize, ns: usize, ite
 /// TIFF predictor 3 (libtiff `fpAcc`): per row, bytes summed with a stride of one
 /// pixel (`ns` bytes), then the byte planes (most significant first) put back
 /// together as native-order samples.  The file's byte order plays no part.
-fn floating_point_predictor(seg: &mut [u8], rows: usize, cols: usize, ns: usize, item: usize) {
+pub(crate) fn floating_point_predictor(seg: &mut [u8], rows: usize, cols: usize, ns: usize, item: usize) {
     let values = cols * ns;
     let row_len = values * item;
     let mut tmp = vec![0u8; row_len];
@@ -713,14 +1009,11 @@ fn floating_point_predictor(seg: &mut [u8], rows: usize, cols: usize, ns: usize,
 /// `dst` must be valid for `n * item` bytes.
 #[inline]
 unsafe fn copy_items(src: &[u8], dst: *mut u8, item: usize, swap: bool) {
-    if !swap {
-        std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
-        return;
-    }
-    for (k, v) in src.chunks_exact(item).enumerate() {
-        for b in 0..item {
-            *dst.add(k * item + b) = v[item - 1 - b];
-        }
+    std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+    if swap {
+        // swapped in place, as words: the byte-by-byte loop this replaces made big-endian
+        // planes (Micro-Manager's TIFFs) read 5x slower than numpy's swap (2026-12-01)
+        swap_bytes(std::slice::from_raw_parts_mut(dst, src.len()), item);
     }
 }
 
@@ -743,14 +1036,11 @@ fn scatter(rows: &[u8], row_len: usize, first: usize, n: usize, p: &Piece, codec
         unsafe {
             if whole {
                 copy_items(&src[p.x0 * px..p.x1 * px], base as *mut u8, item, swap);
-            } else if !codec.bgr && p.dst_sample == item {
-                for x in 0..width {
-                    let s = (p.x0 + x) * px + p.c0 * item;
-                    copy_items(&src[s..s + nc * item], (base + x * p.dst_col) as *mut u8, item, swap);
-                }
             } else if !swap && matches!(item, 1 | 2 | 4 | 8) {
-                // samples to their own planes (RGB as c, y, x; B, G, R reversed): one
-                // strided pass per sample, typed (no memcpy call per sample)
+                // some samples of each pixel (one channel of interleaved ones; RGB as
+                // c, y, x; B, G, R reversed): one strided pass per sample, typed. Before
+                // the per-pixel copy below, which made one memcpy call per pixel (ND2
+                // frames of two channels read 6x slower than numpy's copy)
                 for c in 0..nc {
                     let s0 = p.x0 * px + codec.stored(p.c0 + c) * item;
                     let d0 = base + c * p.dst_sample;
@@ -794,9 +1084,42 @@ unsafe fn strided<T: Copy>(src: &[u8], s0: usize, step: usize, d0: usize, dst_st
     }
 }
 
+/// Decode piece `p` of a JPEG 2000 segment alone: its rectangle only, in bands of rows
+/// of at most `codec.area` bytes (`Codec::area`); returns the samples decoded.
+fn area(source: &Source, p: &Piece, codec: &Codec) -> Result<usize, String> {
+    let mut data = vec![0u8; p.count];
+    if !source.read_exact_at(&mut data, p.offset).map_err(|e| io_error(source, p.offset, e))? {
+        return Err(source.ends_early(p.offset));
+    }
+    let (ns, item) = (codec.samples, codec.itemsize);
+    let width = p.x1 - p.x0;
+    let row_len = width * ns * item;
+    let band = (codec.area / row_len.max(1)).max(1);
+    let q = Piece { x0: 0, x1: width, seg_cols: width, ..*p };
+    let mut buf = Vec::new();
+    let mut a = p.y0;
+    while a < p.y1 {
+        let b = p.y1.min(a + band);
+        buf.clear();
+        buf.resize((b - a) * row_len, 0);
+        let (w, h, n, _, _) = decode::jpeg2k_area(&data, &mut buf, p.x0 as u32, a as u32, p.x1 as u32, b as u32)
+            .map_err(|e| format!("{}: segment at byte {}: {e}", quoted(&source.path), p.offset))?;
+        if (w, h, n) != (width, b - a, ns) {
+            return Err(format!("{}: JPEG 2000 area at byte {} decodes to {h} x {w} x {n}, expected {} x {width} x {ns}",
+                               quoted(&source.path), p.offset, b - a));
+        }
+        if item > 1 && cfg!(target_endian = "big") {
+            swap_bytes(&mut buf, item);
+        }
+        scatter(&buf, row_len, a - p.y0, b - a, &q, codec, false);
+        a = b;
+    }
+    Ok(p.rows() * width * ns)
+}
+
 /// Copy piece `p`'s rectangle out of its decoded (native-order) segment.
 fn place(seg: &[u8], p: &Piece, codec: &Codec) {
-    let row_len = p.seg_cols * codec.samples * codec.itemsize;
+    let row_len = codec.row_len(p.seg_cols);
     scatter(&seg[p.y0 * row_len..p.y1 * row_len], row_len, 0, p.rows(), p, codec, false);
 }
 
@@ -805,7 +1128,7 @@ fn place(seg: &[u8], p: &Piece, codec: &Codec) {
 fn raw(source: &Source, p: &Piece, codec: &Codec) -> Result<usize, String> {
     let (ns, item, swap) = (codec.samples, codec.itemsize, codec.swap());
     let px = ns * item;
-    let row_len = p.seg_cols * px;
+    let row_len = codec.row_len(p.seg_cols);
     let rows = p.rows();
     let width = p.x1 - p.x0;
     let at = |r: usize, x: usize| p.offset + (r * row_len + x * px) as u64;
@@ -819,7 +1142,7 @@ fn raw(source: &Source, p: &Piece, codec: &Codec) -> Result<usize, String> {
     let whole_pixels = !codec.bgr && p.c0 == 0 && p.c1 == ns && p.dst_sample == item
         && p.dst_col == px;
     let direct = whole_pixels && !swap;
-    if direct && p.x0 == 0 && p.x1 == p.seg_cols && p.dst_row == row_len {
+    if direct && codec.row_bytes == 0 && p.x0 == 0 && p.x1 == p.seg_cols && p.dst_row == row_len {
         // the destination has the file's layout: one read straight into it
         // SAFETY: Piece::parse checked the rectangle against the output buffer
         let dst = unsafe { std::slice::from_raw_parts_mut(p.dst as *mut u8, rows * row_len) };
@@ -900,6 +1223,43 @@ fn raw_buffer<R>(n: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn packed_codec(bits: u32, itemsize: usize, big_endian: bool) -> Codec {
+        Codec { kind: Kind::None, itemsize, samples: 1, predictor: 1, big_endian, colour: JpegColour::Auto,
+                jpeg_header: false, eer: (7, 2, 2), gap: 0, bgr: false, hdf5: Vec::new(), hdf5_mask: 0,
+                bits, reverse_bits: false, scaled: None, row_bytes: 0, area: 0 }
+    }
+
+    #[test]
+    fn scaled_values_as_tifffile_computes_them() {
+        let stored: Vec<u8> = [3u16, 0, 65535].iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let mut out = vec![0u8; 12];
+        scale_values(&stored, Scaled { stored: 2, signed: false, square: true, scale: 1.0 / 3.0 }, &mut out);
+        let v: Vec<f32> = out.as_chunks::<4>().0.iter().map(|c| f32::from_ne_bytes(*c)).collect();
+        let third = (1.0f64 / 3.0) as f32;
+        assert_eq!(v, vec![9.0 * third, 0.0, 65535f32 * 65535f32 * third]);
+        scale_values(&stored, Scaled { stored: 2, signed: false, square: false, scale: 2.5 }, &mut out);
+        let v: Vec<f32> = out.as_chunks::<4>().0.iter().map(|c| f32::from_ne_bytes(*c)).collect();
+        assert_eq!(v, vec![7.5, 0.0, 65535.0 * 2.5]);
+    }
+
+    #[test]
+    fn packed_samples_unpack_as_tiff_packs_them() {
+        let corrupt = |e: String| e;
+        // 12-bit: two rows of 3 samples, each row starting on a byte (5 bytes per row)
+        let data = [0xAB, 0xC1, 0x23, 0x45, 0x60, 0xFF, 0xF0, 0x00, 0x00, 0x10];
+        let mut seg = vec![0u8; 2 * 3 * 2];
+        decode_packed(&data, &packed_codec(12, 2, false), 2, 3, &mut seg, &corrupt).unwrap();
+        let v: Vec<u16> = seg.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        assert_eq!(v, vec![0xABC, 0x123, 0x456, 0xFFF, 0x000, 0x001]);
+        // 24-bit in a little-endian file: whole bytes, little-endian
+        let mut seg = vec![0u8; 4];
+        decode_packed(&[1, 2, 3], &packed_codec(24, 4, false), 1, 1, &mut seg, &corrupt).unwrap();
+        assert_eq!(u32::from_le_bytes(seg[..].try_into().unwrap()), 0x030201);
+        // ... and big-endian: one bit stream, most significant first
+        decode_packed(&[1, 2, 3], &packed_codec(24, 4, true), 1, 1, &mut seg, &corrupt).unwrap();
+        assert_eq!(u32::from_le_bytes(seg[..].try_into().unwrap()), 0x010203);
+    }
 
     #[test]
     fn horizontal_predictor_sums_per_sample() {

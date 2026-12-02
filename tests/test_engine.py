@@ -52,7 +52,8 @@ def files(tmp_path_factory):
 @pytest.fixture
 def counted(monkeypatch):
     """The pieces handed to the engine during a test (a lone uncompressed piece
-    among them, which ``run_plans`` then reads on the Python path)."""
+    among them, which ``run_plans`` then reads on the Python path), and the rows of
+    plans the Rust CZI model makes (Workplan RP1)."""
     seen = {"pieces": 0}
     add = _engine.Batch.add
 
@@ -61,6 +62,27 @@ def counted(monkeypatch):
         add(self, *args, **kwargs)
         seen["pieces"] += len(self.rows) - n
     monkeypatch.setattr(_engine.Batch, "add", counting)
+    from micro_reader.backends import _czi_rust
+    read = _czi_rust._engine_read
+
+    def counting_rust(eng, rows, *args):
+        seen["pieces"] += len(rows)
+        return read(eng, rows, *args)
+    monkeypatch.setattr(_czi_rust, "_engine_read", counting_rust)
+    # the TIFF image model's reads (MICRO_READER_TIFF=rust): its rows go to the engine
+    # directly or through a batch
+    from micro_reader.backends import _tiff_model
+    model_read, model_add = _tiff_model._engine_read, _tiff_model._add_rows
+
+    def counting_model_read(eng, rows, *args):
+        seen["pieces"] += len(rows)
+        return model_read(eng, rows, *args)
+
+    def counting_model_add(batch, image, rows, tables):
+        seen["pieces"] += len(rows)
+        return model_add(batch, image, rows, tables)
+    monkeypatch.setattr(_tiff_model, "_engine_read", counting_model_read)
+    monkeypatch.setattr(_tiff_model, "_add_rows", counting_model_add)
     return seen
 
 
@@ -464,9 +486,10 @@ def test_czi_overlapping_tiles_on_the_engine(tmp_path, compression, separate, co
 
 
 @pytest.mark.parametrize("name", CZI_CODEC_CASES)
-def test_czi_codecs_on_the_engine(tmp_path, name, counted):
-    """Every compression the engine decodes, against the Python path; chunked
-    subblocks stay on the Python path."""
+def test_czi_codecs_on_the_engine(tmp_path, name, counted, monkeypatch):
+    """Every compression the engine decodes, against the Python path (chunked subblocks
+    too, Workplan MR56): on the CZI Rust route, which hands every codec to the engine."""
+    monkeypatch.setenv("MICRO_READER_CZI", "rust")
     tcc = pytest.importorskip("test_czi_codecs")
     if name.startswith("jpegxr") and not _engine.has("HAS_JXRLIB"):
         pytest.skip("micro-reader-core built without jxrlib")
@@ -476,17 +499,19 @@ def test_czi_codecs_on_the_engine(tmp_path, name, counted):
     got = _czi_both_paths(path, 4, keys)
     diff = np.abs(got[0][0][0, 0, 0].astype(np.int64) - expected.astype(np.int64))
     assert diff.max() <= tol
-    assert (counted["pieces"] > 0) == (not name.startswith("chunked"))
+    assert counted["pieces"] > 0
 
 
 def test_czi_tiles_too_large_to_decode_whole_stay_on_the_python_path(tmp_path, counted,
                                                                       monkeypatch):
-    """A compressed tile the memory budget says to stream is the Python path's
-    (decoded in parts); uncompressed tiles still go to the engine."""
+    """A compressed tile larger than the whole memory budget is the Python path's (decoded
+    in parts); within the budget the engine decodes it whole (as TIFF segments)."""
     tc = pytest.importorskip("test_czi")
     from micro_reader import _memory
     path, expected, _ = tc._write(tmp_path, "zstd1_mosaic")
-    monkeypatch.setattr(_memory, "should_stream", lambda nbytes: True)
+    from micro_reader.backends import _czi_rust
+    monkeypatch.setattr(_czi_rust, "_stream_bytes", lambda: 1)          # the model's rule
+    monkeypatch.setattr(_memory, "should_stream", lambda nbytes: True)  # the Python path's
     with micro_reader.open(path, tiles="mosaic") as f:
         np.testing.assert_array_equal(f.images[0][...], expected[0])
     assert counted["pieces"] == 0

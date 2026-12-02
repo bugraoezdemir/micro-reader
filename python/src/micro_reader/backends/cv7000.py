@@ -68,6 +68,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import replace
 from datetime import datetime
 
+from .. import _routes
 from .. import _parts
 from .._base import File
 from .._errors import CorruptFileError, UnsupportedFormatError
@@ -75,6 +76,7 @@ from .._fileset import (Members, PlaneImage, check_times, keep_fields, ragged_fi
                         z_parts)
 from .._metadata import Channel, Metadata, color_hex, quantity
 from .._plate import Plate, Well, layout, row_label, well_system, well_systems
+from . import _rules
 
 NAME = "cv7000"
 #: the index file of a set: a folder holding it opens it (docs/COMPOSITE.md)
@@ -125,12 +127,14 @@ def _main_entry(folder: str):
     return main
 
 
+@_rules.rule
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test (reads nothing but the folder listing
     *folders* caches): a settings or entry file next to a ``.mlf``."""
     return name.lower().endswith(SIDE_EXTENSIONS) and DATA.lower() in folders.names(folder)
 
 
+@_rules.rule
 def owner(path: str, head):
     """The entry, export and settings files of a measurement folder are
     parts of its main file (module docstring); so are its planes, read
@@ -150,11 +154,13 @@ def owner(path: str, head):
     return _parts.Part(main, main, member=member)
 
 
+@_rules.rule
 def may_index(name: str) -> bool:
     """``group_files``' cheap test (reads nothing): a measurement is entered by its ``.wpi``, ``.mrf`` or ``.mlf``."""
     return name.lower().endswith(('.wpi', '.mrf', '.mlf'))
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return b"yokogawa.co.jp/BTS" in head and ENTRY_ROOT.search(head) is not None
 
@@ -268,6 +274,12 @@ class _CVFile(File):
     format = "cv7000"
 
     def __init__(self, path: str):
+        if _routes.rust("CV7000"):
+            # the Rust route (the default since the speed session, decision MR-16)
+            from . import _cv7000_rust
+            if _cv7000_rust.available():
+                _cv7000_rust.build(self, path)
+                return
         self.path = path
         self._members = Members()
         folder = os.path.dirname(os.path.abspath(path))

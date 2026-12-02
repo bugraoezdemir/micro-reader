@@ -33,6 +33,19 @@ jobs:
     with:
       crate: core
 
+  formats:
+    # the format parsers (formats/, micro-reader-formats; DICOM first, DCM3) are pure Rust: unit tests
+    # and clippy run here; micro-reader-core builds the crate into the Python module
+    name: format parsers (cargo test, clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: unit tests and clippy
+        working-directory: formats
+        run: |
+          cargo test --locked
+          cargo clippy --all-targets --locked -- -D warnings
+
   licences:
     name: licence notices current
     runs-on: ubuntu-latest
@@ -76,6 +89,12 @@ jobs:
       # Python path with the reference decoders (test_engine.py compares the engine
       # with the Python path on the native decoders)
       - name: tests (read engine, native decoders)
+        run: python -m pytest -q
+      # every format is read in Rust by default (Workplan MR48); the Python route stays
+      # behind MICRO_READER_<FORMAT>=python for a few minor releases (MR47): tested here
+      - name: tests (Python route, every format)
+        env:
+          MICRO_READER_ROUTE: python
         run: python -m pytest -q
       - name: tests (Python path, reference decoders)
         env:

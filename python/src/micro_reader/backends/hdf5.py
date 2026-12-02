@@ -44,6 +44,9 @@ BAND = re.compile(r"(\d+(?:\.\d+)?)\s*([-/])\s*(\d+(?:\.\d+)?)")
 
 
 def sniff(head: bytes, path: str) -> bool:
+    core = _hdf5.rust_rules()
+    if core is not None:
+        return core.hdf5_sniff(NAME, bytes(head), path)
     return _hdf5.is_hdf5(head) and _hdf5.kind(path) in FORMATS
 
 
@@ -177,7 +180,7 @@ def _luxendo(h5, path, reader, resolutions) -> list:
 # -- Fiji HDF5 (Vibez) ----------------------------------------------------------
 
 def _datasets_with_sizes(h5) -> list:
-    import h5py
+    h5py = _hdf5.h5py_module()
     found = []
     h5.visititems(lambda n, o: found.append(n) if isinstance(o, h5py.Dataset)
                   and "element_size_um" in o.attrs else None)
@@ -241,7 +244,18 @@ class _Hdf5File(File):
         self._h5.close()
 
 
-def open(path: str, tiles: str = "separate", resolutions: str = "base") -> _Hdf5File:  # noqa: A001 - backend protocol
+def open(path: str, tiles: str = "separate", resolutions: str = "base"):  # noqa: A001 - backend protocol
+    from .. import _routes
+    if _routes.rust("HDF5"):
+        # the model in Rust (Workplan MR5, MR56): layout, images, metadata, reads; no h5py
+        from . import _h5_model
+        if _h5_model.available():
+            return _h5_model.open(path, NAME, tiles, resolutions, lambda: open_python(path, tiles, resolutions))
+    return open_python(path, tiles, resolutions)
+
+
+def open_python(path: str, tiles: str = "separate", resolutions: str = "base") -> _Hdf5File:
+    """The file on the Python route (h5py): the reference in tests."""
     h5py = _hdf5.h5py_module("reading HDF5 files")
     try:
         h5 = h5py.File(path, "r")

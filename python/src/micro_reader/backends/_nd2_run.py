@@ -202,7 +202,8 @@ class _Nd2RunFile(File):
     format = "nd2-run"
 
     def __init__(self, path: str):
-        from .nd2 import Nd2Parser, _Nd2Image
+        from .nd2 import parser_classes
+        Nd2Parser, _Nd2Image = parser_classes()
         folder = os.path.dirname(os.path.abspath(path))
         paths = run_files(folder)
         self._parsers = []
@@ -257,8 +258,8 @@ class _Nd2RunFile(File):
         super().__init__(path, images, plates=[plate])
 
     def _declare_coordinate_systems(self):
-        from ._nd2_metadata import STAGE, placed
-        return (CoordinateSystem(STAGE),) if any(placed(n.picture) for n in self._parsers) else ()
+        from ._nd2_metadata import STAGE
+        return (CoordinateSystem(STAGE),) if any(n.placed() for n in self._parsers) else ()
 
     def close(self) -> None:
         super().close()

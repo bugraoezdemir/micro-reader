@@ -185,7 +185,15 @@ NDPI = [p for p in [
 ] if p.exists()]
 
 
+#: the Rust route with tifffile blocked for micro-reader (MICRO_READER_TEST_NO_TIFFFILE,
+#: Workplan MR56 stage 6): tests of tifffile's own decoders do not apply
+TIFFFILE_DECODERS = pytest.mark.skipif(
+    os.environ.get("MICRO_READER_TEST_NO_TIFFFILE") == "1" and os.environ.get("MICRO_READER_TIFF", os.environ.get("MICRO_READER_ROUTE", "rust")) == "rust",
+    reason="tifffile's own decoders (tifffile blocked for micro-reader)")
+
+
 @needs_turbo
+@TIFFFILE_DECODERS
 @pytest.mark.skipif(not NDPI, reason="no NDPI slides in the data folder")
 @pytest.mark.parametrize("path", NDPI, ids=lambda p: p.name)
 def test_ndpi_native_route_is_tifffiles(path, monkeypatch):
@@ -205,7 +213,8 @@ def test_ndpi_native_route_is_tifffiles(path, monkeypatch):
             backend = image
             while getattr(backend, "source", None) is not None:   # axes / RGB wrappers
                 backend = backend.source
-            assert (tiff.own_codec(backend._key) == "jpeg") is with_turbo
+            # micro-reader's own decoder (both routes name it so); without libjpeg-turbo, tifffile's
+            assert (backend._codec == "jpeg") is with_turbo
             fixed = {a: 0 for a in image.axes if a not in "yxc"}
             return [image.read(y=ys, x=xs, **fixed) for ys, xs in regions(image)]
 

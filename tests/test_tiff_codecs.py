@@ -4,6 +4,7 @@ files written by tifffile + imagecodecs, compared with tifffile's reading.
 Also the reference path (no native module) and the fallback to tifffile."""
 from __future__ import annotations
 
+import os
 import sys
 
 import numpy as np
@@ -215,6 +216,14 @@ def test_jpeg_tables_are_joined(tmp_path, photometric, shape):
         assert np.abs(series[...].astype(int) - data.astype(int)).mean() < 3   # really the image
 
 
+#: the Rust route with tifffile blocked for micro-reader (MICRO_READER_TEST_NO_TIFFFILE,
+#: Workplan MR56 stage 6): tests of tifffile's own decoders do not apply
+TIFFFILE_DECODERS = pytest.mark.skipif(
+    os.environ.get("MICRO_READER_TEST_NO_TIFFFILE") == "1" and os.environ.get("MICRO_READER_TIFF", os.environ.get("MICRO_READER_ROUTE", "rust")) == "rust",
+    reason="tifffile's own decoders (tifffile blocked for micro-reader)")
+
+
+@TIFFFILE_DECODERS
 def test_other_compressions_go_to_tifffile(tmp_path):
     """LERC is not one of micro-reader's codecs: tifffile (imagecodecs) decodes it."""
     data = _data(GREY, "f4")
@@ -229,6 +238,7 @@ def test_other_compressions_go_to_tifffile(tmp_path):
         np.testing.assert_array_equal(series[...], tifffile.imread(path))
 
 
+@TIFFFILE_DECODERS
 def test_missing_imagecodecs_is_explained(tmp_path, monkeypatch):
     """When tifffile's decoder fails and imagecodecs is not installed, the
     error names the compression and the package."""
@@ -392,6 +402,7 @@ def test_eer_reference_path(tmp_path, monkeypatch):
         np.testing.assert_array_equal(img.images[0][...], truth)
 
 
+@TIFFFILE_DECODERS
 def test_eer_codes_without_eer_metadata_are_not_claimed(tmp_path):
     """Compression 65000-65002 without Falcon's metadata tag is not EER
     (a private code range): left to tifffile, as tifffile leaves it."""

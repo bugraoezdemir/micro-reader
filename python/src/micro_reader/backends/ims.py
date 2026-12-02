@@ -47,6 +47,9 @@ STAGE = system_id("stage")
 
 def sniff(head: bytes, path: str) -> bool:
     # every HDF5 file the other HDF5 backends (tried before this one) did not take
+    core = _hdf5.rust_rules()
+    if core is not None:
+        return core.hdf5_sniff(NAME, bytes(head), path)
     return _hdf5.is_hdf5(head)
 
 
@@ -83,7 +86,7 @@ def _linked(group, name: str):
 
 def _link_target(group, t: int, c: int) -> str:
     """Where ``TimePoint t / Channel c`` (or its Data) links to, for messages."""
-    import h5py
+    h5py = _hdf5.h5py_module()
     try:
         for name in (f"TimePoint {t}/Channel {c}", f"TimePoint {t}/Channel {c}/Data"):
             parent, last = name.rsplit("/", 1)
@@ -103,6 +106,9 @@ PART_NAME = re.compile(r"^(?P<stem>.+)--C\d+--T\d+\.h5$", re.IGNORECASE)
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test: a part file of a multi-file Imaris set, or the ``.h5``
     copy of its ``.ims``."""
+    core = _hdf5.rust_rules()
+    if core is not None:
+        return any(n in folders.names(folder) for n in core.ims_may_own(name))
     m = PART_NAME.match(name)
     if m:
         return any(m["stem"].lower() + s in folders.names(folder) for s in (".ims", ".h5"))
@@ -114,6 +120,10 @@ def owner(path: str, head):
     """A part file ``<name>--Cxx--Txxxxx.h5`` belongs to ``<name>.ims`` (or the
     ``.h5`` copy FileConverter also writes); it is no image on its own.  That copy
     links the same parts as the ``.ims`` beside it: one set, not two."""
+    from . import _rust_owner
+    part = _rust_owner.owner("ims", "MICRO_READER_HDF5", path, head)   # the Rust rule, on the Rust route
+    if part is not _rust_owner.PYTHON:
+        return part
     name, folder = os.path.basename(path), os.path.dirname(path)
     m = PART_NAME.match(name)
     if head is None:
@@ -357,7 +367,18 @@ def _refuse(h5, path: str, found) -> UnsupportedFormatError:
         f"Its datasets: {shown}")
 
 
-def open(path: str, tiles: str = "separate", resolutions: str = "base") -> _ImsFile:  # noqa: A001 - backend protocol name
+def open(path: str, tiles: str = "separate", resolutions: str = "base"):  # noqa: A001 - backend protocol name
+    from .. import _routes
+    if _routes.rust("HDF5"):
+        # the model in Rust (Workplan MR5, MR56): layout, images, metadata, reads; no h5py
+        from . import _h5_model
+        if _h5_model.available():
+            return _h5_model.open(path, NAME, tiles, resolutions, lambda: open_python(path, tiles, resolutions))
+    return open_python(path, tiles, resolutions)
+
+
+def open_python(path: str, tiles: str = "separate", resolutions: str = "base") -> _ImsFile:
+    """The file on the Python route (h5py): the reference in tests."""
     h5py = _hdf5.h5py_module("reading HDF5 files (Imaris, ilastik, BigDataViewer)")
     try:
         h5 = h5py.File(path, "r")

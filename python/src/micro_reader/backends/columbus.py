@@ -27,6 +27,7 @@ import xml.etree.ElementTree as ET
 
 from .. import _parts
 from .harmony import _HarmonyFile
+from . import _rules
 
 NAME = "columbus"
 #: the index file of a set: a folder holding it opens it (docs/COMPOSITE.md)
@@ -40,16 +41,19 @@ PLANE_NAME = re.compile(r"\d+-\d+(?:-\d+)?\.tiff?")
 NAMESPACE = b"http://www.perkinelmer.com/Columbus"
 
 
+@_rules.rule
 def may_index(name: str) -> bool:
     """``group_files``' cheap test (reads nothing): the image index's name."""
     return name.lower() == IMAGE_INDEX
 
 
+@_rules.rule
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test: Columbus's other index files may be parts."""
     return name.lower().endswith(SUFFIXES)
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return b"EvaluationInputData" in head and NAMESPACE in head
 
@@ -86,6 +90,10 @@ def _referenced(measurement_index: str):
 def owner(path: str, head):
     """``MeasurementIndex.ColumbusIDX.xml``, ``ImageIndex.ColumbusIDX.csv`` and
     a folder holding an index are parts of the image index (module docstring)."""
+    from . import _rust_owner
+    part = _rust_owner.owner("columbus", "MICRO_READER_HARMONY", path, head)   # the Rust rule, on the Rust route
+    if part is not _rust_owner.PYTHON:
+        return part
     if os.path.isdir(path):
         index = _named(path, IMAGE_INDEX)
         if index is not None:

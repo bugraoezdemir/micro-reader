@@ -41,12 +41,14 @@ import io
 import os
 import re
 
+from .. import _routes
 from .. import _parts
 from .._base import File
 from .._errors import CorruptFileError, UnsupportedFormatError
 from .._fileset import Members, PlaneImage, keep_fields
 from .._metadata import Channel, Metadata
 from .._plate import Plate, Well, layout, row_label
+from . import _rules
 
 NAME = "metaxpress"
 #: the index file of a set: a folder holding it opens it (docs/COMPOSITE.md)
@@ -66,6 +68,7 @@ def _projection_folder(name: str) -> bool:
     return ZSTEP_FOLDER.match(name) is not None and int(name.split("_", 1)[1]) == 0
 
 
+@_rules.rule
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test (reads nothing): a ``_thumb`` TIFF may be
     a plate's preview, a TIFF in ``ZStep_0`` its projection; an ``.HTD`` in a
@@ -97,6 +100,7 @@ def _plate_htd(folder: str, base: str):
     return None
 
 
+@_rules.rule
 def owner(path: str, head):
     """A plate's planes (read alone with ``open(multifile=False)``), its ``_thumb``
     previews, the projection TIFFs in ``ZStep_0`` (not read: not planes of the z
@@ -126,11 +130,13 @@ def owner(path: str, head):
     return _parts.Part(htd, htd, standalone=True)
 
 
+@_rules.rule
 def may_index(name: str) -> bool:
     """``group_files``' cheap test (reads nothing): the plate is an ``.HTD`` file."""
     return name.lower().endswith(('.htd',))
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return MAGIC in head[:64]
 
@@ -201,6 +207,12 @@ class _MetaXpressFile(File):
     format = "metaxpress"
 
     def __init__(self, path: str):
+        if _routes.rust("METAXPRESS"):
+            # the Rust route (the default since the speed session, decision MR-16)
+            from . import _metaxpress_rust
+            if _metaxpress_rust.available():
+                _metaxpress_rust.build(self, path)
+                return
         self.path = path
         self._members = Members()
         with open_text(path) as fh:

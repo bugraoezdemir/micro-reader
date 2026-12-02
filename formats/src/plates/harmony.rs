@@ -1,0 +1,360 @@
+//! PerkinElmer / Revvity Harmony plates (Operetta, Opera Phenix) and Columbus exports, as
+//! micro-reader's Python reader (backends/harmony.py) reads them: an index file
+//! (`Images/Index.idx.xml`) listing one `<Image>` per plane -- its file (`URL`, with a
+//! `BufferNo` the page of a multi-page TIFF), well (1-based `Row` / `Col`), `FieldID`,
+//! `PlaneID`, `TimepointID`, `ChannelID`.
+//!
+//! - One image per field, axes `t c z y x` in the order of the IDs; indices plate 0,
+//!   acquisition 0, well (the wells with images, row then column), field `FieldID - 1`.
+//! - Harmony 5.2 / 6 keep what a channel's planes share once in `Maps/Map/Entry`; each
+//!   `<Image>` takes the entries of its channel it lacks.
+//! - Metadata: pixel sizes, z and t steps between planes, channel names and wavelengths,
+//!   and the field's first pixel relative to its well's centre (y flipped).
+
+use std::path::{Path, PathBuf};
+
+use crate::error::{Error, ErrorKind, Result};
+use crate::model::Quantity;
+use crate::units;
+
+use super::{keep_fields, layout, quoted, row_label, Member};
+
+fn corrupt(m: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Malformed, m)
+}
+
+fn unsupported(m: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Unsupported, m)
+}
+
+/// One child of an `<Image>`: its text and its `Unit` / `BufferNo` attributes.
+#[derive(Debug, Clone)]
+struct Child {
+    name: String,
+    text: Option<String>,
+    unit: Option<String>,
+    buffer: Option<String>,
+}
+
+/// An `<Image>` (with what the Maps add).
+#[derive(Debug, Clone, Default)]
+struct Entry {
+    children: Vec<Child>,
+}
+
+impl Entry {
+    fn find(&self, name: &str) -> Option<&Child> {
+        self.children.iter().find(|c| c.name == name)
+    }
+
+    /// `_text`: the stripped text, or None.
+    fn text(&self, name: &str) -> Option<String> {
+        self.find(name).and_then(|c| c.text.as_ref()).map(|t| t.trim().to_string())
+    }
+
+    fn int(&self, name: &str) -> Result<i64> {
+        self.text(name).and_then(|v| v.parse::<i64>().ok())
+            .ok_or_else(|| corrupt(format!("Harmony index: an <Image> without a whole-number <{name}>")))
+    }
+
+    /// `_value`: a length / time / wavelength with its `Unit`.
+    fn value(&self, name: &str, positive: bool) -> Option<Quantity> {
+        let c = self.find(name)?;
+        units::quantity(c.text.as_deref(), c.unit.as_deref(), positive, None)
+    }
+}
+
+fn local(n: &roxmltree::Node) -> String {
+    n.tag_name().name().to_string()
+}
+
+fn elements<'a, 'i>(n: roxmltree::Node<'a, 'i>, name: &'a str) -> impl Iterator<Item = roxmltree::Node<'a, 'i>> + 'a {
+    n.children().filter(move |c| c.is_element() && c.tag_name().name() == name)
+}
+
+/// `root.findall("{*}a/{*}b/...")`.
+fn path<'a, 'i>(root: roxmltree::Node<'a, 'i>, names: &[&'a str]) -> Vec<roxmltree::Node<'a, 'i>> {
+    let mut nodes = vec![root];
+    for name in names {
+        nodes = nodes.into_iter().flat_map(|n| elements(n, name).collect::<Vec<_>>()).collect();
+    }
+    nodes
+}
+
+fn child_of(n: roxmltree::Node) -> Child {
+    Child { name: local(&n), text: n.text().map(str::to_string), unit: n.attribute("Unit").map(str::to_string),
+            buffer: n.attribute("BufferNo").map(str::to_string) }
+}
+
+/// Field metadata, as quantities.
+#[derive(Debug, Clone, Default)]
+pub struct Meta {
+    pub pixel_sizes: Vec<(&'static str, Quantity)>,
+    pub position: Vec<(&'static str, Quantity)>,
+    /// name, emission, excitation
+    pub channels: Vec<(Option<String>, Option<Quantity>, Option<Quantity>)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Field {
+    pub name: String,
+    pub well: usize,
+    pub field: i64,
+    /// (t, c, z) indices -> file
+    pub planes: Vec<((usize, usize, usize), Member)>,
+    pub meta: Meta,
+}
+
+#[derive(Debug, Clone)]
+pub struct Harmony {
+    pub format: String,
+    pub pages: bool,
+    pub plate_name: String,
+    pub rows: u64,
+    pub columns: u64,
+    /// the wells with images: (row, column)
+    pub wells: Vec<(u64, u64)>,
+    /// (kind: "missing" or "layout", text)
+    pub warnings: Vec<(&'static str, String)>,
+    /// t, c, z, y, x
+    pub shape: (usize, usize, usize, i64, i64),
+    pub first: Member,
+    pub fields: Vec<Field>,
+}
+
+fn decode(data: &[u8]) -> String {
+    if data.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = data[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data)).into_owned()
+}
+
+/// `_measurement_name`: the folder above `Images`, or the folder itself.
+fn measurement_name(folder: &Path) -> String {
+    let mut f = folder.to_path_buf();
+    if f.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == "images") {
+        f = f.parent().map(Path::to_path_buf).unwrap_or_default();
+    }
+    f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+type Plane = (i64, i64, i64);
+type Key = (i64, i64, i64);
+/// A field's listed planes and their files (None: no usable URL).
+type Listed = Vec<(Plane, Option<Member>)>;
+
+/// `_entry(t, c, z)`: the first listed plane (by position) matching.
+fn entry_at(entries: &[((usize, usize, usize), Entry)], t: Option<usize>, c: Option<usize>, z: Option<usize>) -> Option<&Entry> {
+    entries.iter().find(|((tt, cc, zz), _)| t.is_none_or(|v| v == *tt) && c.is_none_or(|v| v == *cc) && z.is_none_or(|v| v == *zz))
+        .map(|(_, e)| e)
+}
+
+fn step(entries: &[((usize, usize, usize), Entry)], name: &str, a: (usize, usize, usize), b: (usize, usize, usize), absolute: bool) -> Option<Quantity> {
+    let qa = entry_at(entries, Some(a.0), Some(a.1), Some(a.2))?.value(name, false)?;
+    let qb = entry_at(entries, Some(b.0), Some(b.1), Some(b.2))?.value(name, false)?;
+    if qa.unit != qb.unit {
+        return None;
+    }
+    let d = qb.value - qa.value;
+    units::quantity_of(if absolute { d.abs() } else { d }, Some(qa.unit), true, None)
+}
+
+pub fn open(path: &Path, columbus: bool) -> Result<Harmony> {
+    let at = quoted(path);
+    let text = decode(&std::fs::read(path)?);
+    let opt = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+    let doc = roxmltree::Document::parse_with_options(&text, opt).map_err(|e| corrupt(format!("{at}: not readable XML ({e})")))?;
+    let root = doc.root_element();
+    // Maps: what a channel's planes share (the first value of each name)
+    let mut per_channel: Vec<(Option<String>, Vec<Child>)> = Vec::new();
+    for entry in path_of(root, &["Maps", "Map", "Entry"]) {
+        let id = entry.attribute("ChannelID").map(str::to_string);
+        let k = match per_channel.iter().position(|(c, _)| *c == id) {
+            Some(k) => k,
+            None => {
+                per_channel.push((id, Vec::new()));
+                per_channel.len() - 1
+            }
+        };
+        for c in entry.children().filter(|c| c.is_element()) {
+            let child = child_of(c);
+            if !per_channel[k].1.iter().any(|x| x.name == child.name) {
+                per_channel[k].1.push(child);
+            }
+        }
+    }
+    let images: Vec<Entry> = path_of(root, &["Images", "Image"]).into_iter().map(|e| {
+        let mut entry = Entry { children: e.children().filter(|c| c.is_element()).map(child_of).collect() };
+        if !per_channel.is_empty() {
+            let ch = entry.text("ChannelID");
+            if let Some((_, values)) = per_channel.iter().find(|(id, _)| *id == ch) {
+                let have: Vec<String> = entry.children.iter().map(|c| c.name.clone()).collect();
+                entry.children.extend(values.iter().filter(|v| !have.contains(&v.name)).cloned());
+            }
+        }
+        entry
+    }).collect();
+    let format = if columbus {
+        "columbus".to_string()
+    } else {
+        let ns = root.tag_name().namespace().unwrap_or("");
+        let version = ns.rsplit('/').next().unwrap_or("");
+        format!("harmony-{}", version.replace("Harmony", "").to_lowercase())
+    };
+    let pages = path_of(root, &["Images", "Image", "URL"]).iter().any(|u| u.attribute("BufferNo").is_some());
+    let plates = path_of(root, &["Plates", "Plate"]);
+    if plates.len() != 1 {
+        return Err(unsupported(format!("{at}: {} plates in one Harmony index; micro-reader reads one plate per index file for now", plates.len())));
+    }
+    let plate = Entry { children: plates[0].children().filter(|c| c.is_element()).map(child_of).collect() };
+    let (rows, columns) = (plate.int("PlateRows")?, plate.int("PlateColumns")?);
+    let folder = std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+    // the planes listed per field, in index order
+    let mut listed: Vec<(Key, Vec<(Plane, usize)>)> = Vec::new();
+    let mut flims: Vec<Option<String>> = Vec::new();
+    for (i, e) in images.iter().enumerate() {
+        let key = (e.int("Row")? - 1, e.int("Col")? - 1, e.int("FieldID")?);
+        let plane = (e.int("TimepointID")?, e.int("ChannelID")?, e.int("PlaneID")?);
+        let k = match listed.iter().position(|(k, _)| *k == key) {
+            Some(k) => k,
+            None => {
+                listed.push((key, Vec::new()));
+                listed.len() - 1
+            }
+        };
+        match listed[k].1.iter_mut().find(|(p, _)| *p == plane) {
+            Some(slot) => slot.1 = i,
+            None => listed[k].1.push((plane, i)),
+        }
+        let f = e.text("FlimID");
+        if !flims.contains(&f) {
+            flims.push(f);
+        }
+    }
+    if flims.len() > 1 {
+        return Err(unsupported(format!("{at}: FLIM plates (several FlimID) are not read yet")));
+    }
+    if listed.is_empty() {
+        return Err(corrupt(format!("{at}: the Harmony index lists no images")));
+    }
+    let sorted = |f: &dyn Fn(&Plane) -> i64| -> Vec<i64> {
+        let mut v: Vec<i64> = listed.iter().flat_map(|(_, p)| p.iter().map(|(pl, _)| f(pl))).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let (tps, chs, pls) = (sorted(&|p| p.0), sorted(&|p| p.1), sorted(&|p| p.2));
+    let mut wanted: Vec<Plane> = Vec::with_capacity(tps.len() * chs.len() * pls.len());
+    for t in &tps {
+        for c in &chs {
+            for z in &pls {
+                wanted.push((*t, *c, *z));
+            }
+        }
+    }
+    let url = |e: &Entry| -> Result<Option<Member>> {
+        let Some(u) = e.text("URL").filter(|u| !u.is_empty()) else { return Ok(None) };
+        let p = folder.join(&u);
+        if !pages {
+            return Ok(Some(Member { path: p, page: None }));
+        }
+        let b = e.find("URL").and_then(|c| c.buffer.clone()).filter(|s| !s.is_empty());
+        let page = match b {
+            None => 0,
+            Some(s) => s.trim().parse::<u64>().map_err(|_| corrupt(format!("{at}: a URL BufferNo is not a whole number")))?,
+        };
+        Ok(Some(Member { path: p, page: Some(page) }))
+    };
+    let fields: Vec<(Key, Listed)> = listed.iter().map(|(k, planes)| {
+        Ok((*k, planes.iter().map(|(p, i)| Ok((*p, url(&images[*i])?))).collect::<Result<Vec<_>>>()?))
+    }).collect::<Result<_>>()?;
+    let (kept, missing_warning) = keep_fields(&fields, &wanted, &at, |k: &Key| format!("({}, {}, {})", k.0, k.1, k.2))?;
+    let mut wells_rc: Vec<(u64, u64)> = kept.iter().map(|((r, c, _), _)| (*r as u64, *c as u64)).collect();
+    wells_rc.sort_unstable();
+    wells_rc.dedup();
+    let first_key = kept[0].0;
+    let first_plane = kept[0].1[0].0;
+    let first_listed = &listed.iter().find(|(k, _)| *k == first_key).unwrap().1;
+    let first_e = &images[first_listed.iter().find(|(p, _)| *p == first_plane).unwrap().1];
+    let shape_yx = (first_e.int("ImageSizeY")?, first_e.int("ImageSizeX")?);
+    let first = kept[0].1[0].1.clone();
+    let shape = (tps.len(), chs.len(), pls.len(), shape_yx.0, shape_yx.1);
+    let index = |p: &Plane| (tps.binary_search(&p.0).unwrap(), chs.binary_search(&p.1).unwrap(), pls.binary_search(&p.2).unwrap());
+    let plate_name = plate.text("Name").filter(|s| !s.is_empty())
+        .or_else(|| plate.text("PlateID").filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| measurement_name(&folder));
+    let base = if plate_name.is_empty() { path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { plate_name.clone() };
+    let ((rows_l, cols_l), layout_warning) = layout(rows as u64, columns as u64, &wells_rc, &at);
+    let mut warnings: Vec<(&'static str, String)> = Vec::new();
+    warnings.extend(missing_warning.map(|w| ("missing", w)));
+    warnings.extend(layout_warning.map(|w| ("layout", w)));
+    let mut order: Vec<&(Key, Vec<(Plane, Member)>)> = kept.iter().collect();
+    let well_of = |k: &Key| wells_rc.binary_search(&(k.0 as u64, k.1 as u64)).unwrap();
+    order.sort_by_key(|(k, _)| (well_of(k), k.2));
+    let mut out = Vec::new();
+    for (key, planes) in order {
+        let (r, c, f) = *key;
+        let entries: Vec<((usize, usize, usize), Entry)> = {
+            let mut v: Vec<((usize, usize, usize), Entry)> = listed.iter().find(|(k, _)| k == key).unwrap().1.iter()
+                .map(|(p, i)| (index(p), images[*i].clone())).collect();
+            v.sort_by_key(|(p, _)| *p);
+            v
+        };
+        let meta = field_meta(&entries, shape);
+        out.push(Field {
+            name: format!("{base} well {}{} field {}", row_label(r as u64), c + 1, f - 1),
+            well: well_of(key), field: f - 1,
+            planes: planes.iter().map(|(p, m)| (index(p), m.clone())).collect(), meta,
+        });
+    }
+    Ok(Harmony { format, pages, plate_name, rows: rows_l, columns: cols_l, wells: wells_rc, warnings, shape, first, fields: out })
+}
+
+fn path_of<'a, 'i>(root: roxmltree::Node<'a, 'i>, names: &[&'a str]) -> Vec<roxmltree::Node<'a, 'i>> {
+    path(root, names)
+}
+
+/// `_HarmonyImage._read_metadata`.
+fn field_meta(entries: &[((usize, usize, usize), Entry)], shape: (usize, usize, usize, i64, i64)) -> Meta {
+    let mut meta = Meta::default();
+    let Some(first) = entry_at(entries, None, None, None) else { return meta };
+    let (nt, nc, nz, h, w) = shape;
+    let mut sizes: Vec<(&'static str, Option<Quantity>)> = vec![("x", first.value("ImageResolutionX", true)), ("y", first.value("ImageResolutionY", true))];
+    if nz > 1 {
+        sizes.push(("z", step(entries, "PositionZ", (0, 0, 0), (0, 0, 1), true)));
+    }
+    if nt > 1 {
+        sizes.push(("t", step(entries, "MeasurementTimeOffset", (0, 0, 0), (1, 0, 0), false)));
+    }
+    for c in 0..nc {
+        meta.channels.push(match entry_at(entries, None, Some(c), None) {
+            None => (None, None, None),
+            Some(e) => (e.text("ChannelName").filter(|s| !s.is_empty()), e.value("MainEmissionWavelength", true),
+                        e.value("MainExcitationWavelength", true)),
+        });
+    }
+    // the first pixel's centre, relative to the well's centre (y up in the index)
+    for (axis, name, sign, n) in [("x", "PositionX", 1.0, w), ("y", "PositionY", -1.0, h)] {
+        let (Some(q), Some(Some(px))) = (first.value(name, false), sizes.iter().find(|(a, _)| *a == axis).map(|(_, v)| *v)) else { continue };
+        let Some(px) = units::to(px, q.unit) else { continue };
+        if let Some(v) = units::quantity_of(sign * q.value - (n - 1) as f64 / 2.0 * px.value, Some(q.unit), false, None) {
+            meta.position.push((axis, v));
+        }
+    }
+    let plane0 = entry_at(entries, Some(0), Some(0), Some(0)).unwrap_or(first);
+    if let Some(z) = plane0.value("PositionZ", false) {
+        meta.position.push(("z", z));
+    }
+    meta.pixel_sizes = sizes.into_iter().filter_map(|(a, q)| q.map(|q| (a, q))).collect();
+    meta
+}
+
+impl Harmony {
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = self.fields.iter().flat_map(|f| f.planes.iter().map(|(_, m)| m.path.clone())).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+}

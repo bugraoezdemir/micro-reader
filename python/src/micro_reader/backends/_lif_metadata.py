@@ -66,7 +66,29 @@ SESSION_GAP_HOURS = 2.0
 _TICKS_PER_HOUR = 3600 * 10 ** 7
 
 
-def _setting(element):
+# -- the facts of an element ---------------------------------------------------------
+#
+# Everything the metadata and the stage systems read from an image's XML element, as
+# the file writes it (attribute strings, None when absent): ``facts(element)`` takes
+# them with ElementTree; the Rust model (``LifModel.facts``) takes the same from its own
+# parse, so the Leica backend reads no XML in Python on that route. The functions below
+# work on these facts only, so both routes share one logic and one set of errors.
+#
+#   dims:       [(DimID, NumberOfElements, Length, Unit, Origin)] of the DimensionDescriptions
+#   luts:       [LUTName] of the ChannelDescriptions
+#   setting:    None, or {"kind": "camera" | "confocal", "serial": SystemSerialNumber,
+#               "stage": (StagePosX, StagePosY),
+#               "infos": [(Active, LUT, UserDefName, FluoCubeName, ContrastingMethodName,
+#                          EmissionWavelength)] of the WideFieldChannelInfo entries,
+#               "bands": [(Channel, DyeName)] of the MultiBand entries,
+#               "detectors": [(IsActive, DyeName, Channel, Name)] of the Detector entries}
+#   tile_info:  None, or {"flags": (SwapXY, FlipX, FlipY), "tiles": [(FieldX, FieldY, PosX,
+#               PosY)]} of the (first) TileScanInfo attachment
+#   all_tiles:  the Tile entries of every TileScanInfo attachment (tile_position)
+#   unique_id:  the element's UniqueID; timestamps: findtext of Data/Image/TimeStampList
+#   described:  whether the element has Data/Image/ImageDescription
+
+def _setting_element(element):
     for tag in ("ATLConfocalSettingDefinition", "ATLCameraSettingDefinition"):
         found = element.find(f"Data/Image/Attachment[@Name='HardwareSetting']/{tag}")
         if found is None:
@@ -74,6 +96,40 @@ def _setting(element):
         if found is not None:
             return found
     return None
+
+
+def facts(element) -> dict:
+    """The facts of an image element (see above), read with ElementTree."""
+    desc = element.find("Data/Image/ImageDescription")
+    dims = [] if desc is None else [
+        (d.get("DimID"), d.get("NumberOfElements"), d.get("Length"), d.get("Unit"), d.get("Origin"))
+        for d in desc.findall("Dimensions/DimensionDescription")]
+    luts = [] if desc is None else [c.get("LUTName") for c in desc.findall("Channels/ChannelDescription")]
+    found = _setting_element(element)
+    setting = None
+    if found is not None:
+        setting = {
+            "kind": "camera" if found.tag == "ATLCameraSettingDefinition" else "confocal",
+            "serial": found.get("SystemSerialNumber"),
+            "stage": (found.get("StagePosX"), found.get("StagePosY")),
+            "infos": [(w.get("Active"), w.get("LUT"), w.get("UserDefName"), w.get("FluoCubeName"),
+                       w.get("ContrastingMethodName"), w.get("EmissionWavelength"))
+                      for w in found.iter("WideFieldChannelInfo")],
+            "bands": [(b.get("Channel"), b.get("DyeName")) for b in found.iter("MultiBand")],
+            "detectors": [(d.get("IsActive"), d.get("DyeName"), d.get("Channel"), d.get("Name"))
+                          for d in found.iter("Detector")],
+        }
+    info = element.find("Data/Image/Attachment[@Name='TileScanInfo']")
+    tile_info = None if info is None else {
+        "flags": tuple(info.get(k) for k in TILE_FLAGS),
+        "tiles": [(t.get("FieldX"), t.get("FieldY"), t.get("PosX"), t.get("PosY"))
+                  for t in info.findall("Tile")]}
+    return {"dims": dims, "luts": luts, "setting": setting, "tile_info": tile_info,
+            "all_tiles": [(t.get("FieldX"), t.get("FieldY"), t.get("PosX"), t.get("PosY"))
+                          for t in element.findall("Data/Image/Attachment[@Name='TileScanInfo']/Tile")],
+            "unique_id": element.get("UniqueID"),
+            "timestamps": element.findtext("Data/Image/TimeStampList"),
+            "described": desc is not None}
 
 
 #: LAS X's dye catalogue prefixes a dye's name (``Leica/ALEXA 488``)
@@ -89,7 +145,7 @@ def _dye(name):
     return name or None
 
 
-def _channel_names(setting, n_c: int, luts: list) -> tuple:
+def _channel_names(setting: dict, n_c: int, luts: list) -> tuple:
     """``([name or None, ...], [emission or None, ...])`` for the image's *n_c*
     channels from its hardware setting, or ``([], [])`` when the setting does not
     describe exactly them (a sequential scan spreads channels over settings).
@@ -102,12 +158,12 @@ def _channel_names(setting, n_c: int, luts: list) -> tuple:
     ``LUT`` matches the channels' ``LUTName``, in order.  A channel is named as the user
     named it (``UserDefName``), else after its filter cube (``FluoCubeName``), else its
     contrasting method (``FLUO``, ``BF``); its ``EmissionWavelength`` is in nm."""
-    if setting.tag == "ATLCameraSettingDefinition":
-        infos = [w for w in setting.iter("WideFieldChannelInfo") if w.get("Active") == "1"]
+    if setting["kind"] == "camera":
+        infos = [w for w in setting["infos"] if w[0] == "1"]
         if len(infos) != n_c and len(luts) == n_c:
             picked, left = [], list(infos)
             for lut in luts:
-                hit = next((w for w in left if (w.get("LUT") or "").lower() == (lut or "").lower()), None)
+                hit = next((w for w in left if (w[1] or "").lower() == (lut or "").lower()), None)
                 if hit is None:
                     break
                 picked.append(hit)
@@ -115,74 +171,81 @@ def _channel_names(setting, n_c: int, luts: list) -> tuple:
             infos = picked
         if len(infos) != n_c:
             return [], []
-        names = [w.get("UserDefName") or w.get("FluoCubeName") or w.get("ContrastingMethodName") or None
-                 for w in infos]
-        emissions = [quantity(w.get("EmissionWavelength"), "nanometer") for w in infos]
+        names = [w[2] or w[3] or w[4] or None for w in infos]
+        emissions = [quantity(w[5], "nanometer") for w in infos]
         return names, emissions
-    bands = {b.get("Channel"): b.get("DyeName") or None for b in setting.iter("MultiBand")}
-    active = [d for d in setting.iter("Detector") if d.get("IsActive") == "1"]
+    bands = {channel: dye or None for channel, dye in setting["bands"]}
+    active = [d for d in setting["detectors"] if d[0] == "1"]
     if len(active) != n_c:
         return [], []
-    return [_dye(d.get("DyeName") or bands.get(d.get("Channel"))) or d.get("Name") or None
-            for d in active], []
+    return [_dye(d[1] or bands.get(d[2])) or d[3] or None for d in active], []
 
 
-def _stage_position(element, setting, tile) -> dict:
+def _stage_position(f: dict, tile) -> dict:
     """The stage position recorded for the image (*tile*: None) or for its
     tile (``TileScanInfo`` PosX / PosY): {axis: Quantity}.  Both are along
     the image's own axes -- checked on a LAS tile scan against LAS's merged
     image: a tile with +PosX sits further along x, whatever the scanner's
     SwapXY / FlipX / FlipY (which describe the scan, not the stage)."""
     if tile is not None:
-        tiles = _placed_tiles(element)
+        tiles = _placed_tiles(f)
         if tile >= len(tiles):
             return {}
-        source, names = tiles[tile], ("PosX", "PosY")
-    elif setting is not None:
-        source, names = setting, ("StagePosX", "StagePosY")
-    else:
-        return {}
-    return _xy(source, names)
+        return _xy(tiles[tile][2:4])
+    if f["setting"] is not None:
+        return _xy(f["setting"]["stage"])
+    return {}
 
 
-def _xy(source, names) -> dict:
-    out = {a: quantity(source.get(n), "m", positive=False) for a, n in zip("xy", names)}
+def _xy(values) -> dict:
+    out = {a: quantity(v, "m", positive=False) for a, v in zip("xy", values)}
     return out if all(out.values()) else {}
 
 
-def _placed_tiles(element) -> list:
+def _placed_tiles(f: dict) -> list:
     """The ``Tile`` entries of a tile scan, or [] when the scan has none or
     has SwapXY / FlipX / FlipY set (tile positions in another frame: not
     verified)."""
-    info = element.find("Data/Image/Attachment[@Name='TileScanInfo']")
-    if info is None or any(info.get(k, "0") != "0" for k in TILE_FLAGS):
+    info = f["tile_info"]
+    if info is None or any((v if v is not None else "0") != "0" for v in info["flags"]):
         return []
-    return info.findall("Tile")
+    return info["tiles"]
 
 
-def has_position(element, tiles: int) -> bool:
+def tile_position(f: dict, tile: int):
+    """A tile's raw (FieldX, FieldY, PosX, PosY) from the TileScanInfo attachments
+    (``LifImage.tile_position``), None past their tiles or without one."""
+    tiles = f["all_tiles"]
+    if tile >= len(tiles):
+        return None
+    fx, fy, px, py = tiles[tile]
+    return (int(fx if fx is not None else 0), int(fy if fy is not None else 0),
+            float(px if px is not None else 0), float(py if py is not None else 0))
+
+
+def has_position(f: dict, tiles: int) -> bool:
     """Whether some image of the element gets a position from
     ``lif_metadata`` (*tiles*: the element's number of tiles; above 1 each
-    tile is its own image), asking the same XML ``lif_metadata`` does."""
+    tile is its own image), asking the same facts ``lif_metadata`` does."""
     if tiles > 1:
-        return any(_xy(t, ("PosX", "PosY")) for t in _placed_tiles(element)[:tiles])
-    return bool(_stage_position(element, _setting(element), None))
+        return any(_xy(t[2:4]) for t in _placed_tiles(f)[:tiles])
+    return bool(_stage_position(f, None))
 
 
-def _acquisition(element) -> tuple:
+def _acquisition(f: dict) -> tuple:
     """(serial number, LAS X run, first and last time stamp) of an image
     element, each None when the XML does not record it.  The run is the
     (node, clock sequence) of a version-1 ``UniqueID``; the time stamps are
     the first and last entries of ``TimeStampList`` (FILETIME ticks)."""
-    setting = _setting(element)
-    serial = (setting.get("SystemSerialNumber") or None) if setting is not None else None
+    setting = f["setting"]
+    serial = (setting["serial"] or None) if setting is not None else None
     try:
-        u = uuid.UUID(element.get("UniqueID") or "")
+        u = uuid.UUID(f["unique_id"] or "")
         run = (u.node, u.clock_seq) if u.version == 1 else None
     except ValueError:
         run = None
     first = last = None
-    text = (element.findtext("Data/Image/TimeStampList") or "").strip()
+    text = (f["timestamps"] or "").strip()
     if text:
         try:
             first, last = int(text.split(None, 1)[0], 16), int(text.rsplit(None, 1)[-1], 16)
@@ -193,16 +256,15 @@ def _acquisition(element) -> tuple:
 
 def stage_systems(elements: list) -> list:
     """The coordinate system id of each series' positions (plan 4.4, 4.14,
-    4.15, decision K1-2): *elements* lists each series' (XML element, number
-    of tiles).  The placed series are grouped into sessions (one microscope,
-    one LAS X run, no break of more than ``SESSION_GAP_HOURS``: module
+    4.15, decision K1-2): *elements* lists each series' (facts of its XML
+    element, number of tiles).  The placed series are grouped into sessions (one
+    microscope, one LAS X run, no break of more than ``SESSION_GAP_HOURS``: module
     docstring).  ``STAGE`` for every placed series when they are all one
     session; else ``stage-r<k>`` for the k-th session (numbered in series
     order), and ``stage-s<series>`` for a series whose XML records too little
     to tell (8.17).  None for a series no image of which is placed."""
-    placed = [has_position(element, tiles) for element, tiles in elements]
-    records = {n: _acquisition(element) for n, ((element, _), p) in enumerate(zip(elements, placed))
-               if p}
+    placed = [has_position(f, tiles) for f, tiles in elements]
+    records = {n: _acquisition(f) for n, ((f, _), p) in enumerate(zip(elements, placed)) if p}
     if not records:
         return [None] * len(elements)
     known = {n: r for n, r in records.items() if r[0] is not None and r[1] is not None
@@ -240,24 +302,27 @@ def _sessions(records: dict) -> list:
     return out
 
 
-def lif_metadata(element, shape: dict, index: dict, tiled: bool = False,
+def lif_metadata(f: dict, shape: dict, index: dict, tiled: bool = False,
                  system=None) -> Metadata:
-    """*index*: the image's index; *tiled*: whether it is a tile of a tile
-    scan; *system*: the id of the coordinate system its series' positions
-    are in (``stage_systems``), named when the image has a position."""
+    """*f*: the facts of the image's element (``facts``); *index*: the image's index;
+    *tiled*: whether it is a tile of a tile scan; *system*: the id of the coordinate
+    system its series' positions are in (``stage_systems``), named when the image has
+    a position."""
     tile = index.get("tile", 0) if tiled else None
-    desc = element.find("Data/Image/ImageDescription")
+    if not f["described"]:                    # as ElementTree fails on a missing description
+        raise AttributeError("'NoneType' object has no attribute 'findall'")
+    dims = f["dims"]
     sizes = {}
-    for d in desc.findall("Dimensions/DimensionDescription"):
-        axis = DIM_SIZE_AXES.get(int(d.get("DimID", 0)))
-        n = int(d.get("NumberOfElements", 1))
+    for dim_id, number, length, unit, _origin in dims:
+        axis = DIM_SIZE_AXES.get(int(dim_id if dim_id is not None else 0))
+        n = int(number if number is not None else 1)
         if axis is None or n < 2:
             continue
         try:
-            length = abs(float(d.get("Length")))
+            length = abs(float(length))
         except (TypeError, ValueError):
             continue
-        unit = d.get("Unit") or ("s" if axis == "t" else "m")
+        unit = unit or ("s" if axis == "t" else "m")
         if axis != "t" and unit == "m" and length in (n - 1, 1):
             continue                # 1 m per sample (FLIM phasor plots) or 1 m over the axis
                                     # (a histogram's bins): index space, no size
@@ -265,41 +330,39 @@ def lif_metadata(element, shape: dict, index: dict, tiled: bool = False,
         if q:
             sizes[axis] = q
     index_values = {}
-    for d in desc.findall("Dimensions/DimensionDescription"):
-        name = WAVELENGTH_INDICES.get(int(d.get("DimID", 0)))
-        n = int(d.get("NumberOfElements", 1))
+    for dim_id, number, length, unit, origin in dims:
+        name = WAVELENGTH_INDICES.get(int(dim_id if dim_id is not None else 0))
+        n = int(number if number is not None else 1)
         k = index.get(name) if name else None
         if k is None or n < 2:
             continue
         try:
-            origin, length = float(d.get("Origin", 0)), float(d.get("Length"))
+            origin, length = float(origin if origin is not None else 0), float(length)
         except (TypeError, ValueError):
             continue
-        q = quantity(origin + k * length / (n - 1), d.get("Unit") or "m", positive=False)
+        q = quantity(origin + k * length / (n - 1), unit or "m", positive=False)
         if q:
             index_values[name] = q.to("nanometer")
-    descriptions = desc.findall("Channels/ChannelDescription")
     n_c = max(1, shape.get("c", 1))
-    colors = [LUT_COLORS.get((c.get("LUTName") or "").lower()) for c in descriptions]
+    colors = [LUT_COLORS.get((lut or "").lower()) for lut in f["luts"]]
     if shape.get("s", 1) > 1:                 # interleaved RGB: one channel, no LUT colour
         colors = []
-    setting = _setting(element)
-    names, emissions = ([], []) if setting is None else _channel_names(
-        setting, n_c, [c.get("LUTName") for c in descriptions])
+    setting = f["setting"]
+    names, emissions = ([], []) if setting is None else _channel_names(setting, n_c, f["luts"])
     channels = []
     for k in range(n_c):
         channels.append(Channel(name=names[k] if k < len(names) else None,
                                 color=colors[k] if k < len(colors) else None,
                                 emission_wavelength=emissions[k] if k < len(emissions) else None))
     position = {}
-    stage = _stage_position(element, setting, tile)
+    stage = _stage_position(f, tile)
     if stage:
         # Origin: the first sample's place relative to the stage position (a
         # panned scan's offset; 0 when not panned), along the image's axes
-        for d in desc.findall("Dimensions/DimensionDescription"):
-            axis = {1: "x", 2: "y"}.get(int(d.get("DimID", 0)))
+        for dim_id, _n, _length, unit, origin in dims:
+            axis = {1: "x", 2: "y"}.get(int(dim_id if dim_id is not None else 0))
             if axis in stage:
-                origin = quantity(d.get("Origin", 0), d.get("Unit") or "m", positive=False)
+                origin = quantity(origin if origin is not None else 0, unit or "m", positive=False)
                 q = stage[axis]
                 position[axis] = Quantity(q.value + (origin.to(q.unit).value if origin else 0.0),
                                           q.unit)

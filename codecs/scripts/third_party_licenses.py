@@ -31,6 +31,10 @@ C_LIBRARIES = {"zstd-sys": ("libzstd", "zstd"), "libdeflate-sys": ("libdeflate",
 #: crates that ship no licence file -> the crate of the same authors and
 #: licence whose files stand for theirs
 SAME_AS = {"alloc-stdlib": "alloc-no-stdlib"}
+#: crates that ship no licence file, offered under several licences -> the one used and
+#: its standard text in licenses/ (crc-catalog, under lzma-rs: MIT OR Apache-2.0; used
+#: under Apache-2.0, whose text names no copyright holder; Bugra 2026-11-30)
+CHOSEN = {"crc-catalog": ("Apache-2.0", "licenses/Apache-2.0/LICENSE")}
 #: code ported into src/ -> (where it is followed, its licence files in licenses/, the
 #: statement its licence asks for)
 PORTED = {"libjpeg / libjpeg-turbo": (
@@ -109,6 +113,10 @@ def main() -> int:
             directory = os.path.dirname(sibling["manifest_path"])
             files = license_files(directory)
             head += f"  (ships no licence file; same authors and licence as {SAME_AS[name]})\n"
+        if not files and name in CHOSEN:
+            used, text = CHOSEN[name]
+            files, directory = [os.path.join(HERE, text)], HERE
+            head += f"  (ships no licence file; used under {used}, the standard text)\n"
         if not files:
             missing.append(name)
         sections.append(head + texts.cite(files, directory))

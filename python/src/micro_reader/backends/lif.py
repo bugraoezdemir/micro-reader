@@ -124,8 +124,24 @@ def _xml_codec(head: bytes):
     return None
 
 
+def _rust_rules():
+    """micro-reader-core on the Leica Rust route (its owner rules, name tests and sniff,
+    Workplan MR19 / MR56), else None."""
+    from .. import _routes
+    if not _routes.rust("LIF"):
+        return None
+    try:
+        import micro_reader_core as core
+    except ImportError:
+        return None
+    return core if hasattr(core, "lif_sniff") else None
+
+
 def may_index(name: str) -> bool:
     """``group_files``' cheap test (reads nothing): XLEF, XLCF and XLIF files name the files their images come from."""
+    core = _rust_rules()
+    if core is not None:
+        return core.lif_may_index(name)
     return name.lower().endswith(('.xlef', '.xlcf', '.xlif')) and not _settings_file(name)
 
 
@@ -151,6 +167,10 @@ def _experiment(folder: str):
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test (reads nothing but the folder listing
     *folders* caches): a settings file, or a ``.lifext`` / ``.xml`` beside a ``.lif``."""
+    core = _rust_rules()
+    if core is not None:
+        settings, lif_name = core.lif_may_own(name)
+        return settings or (lif_name is not None and lif_name in folders.names(folder))
     stem, suffix = os.path.splitext(name.lower())
     return _settings_file(name) or (suffix in (".lifext", ".xml")
                                     and stem + ".lif" in folders.names(folder))
@@ -160,6 +180,10 @@ def owner(path: str, head):
     """A settings file is a part of its experiment; a ``.lifext`` and an ``.xml``
     of a ``.lif`` are parts of the ``.lif`` (the ``.lifext``, whose images are the
     histograms and analysis blocks of its series, is read with ``multifile=False``)."""
+    from . import _rust_owner
+    part = _rust_owner.owner("lif", "MICRO_READER_LIF", path, head)   # the Rust rule, on the Rust route
+    if part is not _rust_owner.PYTHON:
+        return part
     if os.path.isdir(path):
         return None
     name = os.path.basename(path)
@@ -186,6 +210,9 @@ def owner(path: str, head):
 
 
 def sniff(head: bytes, path: str) -> bool:
+    core = _rust_rules()
+    if core is not None:
+        return core.lif_sniff(bytes(head))
     if len(head) >= 13:
         magic, _length, star = struct.unpack_from("<iiB", head)
         if magic == MAGIC and star == STAR:
@@ -441,6 +468,27 @@ class _Layout:
                           for a in self.stride if self.size.get(a, 1) > 1)
 
 
+class _ElementFacts:
+    """What the metadata reads of one image element (``_lif_metadata.facts``), taken
+    once on first use: from the XML element with ElementTree, or by *take* (the Rust
+    model's facts, ``_lif_rust``)."""
+
+    def __init__(self, element=None, take=None):
+        self._element, self._take, self._facts = element, take, None
+        self._lock = threading.Lock()
+
+    def get(self) -> dict:
+        with self._lock:
+            if self._facts is None:
+                if self._take is not None:
+                    self._facts = self._take()
+                else:
+                    from ._lif_metadata import facts
+                    self._facts = facts(self._element)
+                self._element = self._take = None
+            return self._facts
+
+
 class _StageFrames:
     """The coordinate system of each series' positions, decided once for the
     file (``_lif_metadata.stage_systems``) on first use: when the file
@@ -448,7 +496,7 @@ class _StageFrames:
     first.  Reads only the XML opening parsed."""
 
     def __init__(self, elements: list):
-        self._elements = elements             # per series: (XML element, tiles)
+        self._elements = elements             # per series: (_ElementFacts, tiles)
         self._ids = None
         self._lock = threading.Lock()
 
@@ -457,7 +505,7 @@ class _StageFrames:
         with self._lock:
             if self._ids is None:
                 from ._lif_metadata import stage_systems
-                self._ids = stage_systems(self._elements)
+                self._ids = stage_systems([(f.get(), tiles) for f, tiles in self._elements])
                 self._elements = None
             return self._ids
 
@@ -508,11 +556,11 @@ class _LifImage(Image):
 
     exact_reads = True                  # LIF pixels are stored uncompressed
 
-    def __init__(self, index: int, element, name: str, block, layout: "_Layout", key: dict,
-                 frames: _StageFrames):
+    def __init__(self, index: int, facts: _ElementFacts, name: str, block, layout: "_Layout",
+                 key: dict, frames: _StageFrames):
         self._layout = layout
         self._block = block
-        self._element = element
+        self._facts = facts                 # what the metadata reads of the image's element
         self._frames = frames
         self._series = key["series"]
         # the tile / rotation of this image: a fixed offset into the block
@@ -537,17 +585,12 @@ class _LifImage(Image):
                       DeprecationWarning, stacklevel=2)
         if self._layout.size.get("tile", 1) <= 1:
             return None
-        tiles = self._element.findall("Data/Image/Attachment[@Name='TileScanInfo']/Tile")
-        m = self.index.get("tile", 0)
-        if m >= len(tiles):
-            return None
-        t = tiles[m]
-        return (int(t.get("FieldX", 0)), int(t.get("FieldY", 0)),
-                float(t.get("PosX", 0)), float(t.get("PosY", 0)))
+        from ._lif_metadata import tile_position
+        return tile_position(self._facts.get(), self.index.get("tile", 0))
 
     def _read_metadata(self):
         from ._lif_metadata import lif_metadata
-        return lif_metadata(self._element, dict(zip(self.axes, self.shape)), self.index,
+        return lif_metadata(self._facts.get(), dict(zip(self.axes, self.shape)), self.index,
                             tiled=self._layout.size.get("tile", 1) > 1,
                             system=self._frames.ids()[self._series])
 
@@ -607,6 +650,8 @@ class _LifImage(Image):
 
 class _LifFile(File):
     backend = NAME
+    #: the class of its images (``_lif_rust`` reads through the engine)
+    image_class = None
 
     def __init__(self, path: str, tiles: str = "separate"):
         self.path = path
@@ -622,8 +667,8 @@ class _LifFile(File):
                         ".xlif or .lof" if _settings_file(os.path.basename(path)) else "")
                 raise CorruptFileError(f"{path!r}: no images{hint}")
             layouts = []
-            for name, element, block, where in entries:
-                layout = _Layout(element, where, block.by_tags)
+            for k, (name, element, block, where) in enumerate(entries):
+                layout = self._layout(k, element, where, block)
                 if layout.extent() > block.size:
                     raise CorruptFileError(f"{where}: pixels need {layout.extent()} bytes, "
                                            f"its memory block holds {block.size}")
@@ -631,27 +676,40 @@ class _LifFile(File):
             # indices: those some image of the file has more than one of
             levels = [level for level in OTHER_INDICES
                       if any(lay.size.get(level, 1) > 1 for lay in layouts)]
-            self._frames = _StageFrames([(element, layout.size.get("tile", 1))
-                                         for (_, element, _, _), layout in zip(entries, layouts)])
+            # what the metadata reads of each element, taken once on first use
+            found = [self._facts(k, element) for k, (_, element, _, _) in enumerate(entries)]
+            self._frames = _StageFrames([(f, layout.size.get("tile", 1))
+                                         for f, layout in zip(found, layouts)])
             images = []
             compose = tiles == "mosaic" and "tile" in levels
             rest = [level for level in levels if level != "tile"] if compose else levels
-            for n, ((name, element, block, _), layout) in enumerate(zip(entries, layouts)):
+            for n, ((name, _element, block, _), layout) in enumerate(zip(entries, layouts)):
+                element = found[n]
                 n_tiles = layout.size.get("tile", 1) if compose else 1
                 for values in itertools.product(*(range(layout.size.get(level, 1))
                                                   for level in rest)):
                     key = {"series": n, **dict(zip(rest, values))}
+                    image_class = self.image_class or _LifImage
                     if n_tiles < 2:
-                        images.append(_LifImage(len(images), element, name, block, layout, key,
-                                                self._frames))
+                        images.append(image_class(len(images), element, name, block, layout, key,
+                                                  self._frames))
                         continue
-                    parts = [_LifImage(0, element, name, block, layout, {**key, "tile": m},
-                                       self._frames) for m in range(n_tiles)]
+                    parts = [image_class(0, element, name, block, layout, {**key, "tile": m},
+                                         self._frames) for m in range(n_tiles)]
                     images.append(_mosaic(len(images), parts, name, key, path))
         except BaseException:
             self._close_files()
             raise
         super().__init__(path, images)
+
+    def _layout(self, k: int, element, where: str, block) -> _Layout:
+        """The sample layout of entry *k* (``_lif_rust`` takes the Rust model's)."""
+        return _Layout(element, where, block.by_tags)
+
+    def _facts(self, k: int, element) -> _ElementFacts:
+        """What the metadata reads of entry *k*'s element (``_lif_rust``: the Rust
+        model's facts, no XML parsed in Python)."""
+        return _ElementFacts(element)
 
     def _mosaic_levels(self, series: int, images: list):
         # tiles="mosaic" needs the tiles' stage positions and pixel sizes (``_mosaic``),
@@ -865,5 +923,12 @@ class _LifFile(File):
         self._close_files()
 
 
-def open(path: str, tiles: str = "separate", resolutions: str = "base") -> _LifFile:  # noqa: A001 - backend protocol
+def open(path: str, tiles: str = "separate", resolutions: str = "base"):  # noqa: A001 - backend protocol
+    from .. import _routes
+    if _routes.rust("LIF"):
+        # the whole model in Rust (Workplan RP3, MR56): images, mosaics, metadata, systems,
+        # read plans; MICRO_READER_LIF=python keeps the Python reader, the reference in tests
+        from . import _lif_model
+        if _lif_model.available():
+            return _lif_model.open(path, tiles)
     return _LifFile(path, tiles)

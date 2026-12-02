@@ -66,6 +66,7 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
+from .. import _routes
 from .. import _parts
 from .._base import File
 from .._errors import CorruptFileError, PlateLayoutWarning, StoredValuesWarning
@@ -75,6 +76,7 @@ from .._plate import Plate, Well, layout, row_label, well_of
 from .._spatial import CoordinateSystem
 from ._tiff_metadata import STAGE
 from .companion import _CompanionFile, load
+from . import _rules
 
 NAME = "scanr"
 #: the index file of a set: a folder holding it opens it (docs/COMPOSITE.md)
@@ -97,16 +99,19 @@ LOG_LINE = re.compile(r"^IMAGEPOS\b(.*)$")
 GUESSED_LAYOUTS = ((8, 12), (16, 24), (32, 48))
 
 
+@_rules.rule
 def may_index(name: str) -> bool:
     """``group_files``' cheap test (reads nothing): the descriptor's name."""
     return name.lower() == DESCRIPTOR
 
 
+@_rules.rule
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test: the plate folder's other files may be parts."""
     return name.lower() in SIDE_FILES + (COMPANION,)
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return os.path.basename(path).lower() == DESCRIPTOR and b"LVData" in head
 
@@ -120,6 +125,7 @@ def _named(folder: str, lower: str):
         return None
 
 
+@_rules.rule
 def owner(path: str, head):
     """The plate folder, its ``data`` folder, its ``.dat`` files and
     ``data/metadata.ome.xml`` are parts of the descriptor (module docstring)."""
@@ -232,6 +238,10 @@ def old_plate_of(path: str):
     """The descriptor of the older scanR plate (no ``data/metadata.ome.xml``) whose
     data file *path* is, or None: what a data TIFF opens with ``multifile=True``
     (backends/tiff.py)."""
+    if _routes.rust("TIFF"):
+        from . import _tiff_rust
+        if _tiff_rust.available() and hasattr(_tiff_rust._core, "scanr_old_plate_of"):
+            return _tiff_rust._core.scanr_old_plate_of(path)       # Rust (Workplan MR56 stage 4)
     if not OLD_FILE_NAME.match(os.path.basename(path)):
         return None
     data = os.path.dirname(os.path.abspath(path))
@@ -348,6 +358,11 @@ def _flagged(path: str, dtype) -> bool:
     none of bits 12-14 (zenodo 3357662).  A 16-bit camera's plane fails the test."""
     if np.dtype(dtype) != np.uint16:
         return False
+    if _routes.rust("TIFF"):
+        from . import tiff                      # the plane read on the Rust model (MR56 stage 4)
+        with tiff.open_pages(path) as f:
+            plane = np.asarray(f.images[0].read())
+        return bool(plane.size) and bool(np.all((plane & 0xF000) == 0x8000))
     import tifffile
     plane = tifffile.imread(path)
     return bool(plane.size) and bool(np.all((plane & 0xF000) == 0x8000))
@@ -478,6 +493,11 @@ def open(path: str, tiles: str = "separate", resolutions: str = "base"):  # noqa
     """The plate of a scanR descriptor (*tiles* and *resolutions* change nothing):
     read through ``data/metadata.ome.xml`` when the plate has one, else from the
     descriptor and the data file names (older scanR versions)."""
+    if _routes.rust("SCANR"):
+        # the Rust route (the default since the speed session, decision MR-16)
+        from . import _scanr_rust
+        if _scanr_rust.available():
+            return _scanr_rust.open_file(path)
     folder = os.path.dirname(os.path.abspath(path))
     listing = _listing(folder)                  # each folder listed once
     data = _data_folder(listing)

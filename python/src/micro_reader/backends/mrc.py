@@ -43,6 +43,8 @@ import numpy as np
 from .._base import File, Image
 from .._errors import CorruptFileError, SkewedGridWarning, UnsupportedFormatError
 from .._metadata import Channel, Metadata, quantity
+from .. import _routes
+from . import _rules
 
 NAME = "mrc"
 HEADER_BYTES = 1024
@@ -56,6 +58,7 @@ MODES = {0: "i1", 1: "i2", 2: "f4", 4: "c8", 6: "u2", 12: "f2"}
 UNSUPPORTED_MODES = {3: "complex int16", 101: "4-bit packed"}
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     """MRC2000+ files carry 'MAP ' at byte 208; older ones only the extension."""
     if len(head) >= 212 and head[208:212] == b"MAP ":
@@ -213,6 +216,11 @@ class _MrcFile(File):
 
 
 def open(path: str, tiles: str = "separate", resolutions: str = "base") -> _MrcFile:  # noqa: A001 - backend protocol name
+    if _routes.rust("MRC"):
+        # the Rust route (the default since the speed session, decision MR-16)
+        from . import _mrc_rust
+        if _mrc_rust.available("MrcModel"):
+            return _mrc_rust.open_mrc(path)
     size = os.path.getsize(path)
     if size < HEADER_BYTES:
         raise CorruptFileError(f"{path!r} is smaller than an MRC header")

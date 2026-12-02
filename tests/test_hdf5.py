@@ -600,15 +600,17 @@ MIRRORED = (-1, 0, 0, 49.0, 0, 1, 0, 0, 0, 0, 1, 0)
 
 @pytest.fixture
 def metadata_reads(monkeypatch):
-    """How often a BigDataViewer image's ``_read_metadata`` ran."""
-    from micro_reader.backends import bdv as bdv_backend
+    """How often a BigDataViewer image's ``_read_metadata`` ran (either route)."""
+    from micro_reader.backends import _h5_model, bdv as bdv_backend
     count = [0]
-    real = bdv_backend._BdvImage._read_metadata
 
-    def counting(self):
-        count[0] += 1
-        return real(self)
-    monkeypatch.setattr(bdv_backend._BdvImage, "_read_metadata", counting)
+    def counting(real):
+        def read(self):
+            count[0] += 1
+            return real(self)
+        return read
+    for cls in (bdv_backend._BdvImage, _h5_model.ModelImage, _h5_model.ModelMosaic):
+        monkeypatch.setattr(cls, "_read_metadata", counting(cls._read_metadata))
     return count
 
 
@@ -893,13 +895,16 @@ def test_bdv_registrations_of_real_bigstitcher_projects(sample, systems, edges, 
     if not os.path.exists(path):
         pytest.skip(f"sample not found: {path} (set MICROSCOPY_DATA)")
     xml = bdv._Xml(path)
+    # each image's setups, from the Python route (the reference, either route's images)
+    with bdv.open_python(path) as ref:
+        setups = {key: views.group[0] for key, views in ref._views.items()}
     with micro_reader.open(path) as f:
         assert [(s.id, s.estimated) for s in f.coordinate_systems] == systems
         assert [(e.type, e.output) for e in f.coordinate_transformations] == edges
         check_invariants(f)
         for image, edge in zip(f.images, f.coordinate_transformations):
             meta = image.metadata
-            setup = f._views[edge.input].group[0]
+            setup = setups[edge.input]
             nominal, _, registered = xml.split(0, setup.id)
             voxel = {a: q.value for a, q in meta.pixel_sizes.items()}
             unit = voxel["x"] / nominal[0, 0]

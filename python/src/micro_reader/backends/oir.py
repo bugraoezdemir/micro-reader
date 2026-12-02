@@ -60,11 +60,13 @@ from xml.etree import ElementTree
 
 import numpy as np
 
+from .. import _routes
 from .. import _parts, _pool
 from .._base import File, Image
 from .._errors import CorruptFileError, MissingImagesWarning, UnsupportedFormatError
 from .._metadata import Channel, Metadata, color_hex, quantity
 from .._io import ThreadHandles
+from . import _rules
 
 NAME = "oir"
 MAGIC = b"OLYMPUSRAWFORMAT"
@@ -108,6 +110,7 @@ OIR_UNITS = {"MICRO_METER": "micrometer", "NANO_METER": "nanometer", "MILLI_METE
              "METER": "meter", "PICO_METER": "picometer"}
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return head[:16] == MAGIC
 
@@ -116,6 +119,7 @@ def sniff(head: bytes, path: str) -> bool:
 CONTINUATION = re.compile(r"^(?P<stem>.+)_(?P<n>\d{5})$")
 
 
+@_rules.rule
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test (reads nothing): ``<stem>_NNNNN`` may be a
     continuation, ``<stem>.hdf5`` beside ``<stem>.oir`` a map's pixels."""
@@ -129,6 +133,7 @@ def may_own(folder: str, name: str, folders) -> bool:
 HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
 
 
+@_rules.rule
 def owner(path: str, head):
     """A continuation file opens its main file ``<stem>.oir``; so does the
     ``<stem>.hdf5`` beside it, the pixels of a FluoView overview map
@@ -245,6 +250,38 @@ def _scan(path: str, file_index: int):
     return pairs, frames, lsm, luts
 
 
+def _metadata_facts(lsm: str):
+    """({channel guid: {"name", "length", "units", "band", "lasers"}}, [ZSTACK step texts])
+    of an lsmimage XML: per channel the first ``channel`` element with its id and a
+    ``length`` child -- the text of its last ``name`` child (stripped; None without one),
+    its last ``length`` child's (axis, text) pairs, its last ``pixelUnit`` child's
+    {axis: text}, every start / end wavelength text below it, its ``laserDataId``
+    texts; and the ``step`` of each enabled ZSTACK axis, in document order."""
+    root = ElementTree.fromstring(lsm)
+    facts = {}
+    for elem in root.iter():
+        if _local(elem.tag) == "channel" and elem.get("id") and elem.get("id") not in facts:
+            if any(_local(c.tag) == "length" for c in elem):
+                parts = {_local(c.tag): c for c in elem}
+                name = parts.get("name")
+                listed = [(c.text or "").strip() for c in elem if _local(c.tag) == "laserDataId"]
+                facts[elem.get("id")] = {
+                    "name": None if name is None else (name.text or "").strip(),
+                    "length": [(_local(v.tag), v.text) for v in parts["length"]],
+                    "units": {_local(u.tag): (u.text or "").strip() for u in parts.get("pixelUnit", [])},
+                    "band": [w.text for w in elem.iter()
+                             if _local(w.tag) in ("startWavelength", "endWavelength") and w.text],
+                    "lasers": [i for i in listed if i]}
+    steps = []
+    for axis in root.iter():
+        if (_local(axis.tag) == "axis" and axis.get("enable") == "true"
+                and axis.get("paramEnable", "true") == "true"):
+            kids = {_local(c.tag): (c.text or "").strip() for c in axis}
+            if kids.get("axis") == "ZSTACK":
+                steps.append(kids.get("step"))
+    return facts, steps
+
+
 class _OirImage(Image):
     """An image of one OIR file (with its companion files): axes 'tczyx'; a
     lambda (spectral) scan has one image per emission band (``at_lambda``)."""
@@ -355,43 +392,34 @@ class _OirImage(Image):
         files (a tiling's layout is in the experiment's .omp2info)."""
         if not self._lsm:
             return None
-        root = ElementTree.fromstring(self._lsm)
-        by_id = {}
-        for elem in root.iter():
-            if _local(elem.tag) == "channel" and elem.get("id") and elem.get("id") not in by_id:
-                if any(_local(c.tag) == "length" for c in elem):
-                    by_id[elem.get("id")] = elem
+        facts, steps = self._metadata_facts()
         lit = getattr(self, "_lit", {})            # read with the frame (__init__)
         sizes, channels = {}, []
         for guid in self._channel_ids:
-            elem = by_id.get(guid)
-            if elem is None:
+            f = facts.get(guid)
+            if f is None:
                 channels.append(Channel())
                 continue
-            parts = {_local(c.tag): c for c in elem}
-            if not sizes and "length" in parts:
-                units = {_local(u.tag): (u.text or "").strip() for u in parts.get("pixelUnit", [])}
-                for v in parts["length"]:
-                    axis = _local(v.tag)
+            if not sizes:
+                units = f["units"]
+                for axis, text in f["length"]:
                     if axis in ("x", "y"):
-                        q = quantity(v.text, OIR_UNITS.get(units.get(axis), units.get(axis)))
+                        q = quantity(text, OIR_UNITS.get(units.get(axis), units.get(axis)))
                         if q:
                             sizes[axis] = q
-            band = [float(w.text) for w in elem.iter()
-                    if _local(w.tag) in ("startWavelength", "endWavelength") and w.text]
+            band = [float(text) for text in f["band"]]
             # the channel's laser: the one it lists, or of several (a lambda scan lists every
             # laser of the phase) the one with light let through; unknown otherwise (review
             # cycle 2, R2-14: the last listed, 640 nm, for bands lit at 405 nm)
-            listed = [(c.text or "").strip() for c in elem if _local(c.tag) == "laserDataId"]
-            listed = [i for i in listed if i]
+            listed = list(f["lasers"])
             if len(listed) > 1:
                 on = [i for i in listed if lit.get(i, 0.0) > 0]
                 listed = on if len(on) == 1 else []
             match = re.match(r"\D*(\d{3,4})", listed[0]) if listed else None
-            name = parts.get("name")
+            name = f["name"]
             rgb = self._luts.get(guid)
             channels.append(Channel(
-                name=(name.text or "").strip() or None if name is not None else None,
+                name=(name or None) if name is not None else None,
                 color=color_hex(rgb) if rgb and rgb != (1.0, 1.0, 1.0) else None,
                 emission_wavelength=quantity(sum(band[:2]) / 2, "nanometer") if len(band) >= 2 else None,
                 excitation_wavelength=quantity(match.group(1), "nanometer") if match else None))
@@ -414,15 +442,21 @@ class _OirImage(Image):
                 if q:
                     sizes["t"] = q
         if self.shape[self.axes.index("z")] > 1:
-            for axis in root.iter():
-                if _local(axis.tag) == "axis" and axis.get("enable") == "true"                         and axis.get("paramEnable", "true") == "true":
-                    kids = {_local(c.tag): (c.text or "").strip() for c in axis}
-                    if kids.get("axis") == "ZSTACK":
-                        q = quantity(abs(float(kids.get("step") or 0)), "micrometer")
-                        if q:
-                            sizes["z"] = q
-                            break
+            for step in steps:
+                q = quantity(abs(float(step or 0)), "micrometer")
+                if q:
+                    sizes["z"] = q
+                    break
         return Metadata(pixel_sizes=sizes, channels=tuple(channels), index_values=index_values)
+
+    def _metadata_facts(self):
+        """What the metadata reads of the lsmimage XML: ({channel guid: facts}, [the step
+        texts of the enabled ZSTACK axes]) (``_metadata_facts``; the Rust route gives the
+        same from ``OirModel``)."""
+        facts = getattr(self, "_facts", None)
+        if facts is None:
+            facts = self._facts = _metadata_facts(self._lsm)
+        return facts
 
     def _frame_position(self, lam: int, t: int, z: int, axis: str):
         """Position of frame (lambda, t, z) along *axis*, from its frame
@@ -543,8 +577,18 @@ class _OirFile(File):
     backend = NAME
 
 
+def _image_class():
+    """``_OirImage``, or the Rust route's ``RustOirImage`` with ``MICRO_READER_OIR=rust``
+    (the default since the speed session, decision MR-16)."""
+    if _routes.rust("OIR"):
+        from . import _oir_rust
+        if _oir_rust.available():
+            return _oir_rust.RustOirImage
+    return _OirImage
+
+
 def open(path: str, tiles: str = "separate", resolutions: str = "base") -> _OirFile:  # noqa: A001 - backend protocol name
-    image = _OirImage(path)
+    image = _image_class()(path)
     lambdas = image._ids[0]
     if len(lambdas) > 1:                    # a lambda scan: one image per emission band
         return _OirFile(path, [image.at_lambda(k) for k in range(len(lambdas))])

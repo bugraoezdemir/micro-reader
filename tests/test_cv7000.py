@@ -414,3 +414,24 @@ def test_a_real_cv7000_plate_of_three_d_fields():
         stem = "20260527_Corticalneurons_MOI_1k_Linus_AAV_Validation_G11_T0001F016L01"
         np.testing.assert_array_equal(image[0, 2, 4],
                                       tifffile.imread(os.path.join(path, stem + "A03Z05C03.tif")))
+
+
+@pytest.mark.parametrize("route", ["python", "rust"])
+def test_a_damaged_plane_is_refused_naming_it(tmp_path, monkeypatch, route):
+    """A plane file that is no TIFF: both routes refuse it with the Python route's words, the
+    file and its first bytes (the Rust route said "not a TIFF file: not a TIFF file",
+    Real-Data Matrix f017)."""
+    monkeypatch.setenv("MICRO_READER_CV7000", route)
+    monkeypatch.setenv("MICRO_READER_TIFF", route)
+    _write(str(tmp_path))
+    plane = sorted(p for p in os.listdir(tmp_path) if p.lower().endswith(".tif"))[0]
+    with open(tmp_path / plane, "r+b") as fh:
+        fh.write(b"\x00\x01\x02\x03")
+    with pytest.raises(micro_reader.CorruptFileError) as caught:       # its planes are checked at open
+        micro_reader.open(tmp_path / "P1.wpi")
+    text = str(caught.value)
+    # tifffile's words on the Python route: "not a TIFF file: header=b'...'", or in older
+    # tifffile (2025.5, the oldest supported) "not a TIFF file b'...'"; the Rust route says the newer
+    assert plane in text and "not a TIFF file" in text and r"b'\x00\x01\x02\x03'" in text, text
+    if route == "rust":
+        assert r"not a TIFF file: header=b'\x00\x01\x02\x03'" in text, text

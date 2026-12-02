@@ -51,9 +51,19 @@ class RestartIndex:
         self._overlap = 1 if subsampled else 0  # groups decoded above / below and dropped
 
     @classmethod
-    def build(cls, data) -> "RestartIndex | None":
+    def build(cls, data, rust: bool = False) -> "RestartIndex | None":
         """The index of the JPEG codestream *data*, or None when it cannot
-        be cut (see the module docstring)."""
+        be cut (see the module docstring). *rust*: made in Rust
+        (``micro_reader_core.JpegRestarts``, the format's Rust route; this class is
+        then the reference)."""
+        if rust:
+            try:
+                import micro_reader_core as core
+            except ImportError:
+                core = None
+            if core is not None and hasattr(core, "JpegRestarts"):
+                found = core.JpegRestarts.build(bytes(data))
+                return None if found is None else _RustIndex(found)
         data = memoryview(data).cast("B")
         if bytes(data[:2]) != b"\xff\xd8":
             return None
@@ -143,6 +153,29 @@ class RestartIndex:
                 parts.append(bytes((0xFF, 0xD0 + (j - j0) % 8)))
         parts.append(b"\xff\xd9")
         return b"".join(parts), first, stop
+
+
+class _RustIndex:
+    """A ``RestartIndex`` made in Rust (``micro_reader_core.JpegRestarts``): the same
+    interface, the parsing and the cutting done there."""
+
+    def __init__(self, core_index):
+        self._i = core_index
+        self.height, self.width = core_index.height, core_index.width
+        self.mcu_rows, self.mcu_height, self.group = core_index.mcu_rows, core_index.mcu_height, core_index.group
+
+    def group_bytes(self, row_bytes: int) -> int:
+        return self._i.group_bytes(int(row_bytes))
+
+    def smallest_band(self, row_bytes: int) -> int:
+        return self._i.smallest_band(int(row_bytes))
+
+    def bands(self, y0: int, y1: int, groups: int):
+        return iter(self._i.bands(int(y0), int(y1), int(groups)))
+
+    def codestream(self, read, g0: int, g1: int):
+        start, stop = self._i.byte_range(int(g0), int(g1))
+        return self._i.codestream(read(start, stop), int(g0), int(g1))
 
 
 def usable(index: "RestartIndex | None", row_bytes: int, fits) -> bool:

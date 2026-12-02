@@ -368,14 +368,16 @@ def _placed(name, x_um, *, start=T0, serial=SERIAL, run=None, stamps=True, **kwa
 @pytest.fixture
 def metadata_reads(monkeypatch):
     """How often a LIF image's ``_read_metadata`` ran."""
+    from micro_reader.backends import _lif_model
     from micro_reader.backends import lif as lif_backend
     count = [0]
-    real = lif_backend._LifImage._read_metadata
+    for cls in (lif_backend._LifImage, _lif_model.ModelImage):     # Python and Rust reads
+        real = cls.__dict__["_read_metadata"]
 
-    def counting(self):
-        count[0] += 1
-        return real(self)
-    monkeypatch.setattr(lif_backend._LifImage, "_read_metadata", counting)
+        def counting(self, real=real):
+            count[0] += 1
+            return real(self)
+        monkeypatch.setattr(cls, "_read_metadata", counting)
     return count
 
 
@@ -394,8 +396,10 @@ def _systems(path, metadata_reads):
         check_invariants(f)                                  # I1-I3 on every image
         for series in sorted({dict.get(i.index, "series") for i in f.images}):
             images = f.select(series=series)
+            if not hasattr(images[0], "_layout"):    # the Rust model: compared with Python
+                continue                              # by tests/test_lif_rust_facts.py
             tiles = images[0]._layout.size.get("tile", 1)
-            assert has_position(images[0]._element, tiles) == \
+            assert has_position(images[0]._facts.get(), tiles) == \
                 any(i.metadata.position for i in images)
         return ids, [i.metadata.coordinate_system for i in f.images]
 

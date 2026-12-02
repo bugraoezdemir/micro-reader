@@ -1,7 +1,6 @@
 """Backend selection: content first, file extension only as a fallback."""
 from __future__ import annotations
 
-import builtins
 import os
 import warnings
 from typing import Optional
@@ -9,11 +8,12 @@ from typing import Optional
 from ._base import SAMPLED_INDICES, File
 from . import _parts
 from ._errors import CorruptFileError, OpenInstead, UnsupportedFormatError
-from .backends import (bdv, cellomics, columbus, companion, czi, cv7000, dv, flex, harmony, hdf5, ics, ilastik, ims, incell,
-                       jdce, klb, lif, luxendo, metamorph, metaxpress, micromanager, mrc, nd2, ndpis, oif, oir,
-                       omp2info, raster, scanr, tiff, vsi)
+from .backends import (amira, bdv, cellh5, cellomics, columbus, companion, czi, cv7000, dcimg, dicom, dv, ecat, flex, gatan, harmony, hdf5, nifti, ics, ilastik, ims, incell,
+                       jdce, klb, lif, luxendo, metamorph, metaxpress, micromanager, mrc, mrxs, nd2, ndpis, oif, oir,
+                       nrrd, obf, omp2info, ptu, raster, scanr, sdt, tiff, trestle, vms, vsi)
 
-#: Tried in order: VSI before TIFF (a .vsi is a TIFF with a metadata tree);
+#: Tried in order: VSI before TIFF (a .vsi is a TIFF with a metadata tree); DICOM
+#: before TIFF (a DICOM file's preamble may hold a TIFF header: dual-personality files);
 #: magic numbers before MRC, which may also match by
 #: extension alone (DeltaVision: an MRC-like header with its own ID); index files of plates (harmony) by their XML namespace;
 #: OME companion files by their extension and root element.
@@ -34,8 +34,8 @@ from .backends import (bdv, cellomics, columbus, companion, czi, cv7000, dv, fle
 #: Micro-Manager image-per-file acquisitions by a ``metadata.txt`` starting with its
 #: ``"Summary"``; their plane TIFFs, other positions' ``metadata.txt`` and folders are
 #: parts (``micromanager.owner``, after ``tiff.owner``: MMStack names never collide).
-BACKENDS = [vsi, flex, tiff, czi, luxendo, bdv, ilastik, hdf5, ims, nd2, oir, omp2info, oif, lif, harmony, columbus, scanr, cellomics, jdce,
-            metaxpress, metamorph, micromanager, incell, cv7000, companion, ndpis, ics, raster, klb, dv, mrc]
+BACKENDS = [vsi, flex, dicom, mrxs, vms, trestle, ptu, nrrd, tiff, czi, luxendo, bdv, ilastik, hdf5, cellh5, ims, nd2, oir, omp2info, oif, lif, harmony, columbus, scanr, cellomics, jdce,
+            metaxpress, metamorph, micromanager, incell, cv7000, companion, ndpis, ics, nifti, ecat, amira, obf, sdt, dcimg, raster, klb, gatan, dv, mrc]
 
 #: Bytes read from the start of the file for sniffing.
 HEAD_BYTES = 1024
@@ -136,20 +136,22 @@ def open(path, backend: Optional[str] = None, *, tiles: str = "separate",  # noq
     if samples not in SAMPLE_POLICIES:
         raise ValueError(f"samples={samples!r}: one of {SAMPLE_POLICIES}")
     opened = os.path.normpath(os.fspath(path))
-    main = opened if backend is not None else _parts.main_file(opened, BACKENDS, bool(multifile),
-                                                                bool(plates))
-    try:
-        image = _open(main, backend, tiles, resolutions, rename, bool(plates), bool(multifile))
-    except (CorruptFileError, UnsupportedFormatError) as exc:
-        # a folder opened the file it holds that is chosen first (an index
-        # file over images): when that one fails, name the others
-        if backend is None and main != opened and os.path.isdir(opened) and \
-                os.path.dirname(os.path.abspath(main)) == os.path.abspath(opened):
-            others = _parts.other_images(opened, main, BACKENDS)
-            if others:
-                raise type(exc)(f"{exc} (the folder also holds {', '.join(others[:10])}: "
-                                "open one of them)") from exc
-        raise
+    # each file's head read once, and kept for its reader (_parts.head_scope)
+    with _parts.head_scope():
+        main = opened if backend is not None else _parts.main_file(opened, BACKENDS, bool(multifile),
+                                                                    bool(plates))
+        try:
+            image = _open(main, backend, tiles, resolutions, rename, bool(plates), bool(multifile))
+        except (CorruptFileError, UnsupportedFormatError) as exc:
+            # a folder opened the file it holds that is chosen first (an index
+            # file over images): when that one fails, name the others
+            if backend is None and main != opened and os.path.isdir(opened) and \
+                    os.path.dirname(os.path.abspath(main)) == os.path.abspath(opened):
+                others = _parts.other_images(opened, main, BACKENDS)
+                if others:
+                    raise type(exc)(f"{exc} (the folder also holds {', '.join(others[:10])}: "
+                                    "open one of them)") from exc
+            raise
     if backend is None and multifile and main != opened and _unlisted_image(image, opened):
         # a file named like a member that its set does not list (a TIFF named like a
         # Harmony plane, no part of the index): it opens as itself, as group_files lists it
@@ -277,8 +279,8 @@ def _open(path: str, backend: Optional[str], tiles: str, resolutions: str,
                 return call(module)
         raise UnsupportedFormatError(f"no micro-reader backend reads the folder {path!r} "
                                      "as one image")
-    with builtins.open(path, "rb") as fh:
-        head = fh.read(HEAD_BYTES)
+    known = _parts.known_head(path)        # the part check's read, within one open
+    head = known[0][:_parts.HEAD_BYTES] if known is not None else _parts.read_head(path)
     for module in BACKENDS:
         if module.sniff(head, path):
             return call(module)
