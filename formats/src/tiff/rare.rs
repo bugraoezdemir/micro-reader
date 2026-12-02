@@ -97,6 +97,34 @@ pub fn fluoview(r: &Reader, s: &TiffStructure, pages: &[Page]) -> Found {
     Ok(Some(vec![of("fluoview", pages, p, shape, &axes, &name)]))
 }
 
+/// One MM_Header dimension: name, size, origin, resolution, unit.
+pub type MmDimension = (String, i32, f64, f64, String);
+
+/// The MM_Header's dimension records (tifffile's `MM_DIMENSION`: name, size, origin,
+/// resolution, unit), first to last; None without a whole MM_Header.
+pub fn fluoview_dimensions(r: &Reader, ifd: &super::structure::Ifd) -> Option<Vec<MmDimension>> {
+    const SIZE: usize = 1454;
+    let raw = raw_tag(r, ifd, 34361)?;
+    let t = ifd.tags.iter().find(|t| t.code == 34361)?;
+    let b: Vec<u8> = if raw.len() >= SIZE { raw } else { r.read_at(t.value_offset, SIZE).ok()? };
+    if b.len() < SIZE {
+        return None;
+    }
+    let f64_at = |o: usize| -> f64 {
+        let x: [u8; 8] = b[o..o + 8].try_into().unwrap();
+        if r.header.little { f64::from_le_bytes(x) } else { f64::from_be_bytes(x) }
+    };
+    let i32_at = |o: usize| -> i32 {
+        let x: [u8; 4] = b[o..o + 4].try_into().unwrap();
+        if r.header.little { i32::from_le_bytes(x) } else { i32::from_be_bytes(x) }
+    };
+    Some((0..10).map(|k| {
+        let at = 284 + k * 100;
+        (strip(&bytes2str(&b[at..at + 16])).to_string(), i32_at(at + 16), f64_at(at + 20), f64_at(at + 28),
+         strip(&bytes2str(&b[at + 36..at + 100])).to_string())
+    }).collect())
+}
+
 // ---------------------------------------------------------------- Olympus SIS
 
 /// A value of tifffile's `astype` (int, float, bool, else the text).

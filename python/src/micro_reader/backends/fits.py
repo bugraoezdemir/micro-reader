@@ -35,7 +35,8 @@ def sniff(head: bytes, path: str) -> bool:
 def _error(path, exc):
     text = str(exc)
     kind = UnsupportedFormatError if text.startswith("unsupported") else CorruptFileError
-    text = text.split(": ", 1)[-1] if text.startswith(("unsupported", "malformed", "truncated", "io")) else text
+    while text.startswith(("unsupported: ", "malformed: ", "truncated: ", "io: ")):   # Rust marks unsupported twice
+        text = text.split(": ", 1)[1]
     return kind(text if text.startswith(repr(path)) else f"{path!r}: {text}")
 
 

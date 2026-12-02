@@ -107,6 +107,56 @@
   - **Checked** on Pillow's test image (little endian) and the 84-particle stack
     data002.dat of EMPIAR-10007 (CC0, big endian): every image equals Pillow's reading.
 
+- **OME-XML files holding their own pixels (`BinData`, .ome / .ome.xml)**, read in Rust
+  only: the new module `omexml` of micro-reader-formats and the new backend `omexml`, from
+  the OME schemas. Until now these were refused ("pixels inside the XML are not read").
+  - **Images:** one per OME `Image` (index `series`), planes in `DimensionOrder`, base64
+    uncompressed or zlib / bzip2 compressed, little or big endian (on `BinData`, or on
+    `Pixels` in the 2008 schemas); a block holding several planes reads too.
+  - **Metadata:** the OME-XML's, as for OME-TIFF and companion files.
+  - **Refused:** images without pixels (`MetadataOnly`, empty `BinData`), the `bit` type,
+    several samples per pixel, `TiffData` next to `BinData` (a companion file).
+  - **Checked** on OME's own OME-XML samples of the 2008-09, 2010-06, 2013-06 and 2016-06
+    schemas: all 78 that hold pixels equal a reading with ElementTree and base64.
+- **Zeiss AxioVision ZVI (.zvi)**, read in Rust only: the new module `zvi` (on the Compound
+  File Binary reader) and the new backend `zvi`. Zeiss's specification is not public and no
+  permissively licensed reader exists, so the layout was worked out from the files.
+  - **Images:** one per tile of a mosaic (index `tile`), else one (index `series`); t, c, z
+    from the items' index tags; 8- and 16-bit grey. A plane the file lacks reads as zeros.
+  - **Metadata:** pixel sizes from the image's scaling (micrometres; z for a z stack),
+    channel names, colours, excitation and emission wavelengths; the tiles' stage
+    positions and grid places, exposure times and valid bits in `_extra`.
+  - **Refused** (no sample): colour, 32-bit and floating-point pixel formats, items holding
+    several planes, other index tags that vary.
+  - **Checked** on OpenSlide's five Zeiss test slides (HER2 FISH z stacks and merged
+    images, a 126-tile mosaic): the 24-byte pixel header before every plane matches the
+    image's size; neighbouring mosaic tiles agree where they overlap at the offset their
+    stage positions give (median correlation 0.87, unrelated tiles -0.02); the z stack's
+    channels show the expected FISH picture (nuclei, HER2 clusters, CEP17 dots).
+- **Bio-Rad PIC (.pic)**, read in Rust only: the new module `biorad` and the new backend
+  `biorad`, after lfdfiles' BioradPic (BSD-3-Clause) and ITK's BioRadImageIO (Apache-2.0).
+  - **Images:** 8- or 16-bit pictures; a z stack (the notes' AXIS_4 a distance) is one
+    image, pictures of an axis the file does not name one image each (index `sequence`).
+  - **Metadata:** pixel sizes from the AXIS notes (micrometres); the notes, lens and
+    magnification factor in `_extra`.
+  - **Checked** on ITK's test image (768 x 512, 8 bit) and on files written by the tests.
+- **Leica LCS LEI (.lei with its TIFF files)**, the index read in Rust only (the new module
+  `lei` and the new backend `lei`), the TIFFs by the file-set layer. Leica's specification
+  (TCS SP2 manual) could not be used; the layout was worked out from a real set and the
+  readable `.txt` dump LCS writes beside it.
+  - **Images:** one per series (index `series`), stacked from its TIFFs in the order its
+    dimensions' strides give; pixel sizes (x, y: length over size; z: over size less one,
+    as LCS's Voxel-Depth), channel colours from the look-up tables.
+  - **Left out, with a warning:** x-z and x-t line scans (their TIFF rows are z or t);
+    their TIFFs and the `.txt` dump are the set's side files.
+  - **Checked** on a UNC Leica SP2 set (6 series, 156 files): every plane is its named TIFF
+    (z and channel in the names), the pixel sizes and z step equal LCS's own Voxel-Width
+    and Voxel-Depth to the 6 digits it prints.
+- **TIFFs with Olympus FluoView's MM_Header** (tag 34361): pixel sizes from the header's X /
+  Y (and Z) dimensions, in Rust and on the Python reference route alike. The structure (t, c,
+  z) was already read. Checked on three such TIFFs (written by Andor iQ, which uses the same
+  header) against tifffile; no file written by FluoView itself was found.
+
 ## 0.6.0 (2026-12-02)
 
 Requires micro-reader-codecs `>=0.0.7,<0.1` (was `>=0.0.6`) and micro-reader-core

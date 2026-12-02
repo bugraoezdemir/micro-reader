@@ -1024,12 +1024,12 @@ impl PyPlaneSet {
 #[pyclass(frozen, name = "CompanionFiles")]
 struct PyCompanion(micro_reader_formats::companion_files::Companion);
 
-fn quantity_py(q: &micro_reader_formats::model::Quantity) -> (f64, &'static str) {
+pub(crate) fn quantity_py(q: &micro_reader_formats::model::Quantity) -> (f64, &'static str) {
     (q.value, q.unit)
 }
 
 /// An `ImageMeta` as the binding passes it (see `TiffModel.image_metadata`).
-fn meta_dict<'py>(py: Python<'py>, m: &micro_reader_formats::tiff::metadata::ImageMeta,
+pub(crate) fn meta_dict<'py>(py: Python<'py>, m: &micro_reader_formats::tiff::metadata::ImageMeta,
                   warnings: &[(&'static str, String)]) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("pixel_sizes", m.pixel_sizes.iter().map(|(a, x)| (a.to_string(), x.value, x.unit)).collect::<Vec<_>>())?;

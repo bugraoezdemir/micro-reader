@@ -60,6 +60,10 @@ def tiff_metadata(image, n_channels: int, cache: dict, resolution_tags: bool = T
         meta = _metaseries(tif, n_channels)
         if meta is not None:
             return meta
+    if getattr(tif, "is_fluoview", False):
+        meta = _fluoview(tif, image, n_channels)
+        if meta is not None:
+            return meta
     if getattr(tif, "is_ndtiff", False):
         meta = _ndtiff(image, n_channels, cache)
         if meta is not None:
@@ -150,6 +154,28 @@ def _metaseries(tif, n_channels: int):
     if not sizes:
         return None
     return Metadata(pixel_sizes=sizes, channels=_unknown_channels(n_channels))
+
+
+def _fluoview(tif, image, n_channels: int):
+    """The pixel sizes of the MM_Header's X and Y dimensions (and Z for a z stack), each its
+    resolution in its unit; None when none is given."""
+    try:
+        dims = tif.fluoview_metadata["Dimensions"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    nz = image.shape[image.axes.index("z")] if "z" in image.axes else 1
+    sizes = {}
+    for axis in ("x", "y", "z"):
+        if axis == "z" and nz <= 1:
+            continue
+        found = next((d for d in dims if str(d[0]).strip().lower() == axis), None)
+        if found is not None:
+            q = quantity(found[3], str(found[4]).strip() or None)
+            if q is not None:
+                sizes[axis] = q
+    if not sizes:
+        return None
+    return Metadata(pixel_sizes=sizes, channels=Metadata.unknown(n_channels).channels)
 
 
 def _ndtiff(image, n_channels: int, cache: dict):

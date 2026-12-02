@@ -41,6 +41,10 @@ All supported formats use the same `File` and `Image` model, with consistent acc
 | FITS | `.fits`, `.fit`, `.fts` | `fits` | `fits` | series (one image per image HDU) |
 | 3i SlideBook 7 | `.sldy` (with its `.dir` folder) | `slidebook7` | `slidebook7` | series (one image per capture) |
 | SPIDER | `.spi`, `.stk`, `.spider`, `.dat`, `.vol` | `spider` | `spider` | sequence (one image per stacked image) |
+| OME-XML holding its pixels (`BinData`) | `.ome`, `.ome.xml` | `omexml` | `ome-xml` | series |
+| Zeiss AxioVision ZVI | `.zvi` | `zvi` | `zeiss-zvi` | tile (a mosaic), else series |
+| Bio-Rad PIC | `.pic` | `biorad` | `bio-rad-pic` | series; sequence for pictures of an unnamed axis |
+| Leica LCS LEI | `.lei` (with its TIFF files) | `lei` | `leica-lei` | series |
 | ICS / IDS | `.ics`, `.ids` | `ics` | `ics` | series |
 | MetaMorph | `.nd` | `metamorph` | `metamorph` | series |
 | Micro-Manager 1.4 | `metadata.txt` | `micromanager` | `micromanager-files` | series |
@@ -93,6 +97,10 @@ The table summarises which metadata fields are available through `image.metadata
 | FITS | – | – | – | – | – |
 | SlideBook 7 | ✓ | – | ✓ | – | – |
 | SPIDER | ✓ (when the header gives one, Å) | – | – | – | – |
+| OME-XML (`BinData`) | ✓ | ✓ | ✓ / ✓ | ✓ | ✓ |
+| Zeiss ZVI | ✓ (z for a z stack) | – | ✓ / ✓ | ✓ | – (tiles' stage positions in `_extra`) |
+| Bio-Rad PIC | ✓ (from the AXIS notes, when given) | – | – | – | – |
+| Leica LEI | ✓ | – | – / ✓ | – | – |
 | CZI | ✓ | ✓ | ✓ / ✓ | ✓ | ✓ |
 | ND2 | ✓ | ✓ | ✓ / ✓ | ✓ | ✓ (only when a camera-to-stage matrix is available) |
 | Leica | ✓ | ✓ | Dye names / LUT | Widefield emission, lambda scans | ✓ |

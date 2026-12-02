@@ -11,7 +11,7 @@ description = "micro-reader's file-format parsers in pure Rust, for micro-reader
 name = "micro_reader_formats"
 
 [features]
-default = ["dicom", "czi", "tiff", "nd2", "lif", "hdf5", "oir", "vsi", "mrxs", "cellh5", "vms", "trestle", "ptu", "nrrd", "gatan", "nifti", "oif", "plates", "companion", "mrc", "dv", "klb", "ndpis", "ics", "raster", "metamorph", "micromanager", "bdv", "ecat", "amira", "obf", "sdt", "dcimg", "incell3000", "sif", "spe", "xrm", "fits", "slidebook7", "spider"]
+default = ["dicom", "czi", "tiff", "nd2", "lif", "hdf5", "oir", "vsi", "mrxs", "cellh5", "vms", "trestle", "ptu", "nrrd", "gatan", "nifti", "oif", "plates", "companion", "mrc", "dv", "klb", "ndpis", "ics", "raster", "metamorph", "micromanager", "bdv", "ecat", "amira", "obf", "sdt", "dcimg", "incell3000", "sif", "spe", "xrm", "fits", "slidebook7", "spider", "omexml", "zvi", "biorad", "lei"]
 dicom = ["dep:miniz_oxide"]
 czi = ["dep:roxmltree"]
 tiff = ["dep:serde_json", "dep:roxmltree", "dep:memmap2"]
@@ -43,6 +43,13 @@ xrm = ["oif"]
 fits = []
 slidebook7 = []
 spider = []
+# OME-XML files holding their own pixels (BinData): the companion's XML reading and the
+# OME-XML metadata of OME-TIFF
+omexml = ["companion"]
+# Zeiss AxioVision ZVI, on the Compound File Binary reader
+zvi = ["oif"]
+biorad = []
+lei = []
 mrc = []
 dv = ["mrc"]
 klb = []

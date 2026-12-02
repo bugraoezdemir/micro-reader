@@ -162,7 +162,7 @@ fn declared(raw: &[u8]) -> String {
 }
 
 /// The XML's text without its declaration (roxmltree reads UTF-8 text only).
-fn strip_declaration(text: &str) -> &str {
+pub(crate) fn strip_declaration(text: &str) -> &str {
     let t = text.trim_start_matches('\u{FEFF}');
     let s = t.trim_start();
     if s.starts_with("<?xml") {
@@ -199,7 +199,7 @@ fn decode_xml(raw: &[u8]) -> (String, Option<(String, String, String)>) {
 }
 
 /// The OME-XML of `path`: the file's own, or an OME-TIFF's first page description.
-fn ome_text(path: &Path) -> Result<(String, Option<(String, String, String)>)> {
+pub(crate) fn ome_text(path: &Path) -> Result<(String, Option<(String, String, String)>)> {
     let raw = std::fs::read(path).map_err(|e| corrupt(format!("{}: {e}", quoted(path))))?;
     if raw.len() >= 4 && matches!(&raw[..4], b"II*\0" | b"MM\0*" | b"II+\0" | b"MM\0+") {
         let (header, ifd, m) = crate::tiff::structure::open_first(path).map_err(|e| corrupt(format!("{}: {}", quoted(path), e.message)))?;

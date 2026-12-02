@@ -1,6 +1,6 @@
 """A minimal Compound File Binary (OLE2, version 3) writer for tests, after
 Microsoft's [MS-CFB]: 512-byte sectors, 64-byte mini sectors below the
-4096-byte cutoff, one level of storages.  *interleave* allocates the sectors
+4096-byte cutoff, storages nested to any depth.  *interleave* allocates the sectors
 of the large streams in turn, so their chains are fragmented (several runs)."""
 from __future__ import annotations
 
@@ -34,8 +34,8 @@ def write_cfb(path, streams: dict, interleave: bool = False) -> None:
         mini_data += _pad(d, MINI) if d else b"\x00" * MINI
         minifat += [first + k + 1 for k in range(n - 1)] + [ENDOFCHAIN]
 
-    # directory entries: root, storages, streams
-    storages = sorted({p.split("/")[0] for p in streams if "/" in p})
+    # directory entries: root, storages (every folder of a stream's path), streams
+    storages = sorted({"/".join(p.split("/")[:k]) for p in streams for k in range(1, p.count("/") + 1)})
     names = ["Root Entry"] + storages + list(streams)
     n_dir_sectors = -(-len(names) * 128 // SECTOR)
 
@@ -66,24 +66,27 @@ def write_cfb(path, streams: dict, interleave: bool = False) -> None:
             allocate(p, d)
 
     entries = []
-    top_first = (storages + [p for p in streams if "/" not in p])[:1]
-    root_child = 1 + names[1:].index(top_first[0]) if top_first else NOSTREAM
-    entries.append(_entry("Root Entry", 5, child=root_child, start=chains["ministream"][0],
-                          size=len(mini_data)))
-    top = storages + [p for p in streams if "/" not in p]
     index = {n: k for k, n in enumerate(names)}
-    for k, name in enumerate(storages):
-        children = [p for p in streams if p.startswith(name + "/")]
-        child = index[children[0]] if children else NOSTREAM
-        right = index[top[top.index(name) + 1]] if top.index(name) + 1 < len(top) else NOSTREAM
-        entries.append(_entry(name, 1, right=right, child=child))
+
+    def members(parent):
+        """A storage's children (storages first), chained as right siblings."""
+        return [n for n in storages + list(streams) if n.rpartition("/")[0] == parent]
+
+    def right_of(name):
+        sib = members(name.rpartition("/")[0])
+        pos = sib.index(name)
+        return index[sib[pos + 1]] if pos + 1 < len(sib) else NOSTREAM
+
+    top = members("")
+    entries.append(_entry("Root Entry", 5, child=index[top[0]] if top else NOSTREAM, start=chains["ministream"][0],
+                          size=len(mini_data)))
+    for name in storages:
+        children = members(name)
+        entries.append(_entry(name.rpartition("/")[2], 1, right=right_of(name),
+                              child=index[children[0]] if children else NOSTREAM))
     for p, d in streams.items():
-        storage, _, leaf = p.rpartition("/")
-        siblings = [q for q in streams if q.rpartition("/")[0] == storage] if storage else top
-        pos = siblings.index(p if storage else p)
-        right = index[siblings[pos + 1]] if pos + 1 < len(siblings) else NOSTREAM
         start = mini_start[p] if p in small else chains[p][0]
-        entries.append(_entry(leaf, 2, right=right, start=start, size=len(d)))
+        entries.append(_entry(p.rpartition("/")[2], 2, right=right_of(p), start=start, size=len(d)))
     directory = _pad(b"".join(entries), SECTOR)
     for k, sect in enumerate(chains["dir"]):
         sectors[sect] = directory[k * SECTOR:(k + 1) * SECTOR]

@@ -277,6 +277,13 @@ impl ImageModel {
                 }
             }
         }
+        if self.has("fluoview") {
+            if let Some(dims) = super::rare::fluoview_dimensions(&r, first_ifd) {
+                if let Some(m) = fluoview(&dims, im.axes.find('z').map(|i| im.shape[i]).unwrap_or(1), n) {
+                    return Ok(Some(m));
+                }
+            }
+        }
         if self.has("ndtiff") {
             let dir = self.sources[0].path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
             let (names, size) = super::kinds::ndtiff_record(&dir);
@@ -613,6 +620,25 @@ fn stamped(stamps: &[(i64, String, Option<String>)], n_t: u64) -> Option<Quantit
         return None;
     }
     quantity_of(span / (n_t as f64 - 1.0), Some(a.1), true, None)
+}
+
+/// `_fluoview`: the pixel sizes of the MM_Header's X and Y dimensions (and Z for a z stack),
+/// each its resolution in its unit; None when none is given.
+fn fluoview(dims: &[super::rare::MmDimension], nz: u64, n: usize) -> Option<ImageMeta> {
+    let mut sizes = Vec::new();
+    for (axis, name) in [('x', "X"), ('y', "Y"), ('z', "Z")] {
+        if axis == 'z' && nz <= 1 {
+            continue;
+        }
+        let Some((_, _, _, res, unit)) = dims.iter().find(|d| d.0.eq_ignore_ascii_case(name)) else { continue };
+        if let Some(q) = quantity_of(*res, Some(unit.as_str()).filter(|u| !u.is_empty()), true, None) {
+            sizes.push((axis, q));
+        }
+    }
+    if sizes.is_empty() {
+        return None;
+    }
+    Some(ImageMeta { pixel_sizes: sizes, channels: channels(Vec::new(), n), ..Default::default() })
 }
 
 /// `_stk` / `_metaseries`: an x / y calibration in a unit; None without one.
