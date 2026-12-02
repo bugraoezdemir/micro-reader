@@ -430,4 +430,8 @@ def test_a_damaged_plane_is_refused_naming_it(tmp_path, monkeypatch, route):
     with pytest.raises(micro_reader.CorruptFileError) as caught:       # its planes are checked at open
         micro_reader.open(tmp_path / "P1.wpi")
     text = str(caught.value)
-    assert plane in text and r"not a TIFF file: header=b'\x00\x01\x02\x03'" in text, text
+    # tifffile's words on the Python route: "not a TIFF file: header=b'...'", or in older
+    # tifffile (2025.5, the oldest supported) "not a TIFF file b'...'"; the Rust route says the newer
+    assert plane in text and "not a TIFF file" in text and r"b'\x00\x01\x02\x03'" in text, text
+    if route == "rust":
+        assert r"not a TIFF file: header=b'\x00\x01\x02\x03'" in text, text

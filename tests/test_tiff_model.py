@@ -78,7 +78,10 @@ def test_layouts(tmp_path, monkeypatch, name):
     kw = dict(CASES[name])
     data = kw.pop("data")
     path = tmp_path / "x.tif"
-    tifffile.imwrite(path, data, **kw)
+    try:
+        tifffile.imwrite(path, data, **kw)
+    except (KeyError, ImportError) as exc:     # tifffile writes this codec with imagecodecs only
+        pytest.skip(f"tifffile cannot write {name!r} here: {exc}")
     same(path, monkeypatch)
 
 
@@ -169,6 +172,7 @@ def test_packed_depths_and_fill_order_on_the_engine(tmp_path, monkeypatch, bits,
     from _tiff_writer import write_tiff
     if bits == 16 and fillorder == 1:
         pytest.skip("whole samples: not packed")
+    pytest.importorskip("imagecodecs")             # tifffile unpacks the reference with it
     data = np.random.default_rng(bits).integers(0, 1 << bits, (23, 17), dtype=np.uint64).astype(dtype)
     path = tmp_path / f"p{bits}.tif"
     write_tiff(str(path), data, bits, byteorder=byteorder, rows_per_strip=5, compression=compression,

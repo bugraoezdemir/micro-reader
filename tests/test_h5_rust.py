@@ -66,7 +66,32 @@ def test_the_stand_in_reads_what_h5py_reads(tmp_path, track, libver):
     rs, _ = h5_parity.side(_h5_rust.File, path)
     assert isinstance(rs, dict) and "h5py" not in rs.pop("standin")
     py.pop("standin")
+    if h5py.version.hdf5_version_tuple < (2, 0, 0):
+        # HDF5 1.x reports the scale-offset filter's (6) client values from index 16 on with
+        # leftover bytes, the filter's name ("scal", "eoff", "set"), for any file; HDF5 2.0
+        # reports the zeros stored there, as the stand-in does (checked 2026-12-02: one file
+        # read by h5py 3.11 / HDF5 1.14.2 and by h5py 3.16 / HDF5 2.0.0)
+        for side in (py, rs):
+            for d in side.values():
+                if isinstance(d, dict) and "filters" in d:
+                    d["filters"] = [(c, fl, tuple(v[:16]) if c == 6 else v) for c, fl, v in d["filters"]]
+    if track and not _h5py_root_in_creation_order(tmp_path):
+        # older h5py (3.11 here) lists the root group by name even when its creation order is
+        # tracked (its subgroups by creation order); the stand-in follows current h5py
+        for side in (py, rs):
+            pairs = sorted(zip(side["/"]["keys"], side["/"]["links"]), key=lambda p: p[0])
+            side["/"]["keys"], side["/"]["links"] = [k for k, _ in pairs], [link for _, link in pairs]
     assert rs == py
+
+
+def _h5py_root_in_creation_order(tmp_path):
+    """Whether this h5py lists a root group whose creation order is tracked in that order."""
+    path = str(tmp_path / "order.h5")
+    with h5py.File(path, "w", track_order=True) as f:
+        f.create_group("b")
+        f.create_group("a")
+    with h5py.File(path, "r") as f:
+        return list(f.keys()) == ["b", "a"]
 
 
 def test_links_paths_and_values(tmp_path):
