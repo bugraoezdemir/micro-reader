@@ -1,5 +1,112 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- **GE / Amersham IN Cell Analyzer 3000 frames (.frm)**, read in Rust only: the new module
+  `incell3000` of micro-reader-formats and the new backend `incell3000`.
+  - **Images:** one per file, its planes along c (two in the known files), uint16 values as
+    stored. No pixel size, channel name or well is in the file; the file name is not read
+    for them.
+  - **Layout:** no specification or permissively licensed reader was found, so the layout
+    was worked out from the public BBBC013 set: a 128-byte header, then one stream of
+    16-bit words, single values or runs of 5-bit offsets from a base, over every plane and
+    a short table that follows them (counted, not part of the image).
+  - **Checked** on all 96 BBBC013 frames (CC BY 3.0, OME's mirror): the two TIFF
+    conversions in the set are identical to the first plane, and every plane matches its
+    8-bit BMP export up to that export's scaling (largest difference 7 of 255).
+
+- **Andor SIF (.sif)**, read in Rust only: the new module `sif` of micro-reader-formats and
+  the new backend `sif`. The order of the first header fields follows sif_parser
+  (BSD-3-Clause); the rest of the header is found by its structure, without line counts
+  per SIF version.
+  - **Images:** one per file, its frames along t, the subimages (tracks) stacked along y,
+    float32 as stored. A spectrum is one row.
+  - **No pixel size** (the file has none). Exposure, cycle and accumulation times, the
+    detector temperature, the axis names, the subimages' areas and binning and the frames'
+    timestamps are kept on the image. The wavelength calibration is not read yet, nor data
+    stored after the frames (a background, a reference).
+  - **Checked** on sif_parser's 13 test files (BSD-3-Clause; SIF versions 65555 to 65567,
+    spectra and images up to 2560 x 2160, binned, a 10-frame series): identical to
+    sif_parser's stored arrays, and to Andor's own .asc / .csv exports within their six
+    significant digits.
+
+- **Princeton Instruments / Teledyne SPE (.spe)**, read in Rust only: the new module `spe` of
+  micro-reader-formats and the new backend `spe`. The binary header follows imageio's SPE
+  plugin (BSD-2-Clause); SPE 3.0 files take their layout from LightField's XML footer.
+  - **Images:** one per region of interest, its frames along t, the values as stored
+    (uint16, uint32, int16, int32, float32). A frame's stride may exceed its regions
+    (per-frame metadata after them). Older files: one region from the binary header, as
+    many frames as the header says and the file holds.
+  - **No pixel size.** The SPE 3.0 XML footer (exposure, the regions' places and binning on
+    the sensor, the wavelength calibration) is kept as text on the image, not interpreted.
+  - **Checked** on spe2py's 7 test files (MIT) and 4 files of Zenodo record 7884365
+    (CC BY 4.0): spe2py's expected shapes, one to three regions, up to 600 frames; the
+    region offsets by binning one acquisition's unbinned region like the other's binned one
+    (correlation 0.99). No older (2.x) file was available: that path is checked on written
+    files only.
+
+- **Zeiss / Xradia XRM, TXRM and TXM**, read in Rust only: the new module `xrm` of
+  micro-reader-formats (on the Compound File module `cfb`) and the new backend `xrm`. The
+  layout follows dxchange's reader (UChicago Argonne, BSD-3-Clause style).
+  - **Images:** `.xrm` and `.txrm` hold projections, one image each (index `sequence`): a
+    projection is neither a plane of a volume nor a time point, and its angle and stage
+    position are kept on the image. A `.txm` reconstruction is one image, its slices along
+    z (no `.txm` sample was small enough to download: checked on written files only).
+  - **Values** as stored (uint16 or float32); the pixel size from `ImageInfo/PixelSize`
+    (µm). Stream names are compared without case, as the container defines: dxchange asks
+    for `pixelsize`, files hold `PixelSize`. A flat-field reference is noted, not read.
+  - **Checked** on dxchange's 3 test files and the drift scan of Zenodo record 3924659
+    (CC BY 4.0, Xradia Versa 510): dxchange's expected angle and stage positions, and the
+    scan's stated voxel size of 40 µm (40.003 read). Every sample is square, so the row
+    order (height rows of width values, as dxchange reads a TXRM) is checked on written
+    files only.
+
+- **FITS (.fits, .fit, .fts)**, read in Rust only: the new module `fits` of
+  micro-reader-formats and the new backend `fits`, written from the FITS standard 4.0
+  (Bio-Formats' BSD reader reads the primary image only and finds its data by skipping
+  spaces, so it was not followed).
+  - **Images:** one per HDU holding image data, the primary one and `IMAGE` extensions;
+    tables are stepped over by their size. NAXIS1 to 4 are x, y, z and t, whatever CTYPEn
+    says; more axes and random groups are refused.
+  - **Values** as stored. Unsigned integers stored by the standard's BZERO convention
+    (BITPIX 16 with BZERO 32768, and so on for 32, 64 and int8) read as unsigned; any other
+    BZERO / BSCALE is kept in the header, not applied. No pixel size: FITS gives world
+    coordinates (often degrees on the sky). Every header card is kept on the image.
+  - **Checked** on 7 NASA sample files (HST, EUVE, IUE, UIT): every image whose header
+    gives DATAMIN / DATAMAX matches them (7 images), apart from a WFPC2 copy whose header
+    describes the full-size original chips. A file of tables only is refused.
+
+- **3i SlideBook 7 (.sldy)**, read in Rust only: the new module `slidebook7` of
+  micro-reader-formats and the new backend `slidebook7`. The layout follows 3i's own reader
+  SBReadFile22-Python (BSD-3-Clause).
+  - **Images:** one per capture (image group) in the slide's `.dir` folder: t, c, z, y, x,
+    uint16 from its NumPy files, one per channel and time point, or with one plane one per
+    channel holding every time point.
+  - **Metadata:** pixel size from the lens (µm per pixel / optovar x the exposure's x
+    factor), z from the interplane spacing, channel names, as 3i's reader computes them;
+    3i's text escapes (`_#32;`) decoded. Info text, lens, exposure times and stage
+    positions are kept on the image.
+  - **Not read yet** (no sample): compressed data (`.npyz`) and montages of several stage
+    positions, both refused by name.
+  - **Checked** on slidebook-python's test slide (MIT; 8 channels x 4 planes of 1024 x
+    1024, a diSPIM stage scan): every channel's pixels equal SlideBook's own stored
+    histograms (value / 4 in 16384 bins) in every bin, apart from two SlideBook quirks
+    (channels 1 to 7 count one empty volume more in bin 0; channel 4 leaves its 3
+    saturated pixels out of the last bin).
+
+- **SPIDER (.spi, .stk, .spider, .dat, .vol)**, electron microscopy images, volumes and
+  stacks, read in Rust only: the new module `spider` of micro-reader-formats and the new
+  backend `spider`, from SPIDER's own format document (the byte-order test as Pillow's).
+  - **Images:** a simple file is one image (z, y, x); a stack is one image per stacked
+    image (index `sequence`), as its images (particles) are neither planes nor time
+    points. float32, big or little endian; the pixel size from PIXSIZ (ångström) when
+    given; SPIDER's stored statistics and image numbers kept on the image.
+  - **Refused** (not read yet): Fourier files and indexed stacks.
+  - **Checked** on Pillow's test image (little endian) and the 84-particle stack
+    data002.dat of EMPIAR-10007 (CC0, big endian): every image equals Pillow's reading.
+
 ## 0.6.0 (2026-12-02)
 
 Requires micro-reader-codecs `>=0.0.7,<0.1` (was `>=0.0.6`) and micro-reader-core

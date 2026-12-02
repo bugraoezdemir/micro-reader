@@ -21,7 +21,7 @@
 //! - `klb`, `ndpis`, `ics`, `raster`: KLB, Hamamatsu NDPIS sets, ICS / IDS and JPEG / PNG / BMP headers (Workplan RP6), being ported.
 //! - `metamorph`, `micromanager`: MetaMorph .nd sets and Micro-Manager image-per-file acquisitions (Workplan RP6), being ported.
 //! - `bdv`: BigDataViewer / BigStitcher XML (Workplan RP6), being ported.
-//! - `mrxs`, `cellh5`, `vms`, `trestle`, `ptu`, `nrrd`, `gatan`, `nifti`, `ecat`, `amira`, `obf`, `sdt`, `dcimg`: formats new to micro-reader, in Rust only.
+//! - `mrxs`, `cellh5`, `vms`, `trestle`, `ptu`, `nrrd`, `gatan`, `nifti`, `ecat`, `amira`, `obf`, `sdt`, `dcimg`, `incell3000`, `sif`, `spe`, `xrm`, `fits`, `slidebook7`, `spider`: formats new to micro-reader, in Rust only.
 //!
 //! The other formats move here from micro-reader's Python backends (Workplan WP20).
 //! What they share is at the crate's root: the image model (`model`), the error
@@ -145,3 +145,17 @@ pub mod obf;
 pub mod sdt;
 #[cfg(feature = "dcimg")]
 pub mod dcimg;
+#[cfg(feature = "incell3000")]
+pub mod incell3000;
+#[cfg(feature = "sif")]
+pub mod sif;
+#[cfg(feature = "spe")]
+pub mod spe;
+#[cfg(feature = "xrm")]
+pub mod xrm;
+#[cfg(feature = "fits")]
+pub mod fits;
+#[cfg(feature = "slidebook7")]
+pub mod slidebook7;
+#[cfg(feature = "spider")]
+pub mod spider;

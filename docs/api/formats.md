@@ -34,6 +34,13 @@ All supported formats use the same `File` and `Image` model, with consistent acc
 | Abberior / Imspector OBF | `.obf`, `.msr` (OBF form) | `obf` | `obf` | series (one per stack) |
 | Becker & Hickl SDT | `.sdt` | `sdt` | `sdt` | lifetime (one image per histogram bin); series when blocks differ |
 | Hamamatsu DCIMG | `.dcimg` | `dcimg` | `dcimg` | sequence (one image per frame) |
+| IN Cell Analyzer 3000 | `.frm` | `incell3000` | `incell-3000` | – (one image, its planes along c) |
+| Andor SIF | `.sif` | `sif` | `andor-sif` | – (one image, its frames along t) |
+| Princeton Instruments SPE | `.spe` | `spe` | `spe` | series (one image per region of interest) |
+| Zeiss Xradia XRM, TXRM, TXM | `.xrm`, `.txrm`, `.txm` | `xrm` | `zeiss-xrm` | sequence (one image per projection; a `.txm` volume is one image) |
+| FITS | `.fits`, `.fit`, `.fts` | `fits` | `fits` | series (one image per image HDU) |
+| 3i SlideBook 7 | `.sldy` (with its `.dir` folder) | `slidebook7` | `slidebook7` | series (one image per capture) |
+| SPIDER | `.spi`, `.stk`, `.spider`, `.dat`, `.vol` | `spider` | `spider` | sequence (one image per stacked image) |
 | ICS / IDS | `.ics`, `.ids` | `ics` | `ics` | series |
 | MetaMorph | `.nd` | `metamorph` | `metamorph` | series |
 | Micro-Manager 1.4 | `metadata.txt` | `micromanager` | `micromanager-files` | series |
@@ -79,6 +86,13 @@ The table summarises which metadata fields are available through `image.metadata
 | OBF | ✓ | ✓ | Stack names | – | – |
 | SDT | – | – | – | Bin times (`lifetime`) | – |
 | DCIMG | – | – | – | – | – |
+| IN Cell 3000 | – | – | – | – | – |
+| Andor SIF | – | – | – | – | – |
+| SPE | – | – | – | – | – |
+| Zeiss XRM | ✓ | – | – | – | – |
+| FITS | – | – | – | – | – |
+| SlideBook 7 | ✓ | – | ✓ | – | – |
+| SPIDER | ✓ (when the header gives one, Å) | – | – | – | – |
 | CZI | ✓ | ✓ | ✓ / ✓ | ✓ | ✓ |
 | ND2 | ✓ | ✓ | ✓ / ✓ | ✓ | ✓ (only when a camera-to-stage matrix is available) |
 | Leica | ✓ | ✓ | Dye names / LUT | Widefield emission, lambda scans | ✓ |

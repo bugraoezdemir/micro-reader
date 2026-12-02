@@ -9,6 +9,7 @@ from ._base import SAMPLED_INDICES, File
 from . import _parts
 from ._errors import CorruptFileError, OpenInstead, UnsupportedFormatError
 from .backends import (amira, bdv, cellh5, cellomics, columbus, companion, czi, cv7000, dcimg, dicom, dv, ecat, flex, gatan, harmony, hdf5, nifti, ics, ilastik, ims, incell,
+                       incell3000, sif, spe, xrm, fits, slidebook7, spider,
                        jdce, klb, lif, luxendo, metamorph, metaxpress, micromanager, mrc, mrxs, nd2, ndpis, oif, oir,
                        nrrd, obf, omp2info, ptu, raster, scanr, sdt, tiff, trestle, vms, vsi)
 
@@ -34,8 +35,8 @@ from .backends import (amira, bdv, cellh5, cellomics, columbus, companion, czi, 
 #: Micro-Manager image-per-file acquisitions by a ``metadata.txt`` starting with its
 #: ``"Summary"``; their plane TIFFs, other positions' ``metadata.txt`` and folders are
 #: parts (``micromanager.owner``, after ``tiff.owner``: MMStack names never collide).
-BACKENDS = [vsi, flex, dicom, mrxs, vms, trestle, ptu, nrrd, tiff, czi, luxendo, bdv, ilastik, hdf5, cellh5, ims, nd2, oir, omp2info, oif, lif, harmony, columbus, scanr, cellomics, jdce,
-            metaxpress, metamorph, micromanager, incell, cv7000, companion, ndpis, ics, nifti, ecat, amira, obf, sdt, dcimg, raster, klb, gatan, dv, mrc]
+BACKENDS = [vsi, flex, dicom, mrxs, vms, trestle, ptu, nrrd, tiff, czi, luxendo, bdv, ilastik, hdf5, cellh5, ims, nd2, oir, omp2info, xrm, oif, lif, harmony, columbus, scanr, cellomics, jdce,
+            metaxpress, metamorph, micromanager, incell, cv7000, companion, ndpis, ics, nifti, ecat, amira, obf, sdt, dcimg, incell3000, sif, spe, fits, slidebook7, spider, raster, klb, gatan, dv, mrc]
 
 #: Bytes read from the start of the file for sniffing.
 HEAD_BYTES = 1024
