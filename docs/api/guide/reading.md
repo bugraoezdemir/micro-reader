@@ -75,7 +75,7 @@ image[0:0].shape                  # (0, 256, 300): nothing is read
 - **A new array:** The result is a `numpy.ndarray`, never a view into the file or micro-reader's cache.
 - **Native byte order:** The result uses native byte order, even when the file stores big-endian data. `image.dtype` is native as well.
 - **The image's dtype:** The dtype is preserved, with no scaling or conversion.
-- **Palette indices:** For paletted PNG and BMP images, the array contains palette indices. The corresponding colours are available through `image.palette` (see [Formats](../formats.md#jpeg-png-and-bmp)).
+- **Palette indices:** For paletted PNG and BMP images, the array contains palette indices. The corresponding colours are available through `image.palette` (see [Formats](../formats.md#jpeg-png-bmp-gif-pnm-pcx-and-tga)).
 - **Zeros where data is absent:** For example, between CZI tiles or where a plane file is missing from a plate.
 
 ## How much data was actually read
