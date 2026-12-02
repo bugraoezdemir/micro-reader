@@ -33,12 +33,14 @@ import zlib
 
 import numpy as np
 
+from .. import _routes
 from .. import _parts
 from .._base import File, Image
 from .._errors import CorruptFileError, MissingImagesWarning, UnsupportedFormatError
 from .._io import DecodeCache
 from .._metadata import Metadata, Channel, quantity
 from .._plate import Plate, Well, layout, row_label, standard_layout, well_of
+from . import _rules
 
 NAME = "cellomics"
 #: takes multifile=False: the one file instead of its folder's plate
@@ -54,16 +56,19 @@ MINIMUM_WELLS = 96
 DECODE_CACHE_BYTES = 64 << 20
 
 
+@_rules.rule
 def may_index(name: str) -> bool:
     """``group_files``' cheap test (reads nothing): a ``.C01`` file opens its plate."""
     return name.lower().endswith(SUFFIX)
 
 
+@_rules.rule
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test: the database, logs and spool file may be parts."""
     return name.lower().endswith(SIDE_SUFFIXES)
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return path.lower().endswith(SUFFIX) and head[4:5] == b"x"      # a zlib stream after 4 bytes
 
@@ -73,6 +78,7 @@ def _c01_files(folder: str) -> list:
         return sorted(e.path for e in entries if e.is_file() and FILE_NAME.match(e.name))
 
 
+@_rules.rule
 def owner(path: str, head):
     """A folder of ``.C01`` files, and a plate's database, logs and spool file
     next to them, are parts of the plate (they open its first ``.C01``)."""
@@ -173,6 +179,12 @@ class _CellomicsFile(File):
     format = "cellomics"
 
     def __init__(self, path: str, multifile: bool = True):
+        if _routes.rust("CELLOMICS"):
+            # the Rust route (the default since the speed session, decision MR-16)
+            from . import _cellomics_rust
+            if _cellomics_rust.available():
+                _cellomics_rust.build(self, path, multifile)
+                return
         if not FILE_NAME.match(os.path.basename(path)):
             raise UnsupportedFormatError(
                 f"{path!r}: a .C01 file not named <plate>_<well>f<field>d<channel>.C01; "

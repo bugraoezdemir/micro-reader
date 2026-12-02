@@ -52,10 +52,12 @@ from typing import Optional
 
 import numpy as np
 
+from .. import _routes
 from .. import _parts, _stream
 from .._base import File, Image
 from .._errors import CorruptFileError, UnsupportedFormatError
 from .._metadata import Channel, Metadata, quantity
+from . import _rules
 
 NAME = "ics"
 MAGIC = b"ics_version"
@@ -88,6 +90,7 @@ def _bare(head: bytes) -> bool:
     return any(head.startswith(k + TAB) for k in KEYWORDS)
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return MAGIC in head[:256] or (path.lower().endswith(".ics") and _bare(head))
 
@@ -100,6 +103,7 @@ def _stem(name: str, suffixes) -> Optional[str]:
     return None
 
 
+@_rules.rule
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test: a pixel file or a Huygens Remote Manager
     side file with an ``.ics`` of its name beside it."""
@@ -111,6 +115,10 @@ def owner(path: str, head):
     """``<name>.ids`` (ICS 1.0 pixels) and HRM's ``<name>.parameters.txt`` /
     ``.log.txt`` / ``.hgsb`` are parts of ``<name>.ics``.  A pixel file whose
     header is missing cannot be read (it says nothing about its pixels)."""
+    from . import _rust_owner
+    part = _rust_owner.owner("ics", "MICRO_READER_ICS", path, head)   # the Rust rule, on the Rust route
+    if part is not _rust_owner.PYTHON:
+        return part
     name, folder = os.path.basename(path), os.path.dirname(path)
     pixels = _stem(name, PIXEL_SUFFIXES)
     stem = pixels if pixels is not None else _stem(name, SIDE_SUFFIXES)
@@ -474,6 +482,11 @@ class _IcsFile(File):
 
 
 def open(path: str, tiles: str = "separate", resolutions: str = "base") -> _IcsFile:  # noqa: A001 - backend protocol
+    if _routes.rust("ICS"):
+        # the Rust route (the default since the speed session, decision MR-16)
+        from . import _ics_rust
+        if _ics_rust.available():
+            return _ics_rust.open_file(path)
     entries, end = read_header(path)
     layout = _Layout(entries, path)
     data, offset = _pixel_source(path, entries, end, layout)

@@ -7,6 +7,8 @@ import threading
 import tracemalloc
 import zlib
 
+import os
+
 import numpy as np
 import pytest
 
@@ -27,6 +29,17 @@ def chunk_path(request, monkeypatch):
         monkeypatch.setattr(_hdf5, "NATIVE_MIN_CHUNK_SCALEOFFSET", 0)
         monkeypatch.setattr(_hdf5, "NATIVE_MIN_CHUNK_LZF", 0)
     return request.param
+
+#: tests of what the h5py route does (h5py's failures, HDF5's reported chunk offsets): run
+#: on it whatever the default (Rust since MR48); the Rust route asks neither
+
+
+@pytest.fixture
+def _h5py_route(monkeypatch):
+    monkeypatch.setenv("MICRO_READER_HDF5", "python")
+
+
+H5PY_ROUTE = pytest.mark.usefixtures("_h5py_route")
 
 
 def _ilastik(path, data, keys="zyx", **options):
@@ -179,6 +192,7 @@ def test_h5py_refusal_of_full_precision_chunks_read_here(tmp_path):
     np.testing.assert_array_equal(_read_refused(tmp_path / "f.h5", slices), data)
 
 
+@H5PY_ROUTE
 def test_h5py_failure_without_full_precision_chunk_raises(tmp_path):
     """Any other h5py failure is the data's: no native decoding behind it."""
     data = np.random.default_rng(0).integers(100, 1100, (2, 64, 64)).astype(np.uint16)
@@ -189,6 +203,7 @@ def test_h5py_failure_without_full_precision_chunk_raises(tmp_path):
         _read_refused(tmp_path / "f.h5", slices)
 
 
+@H5PY_ROUTE
 def test_h5py_failure_on_deflate_raises(tmp_path):
     data = _data((2, 64, 64))
     with h5py.File(tmp_path / "f.h5", "w") as f:
@@ -222,6 +237,7 @@ def test_scaleoffset_native_matches_h5py(tmp_path, monkeypatch, dtype, low, high
 
 # -- chunk positions -----------------------------------------------------------------
 
+@H5PY_ROUTE
 def test_unknown_userblock_shift_reads_through_h5py(tmp_path, monkeypatch, chunk_path):
     """When the chunk positions cannot be trusted, native reading turns off;
     the read under way used to give every chunk the fill value."""
@@ -233,7 +249,11 @@ def test_unknown_userblock_shift_reads_through_h5py(tmp_path, monkeypatch, chunk
 
 def test_chunk_map_published_complete(tmp_path, monkeypatch):
     """The chunk map is published once complete (shifted): while the user-block
-    shift is being found, other threads see no map rather than an unshifted one."""
+    shift is being found, other threads see no map rather than an unshifted one.
+    (The Python reader's chunk map; the Rust model reads chunk positions itself.)"""
+    from micro_reader import _routes
+    if _routes.rust("HDF5"):
+        pytest.skip("the Python reader's chunk map (the Rust model has its own)")
     monkeypatch.setattr(_hdf5, "NATIVE_MIN_CHUNK", 0)
     seen = []
     original = _hdf5.Layout._userblock_shift

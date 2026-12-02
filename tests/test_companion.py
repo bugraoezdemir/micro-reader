@@ -355,9 +355,21 @@ def test_what_is_no_xml_in_any_encoding_stays_an_error(tmp_path, edit):
 
 def test_a_companion_is_parsed_once_while_it_does_not_change(tmp_path, monkeypatch):
     path, _data = _write(str(tmp_path))
+    if companion._rust_companion() is not None:
+        # the Rust route (Workplan MR56 stage 4) parses in Rust, with its own cache
+        from micro_reader.backends import _tiff_rust
+        before = _tiff_rust._core.companion_parses()
+        for _ in range(3):
+            _native(path).close()
+        assert _tiff_rust._core.companion_parses() - before == 1
+        stat = os.stat(path)
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))
+        _native(path).close()
+        assert _tiff_rust._core.companion_parses() - before == 2
+        return
     parsed = []
-    real = companion.Core
-    monkeypatch.setattr(companion, "Core", lambda p, *a: parsed.append(p) or real(p, *a))
+    real = companion._core_class()                     # Core, or RustCore on the Rust route
+    monkeypatch.setattr(companion, "_core_class", lambda: lambda p, *a: parsed.append(p) or real(p, *a))
     companion._cores.clear()
     for _ in range(3):
         _native(path).close()
@@ -510,7 +522,8 @@ def test_multifile_false_leaves_micro_manager_stacks_whole(tmp_path, monkeypatch
     of one timepoint on the OME 4.7 GB sample): a file is no block of the
     image, so multifile=False opens the whole stack, as by default."""
     paths, _data = _xml_in_every_file(str(tmp_path))
-    # tifffile takes the file's flags from its first page
+    # tifffile takes the file's flags from its first page (patched here: tifffile's path)
+    monkeypatch.setenv("MICRO_READER_TIFF", "python")
     monkeypatch.setattr(tifffile.TiffPage, "is_micromanager", property(lambda self: True))
     with _native(paths[1], multifile=False) as f:
         assert f.images[0].shape[0] == 3

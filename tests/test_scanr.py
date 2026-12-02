@@ -240,6 +240,11 @@ def test_opening_an_older_plate_lists_each_folder_once(tmp_path, monkeypatch):
     monkeypatch.setattr(scanr.os, "scandir", lambda p: listed.append(os.path.normcase(p)) or real(p))
     with micro_reader.open(descriptor, backend="scanr") as f:
         assert len(f.images) == 4
+    from micro_reader import _routes
+    if _routes.rust("SCANR"):
+        # the Rust model lists both folders, once each (scanr::Listing); Python lists none
+        assert listed == []
+        return
     assert sorted(listed) == sorted({os.path.normcase(str(tmp_path)),
                                      os.path.normcase(os.path.join(str(tmp_path), "data"))})
 

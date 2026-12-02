@@ -1,4 +1,6 @@
 """Session-wide checks shared by every test module."""
+import builtins
+import os
 import weakref
 
 import pytest
@@ -217,3 +219,41 @@ def unplaced_formats_stay_unplaced():
         micro_reader.open = real_open
         Image.metadata = real_metadata
     assert not bad, "unplaced formats placed:\n" + "\n".join(bad[:20])
+
+
+def _block_tifffile_for_micro_reader():
+    """MICRO_READER_TEST_NO_TIFFFILE=1 (Workplan MR56 stage 6): micro-reader's own modules
+    cannot import tifffile while MICRO_READER_TIFF=rust (the tests still write their files
+    with it, and compare with the Python route), so a run on the Rust route shows every
+    place that still needs it."""
+    real = builtins.__import__
+
+    def guarded(name, globals=None, locals=None, fromlist=(), level=0):
+        importer = (globals or {}).get("__name__", "")
+        if level == 0 and (name == "tifffile" or name.startswith("tifffile."))                 and importer.startswith("micro_reader") and os.environ.get("MICRO_READER_TIFF", os.environ.get("MICRO_READER_ROUTE", "rust")) == "rust":
+            raise ImportError(f"tifffile blocked for {importer} (MICRO_READER_TEST_NO_TIFFFILE)")
+        return real(name, globals, locals, fromlist, level)
+    builtins.__import__ = guarded
+
+
+if os.environ.get("MICRO_READER_TEST_NO_TIFFFILE") == "1":
+    _block_tifffile_for_micro_reader()
+
+
+#: tests that need micro-reader-core's read engine: the Rust models' tests, the formats read
+#: only in Rust, and the checks that Rust is the default route. Without native code
+#: (MICRO_READER_NO_NATIVE=1, CI's reference-decoder run) or with the engine off
+#: (MICRO_READER_ENGINE=0) every switch not set means the Python route (micro_reader._routes)
+ENGINE_MODULES = {"test_tiff_model", "test_tiff_kinds", "test_fileset_rust", "test_gatan", "test_mrxs",
+                  "test_cellh5", "test_vms", "test_trestle", "test_dicom_slide"}
+ENGINE_TESTS = {"test_rust_is_the_default_and_python_the_reference"}
+
+
+def pytest_collection_modifyitems(config, items):
+    if not (os.environ.get("MICRO_READER_NO_NATIVE") or os.environ.get("MICRO_READER_ENGINE") == "0"):
+        return
+    skip = pytest.mark.skip(reason="needs micro-reader-core's read engine (no native code / engine off)")
+    for item in items:
+        module = item.module.__name__.rsplit(".", 1)[-1] if item.module is not None else ""
+        if module in ENGINE_MODULES or item.originalname in ENGINE_TESTS:
+            item.add_marker(skip)

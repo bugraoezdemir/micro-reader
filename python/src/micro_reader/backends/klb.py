@@ -25,11 +25,13 @@ import zlib
 
 import numpy as np
 
+from .. import _routes
 from .. import _memory, _pool
 from .._base import File, Image
 from .._errors import CorruptFileError, UnsupportedFormatError
 from .._io import DecodeCache, ThreadHandles
 from .._metadata import Channel, Metadata, quantity
+from . import _rules
 
 NAME = "klb"
 EXTENSIONS = (".klb",)
@@ -43,6 +45,7 @@ RAW, BZIP2, ZLIB = 0, 1, 2
 UNITS = {"x": "micrometer", "y": "micrometer", "z": "micrometer", "t": "second"}
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return path.lower().endswith(EXTENSIONS)
 
@@ -129,6 +132,11 @@ class _KlbFile(File):
 
 
 def open(path: str, tiles: str = "separate", resolutions: str = "base") -> _KlbFile:  # noqa: A001 - backend protocol name
+    if _routes.rust("KLB"):
+        # the Rust route (the default since the speed session, decision MR-16)
+        from . import _klb_rust
+        if _klb_rust.available():
+            return _klb_rust.open_file(path)
     file_size = os.path.getsize(path)
     if file_size < HEADER.size:
         raise CorruptFileError(f"{path!r} is smaller than a KLB header")

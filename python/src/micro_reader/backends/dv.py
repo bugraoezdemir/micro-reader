@@ -54,11 +54,13 @@ import warnings
 
 import numpy as np
 
+from .. import _routes
 from .. import _parts
 from .._base import File, Image
 from .._errors import CompositeWarning, CorruptFileError, UnsupportedFormatError
 from .._metadata import Channel, Metadata, quantity
 from .mrc import HEADER_BYTES, _MrcImage
+from . import _rules
 
 NAME = "dv"
 #: the DeltaVision ID (int16 -16224) at bytes 96-97, in either byte order
@@ -77,6 +79,7 @@ FIELDS = {"nx": (0, "i"), "ny": (4, "i"), "sections": (8, "i"), "mode": (12, "i"
 EXT_TIME, EXT_EXCITATION, EXT_EMISSION = 1, 10, 11
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     order = DVID.get(head[96:98]) if len(head) >= 224 else None
     if order is None:
@@ -91,6 +94,7 @@ def sniff(head: bytes, path: str) -> bool:
 LOG_SIGNATURES = (b"#Tag 0x00FF0408", b"Resolve3D", b"DECON3D", b"FRAP Results")
 
 
+@_rules.rule
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test (reads nothing): a ``.log`` or
     ``_log.txt`` may be a softWoRx log."""
@@ -102,6 +106,10 @@ def owner(path: str, head):
     ``<file>.log`` (the acquisition log, e.g. ``X_R3D.dv.log``) and
     ``<name>_log.txt`` (the deconvolution log of ``<name>.dv``) open it.
     A log whose image is missing is a part only if it is a softWoRx log."""
+    from . import _rust_owner
+    part = _rust_owner.owner("dv", "MICRO_READER_DV", path, head)   # the Rust rule, on the Rust route
+    if part is not _rust_owner.PYTHON:
+        return part
     if head is None:
         return None
     name, folder = os.path.basename(path), os.path.dirname(path)
@@ -340,6 +348,11 @@ class _DvFile(File):
 
 
 def open(path: str, tiles: str = "separate", resolutions: str = "base") -> _DvFile:  # noqa: A001 - backend protocol name
+    if _routes.rust("DV"):
+        # the Rust route (the default since the speed session, decision MR-16)
+        from . import _mrc_rust
+        if _mrc_rust.available("DvModel"):
+            return _mrc_rust.open_dv(path)
     size = os.path.getsize(path)
     if size < HEADER_BYTES:
         raise CorruptFileError(f"{path!r} is smaller than a DeltaVision header")

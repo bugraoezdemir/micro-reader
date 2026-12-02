@@ -1,4 +1,5 @@
-"""Plain raster images: JPEG, PNG and BMP files, one image each.
+"""Plain raster images: JPEG, PNG and BMP files, one image each; PNM, TGA, PCX and GIF,
+read in Rust only (micro-reader-formats' ``raster::more``, micro-reader-codecs' ``raster``).
 
 Axes ``yx``, or ``yxs`` for colour (R, G, B (A)).  None of these formats can
 be read by rectangle, so the first read decodes the whole picture (the
@@ -14,6 +15,17 @@ read unit is the whole image) and keeps it while it fits the cache.
   32-bit (uncompressed, bit fields, with alpha when a mask says so), JPEG or
   PNG payloads, top-down or bottom-up, Windows and OS/2 headers.  Colour
   fields narrower than 8 bits (5-5-5, 5-6-5) are scaled to 8 bits.
+
+- **PNM** (``P1`` to ``P6``): the stored values (``maxval`` is a fact, not applied);
+  16-bit samples native. PBM bits as stored: 1 is black.
+- **TGA**: colour-mapped, true-colour and grey (with alpha: two samples), uncompressed or
+  run-length encoded, any orientation; 5-5-5 colours scaled to 8 bits as BMP's. TGA has
+  no magic number: a sane header with TGA 2.0's footer or a ``.tga`` (``.icb``, ``.vda``,
+  ``.vst``) name.
+- **PCX**: 1 bit (as stored), 2 / 4 bits and 16 colours (palette of the header), 8 bits
+  (the palette at the end, else greys), 24 bits (R G B).
+- **GIF**: every frame along t, each drawn on the logical screen as GIF says (position,
+  transparency, disposal). Frames with palettes of their own are refused.
 
 Palettes, as Bio-Formats handles them: a palette holding only greys is
 applied (the pixels are the greys); a colour palette is not -- the pixels
@@ -32,9 +44,11 @@ from typing import Optional
 
 import numpy as np
 
+from .. import _routes
 from .. import _codecs, _jpeg_restarts, _memory, _stream
 from .._base import File, Image
 from .._errors import CorruptFileError, UnsupportedFormatError
+from . import _rules
 
 NAME = "raster"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -58,8 +72,30 @@ def kind_of(head: bytes) -> Optional[str]:
     return None
 
 
+#: the kinds read in Rust only (``raster::more``)
+RUST_KINDS = ("gif", "pnm", "pcx", "tga")
+
+
+def _core():
+    try:
+        import micro_reader_core as core
+    except ImportError:
+        return None
+    return core if hasattr(core, "raster_pixels") else None
+
+
+def rust_kind(head: bytes, path: str) -> Optional[str]:
+    """One of ``RUST_KINDS`` by content (TGA: also by its footer or name), or None."""
+    core = _core()
+    if core is None:
+        return None
+    kind = core.raster_kind(bytes(head[:1024]), path)
+    return kind if kind in RUST_KINDS else None
+
+
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
-    return kind_of(head) is not None
+    return kind_of(head) is not None or rust_kind(head, path) is not None
 
 
 @dataclass
@@ -76,6 +112,8 @@ class Info:
     #: grey palette, applied on decoding: pixel = lut[index]
     lut: Optional[np.ndarray] = None
     extra: dict = field(default_factory=dict)
+    #: a GIF's frames (t), else 1
+    frames: int = 1
 
 
 def _set_palette(info: Info, rgb: np.ndarray, alpha: Optional[np.ndarray] = None) -> None:
@@ -114,10 +152,13 @@ def decode(data: bytes, info: Info) -> np.ndarray:
     """The whole picture, shaped (height, width[, samples])."""
     if "outer_offset" in info.extra:                         # a JPEG / PNG inside a BMP
         data = data[info.extra["outer_offset"]:]
-    out = {"jpeg": _jpeg_decode, "png": _png_decode, "bmp": _bmp_decode}[info.kind](data, info)
-    if info.lut is not None:
+    if info.kind in RUST_KINDS:
+        out = _rust_decode(data, info)
+    else:
+        out = {"jpeg": _jpeg_decode, "png": _png_decode, "bmp": _bmp_decode}[info.kind](data, info)
+    if info.lut is not None and info.kind not in RUST_KINDS:     # Rust applies its own
         out = info.lut[out]
-    want = (info.height, info.width) + ((info.samples,) if info.samples > 1 else ())
+    want = ((info.frames,) if info.frames > 1 else ()) + (info.height, info.width) +         ((info.samples,) if info.samples > 1 else ())
     if out.shape != want:
         raise CorruptFileError(f"{info.kind.upper()} decodes to {out.shape}, "
                                f"its header says {want}")
@@ -342,6 +383,16 @@ def _bmp_info(data: bytes) -> Info:
 def _bmp_decode(data: bytes, info: Info) -> np.ndarray:
     e, h, w, bpp = info.extra, info.height, info.width, info.bits
     off, compression = e["offset"], e["compression"]
+    native = _native_bmp()
+    if native is not None:                          # in Rust (micro-reader-codecs' decode::bmp)
+        samples = 3 if bpp == 24 else len(e["masks"]) if bpp in (16, 32) else 1
+        out = np.empty((h, w, samples) if samples > 1 else (h, w), np.uint8)
+        try:
+            native(bytes(data), off, w, h, bpp, compression, e["top_down"], list(e.get("masks", [])),
+                   out.reshape(-1))
+        except ValueError as exc:
+            raise CorruptFileError(str(exc)) from None
+        return out
     if compression in (1, 2):
         pixels = _bmp_rle(memoryview(data)[off:], w, h, bpp)
     else:
@@ -373,6 +424,33 @@ def _bmp_decode(data: bytes, info: Info) -> np.ndarray:
     if not e["top_down"]:                                    # stored bottom-up
         pixels = pixels[::-1]
     return np.ascontiguousarray(pixels)
+
+
+def _rust_decode(data: bytes, info: Info) -> np.ndarray:
+    """A kind read in Rust only (``RUST_KINDS``): micro-reader-core's ``raster_pixels``."""
+    core = _core()
+    if core is None:
+        raise UnsupportedFormatError(f"{info.kind.upper()} pictures are read with "
+                                     "micro-reader-core (pip install micro-reader-core)")
+    shape = (info.frames, info.height, info.width) + ((info.samples,) if info.samples > 1 else ())
+    out = np.empty(shape, info.dtype)
+    try:
+        core.raster_pixels(bytes(data), info.kind, out.reshape(-1).view(np.uint8))
+    except ValueError as exc:
+        raise CorruptFileError(str(exc).split(": ", 1)[-1] if str(exc).startswith("malformed") else str(exc)) from None
+    return out if info.frames > 1 else out[0]
+
+
+def _native_bmp():
+    """micro-reader-core's BMP decoder on the Rust route (``MICRO_READER_RASTER=rust``),
+    else None (the numpy decoder below)."""
+    if not _routes.rust("RASTER"):
+        return None
+    try:
+        import micro_reader_core as core
+    except ImportError:
+        return None
+    return getattr(core, "bmp_decode", None)
 
 
 def _bmp_rle(data, w: int, h: int, bpp: int) -> np.ndarray:
@@ -422,11 +500,30 @@ def _bmp_rle(data, w: int, h: int, bpp: int) -> np.ndarray:
 
 # -- the backend --------------------------------------------------------------------
 
+def _rust_pixels(data: bytes, info, shape, dtype):
+    """The whole picture decoded in Rust (micro-reader-core's ``raster_decode``, Workplan
+    MR56) on the Rust route (``MICRO_READER_RASTER=rust``), else None."""
+    from .. import _routes
+    if not _routes.rust("RASTER"):
+        return None
+    core = _core()
+    if core is None or not hasattr(core, "raster_decode"):
+        return None
+    out = np.empty(shape, dtype)
+    try:
+        kind = "bmp" if "outer_offset" in info.extra else info.kind
+        core.raster_decode(bytes(data), kind, out.reshape(-1).view(np.uint8))
+    except ValueError as exc:
+        from . import _rust_error
+        raise _rust_error.error(exc) from None
+    return out
+
+
 class _RasterImage(Image):
     """The picture of a JPEG / PNG / BMP file."""
 
     def __init__(self, path: str, info: Info):
-        shape = (info.height, info.width) + ((info.samples,) if info.samples > 1 else ())
+        shape = ((info.frames,) if info.frames > 1 else ()) + (info.height, info.width) +             ((info.samples,) if info.samples > 1 else ())
         self._path, self._info = path, info
         #: the colours of a colour palette ((n, 3) R G B, or (n, 4) with
         #: alpha): the pixels are indices into it.  None otherwise.
@@ -435,7 +532,8 @@ class _RasterImage(Image):
         self._cached = None
         self._restarts = False             # the JPEG's RestartIndex once built (None: none)
         self._closed = False
-        super().__init__(0, "yx" + ("s" if info.samples > 1 else ""), shape, info.dtype,
+        axes = ("t" if info.frames > 1 else "") + "yx" + ("s" if info.samples > 1 else "")
+        super().__init__(0, axes, shape, info.dtype,
                          name=os.path.basename(path), read_unit=shape)
 
     def _pixels(self):
@@ -450,7 +548,9 @@ class _RasterImage(Image):
                 nbytes = int(np.prod(self.shape)) * self.dtype.itemsize
                 with _memory.reserve(nbytes, f"{self._path!r}: a {info.kind.upper()} picture "
                                              f"of {self.shape[1]} x {self.shape[0]} pixels"):
-                    pixels = decode(data, info)
+                    pixels = _rust_pixels(data, info, self.shape, self.dtype)
+                    if pixels is None:
+                        pixels = decode(data, info)
             except (CorruptFileError, UnsupportedFormatError) as exc:
                 raise type(exc)(f"{self._path!r}: {exc}") from exc
             if pixels.nbytes <= CACHE_BYTES:
@@ -486,7 +586,8 @@ class _RasterImage(Image):
             if self._restarts is False:
                 with builtins.open(self._path, "rb") as fh:
                     fh.seek(self._info.extra.get("outer_offset", 0))
-                    self._restarts = _jpeg_restarts.RestartIndex.build(fh.read())
+                    from .. import _routes
+                    self._restarts = _jpeg_restarts.RestartIndex.build(fh.read(), rust=_routes.rust("RASTER"))
             return self._restarts
 
     def _jpeg_rows(self, block):
@@ -552,12 +653,50 @@ class _RasterFile(File):
     backend = NAME
 
     def __init__(self, path: str, info: Info):
-        #: "jpeg", "png" or "bmp" (also for a BMP holding a JPEG / PNG)
+        #: "jpeg", "png" or "bmp" (also for a BMP holding a JPEG / PNG); "gif", "pnm",
+        #: "pcx", "tga"
         self.format = "bmp" if "outer_offset" in info.extra else info.kind
         super().__init__(path, [_RasterImage(path, info)])
 
 
+def _rust_info(path: str) -> Optional[Info]:
+    """The header on the Rust model (Workplan RP6, decision MR-17; the default since the speed
+    session: ``MICRO_READER_RASTER=rust``), or None without micro-reader-core."""
+    try:
+        import micro_reader_core as core
+    except ImportError:
+        return None
+    if not hasattr(core, "raster_info"):
+        return None
+    try:
+        m = core.raster_info(path)
+    except ValueError as exc:
+        from . import _rust_error
+        raise _rust_error.error(exc) from None
+    palette = None
+    if m["palette"] is not None:
+        raw, columns = m["palette"]
+        palette = np.frombuffer(raw, np.uint8).reshape(-1, columns).copy()
+    lut = None if m["lut"] is None else np.frombuffer(m["lut"], np.uint8).copy()
+    extra = dict(m["extra"])
+    if "masks" in extra:
+        extra["masks"] = list(extra["masks"])
+    return Info(m["kind"], int(m["height"]), int(m["width"]), int(m["samples"]), np.dtype(m["dtype"]),
+                bits=int(m["bits"]), palette=palette, lut=lut, extra=extra, frames=int(m.get("frames", 1)))
+
+
 def open(path: str, tiles: str = "separate", resolutions: str = "base") -> _RasterFile:  # noqa: A001 - backend protocol
+    from .. import _routes
+    if _routes.rust("RASTER"):                  # the header read in Rust, every kind
+        info = _rust_info(path)
+        if info is not None:
+            return _RasterFile(path, info)
+    with builtins.open(path, "rb") as fh:
+        first = fh.read(1024)
+    if kind_of(first) is None:
+        kind = rust_kind(first, path)
+        if kind is not None:                    # read in Rust only, whatever the switch
+            return _RasterFile(path, _rust_info(path))
     with builtins.open(path, "rb") as fh:
         head = fh.read(HEAD_BYTES)
         try:

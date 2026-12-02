@@ -36,12 +36,14 @@ import glob
 import json
 import os
 
+from .. import _routes
 from .. import _parts
 from .._base import File
 from .._errors import CorruptFileError, UnsupportedFormatError
 from .._fileset import Members, PlaneImage, keep_fields
 from .._metadata import Channel, Metadata, quantity
 from .._plate import Plate, Well, layout, row_label, well_system, well_systems
+from . import _rules
 
 NAME = "jdce"
 #: the index file of a set: a folder holding it opens it (docs/COMPOSITE.md)
@@ -49,11 +51,13 @@ SET_INDEX = True
 SUFFIX = ".jdce"
 
 
+@_rules.rule
 def may_index(name: str) -> bool:
     """``group_files``' cheap test (reads nothing): a ``.jdce`` file."""
     return name.lower().endswith(SUFFIX)
 
 
+@_rules.rule
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test: the plane list and plane statistics may be parts."""
     name = name.lower()
@@ -61,6 +65,7 @@ def may_own(folder: str, name: str, folders) -> bool:
         name.endswith(".statistics.json")
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return path.lower().endswith(SUFFIX) and b'"ImageStack"' in head
 
@@ -70,6 +75,7 @@ def _index_in(folder: str):
     return found[0] if len(found) == 1 else None
 
 
+@_rules.rule
 def owner(path: str, head):
     """The CSV plane lists, the planes' ``.statistics.json`` files and the
     ``timepoint<n>`` folders are parts of the ``.jdce`` of their set."""
@@ -150,6 +156,12 @@ class _JdceFile(File):
     format = "imagexpress-jdce"
 
     def __init__(self, path: str):
+        if _routes.rust("JDCE"):
+            # the Rust route (the default since the speed session, decision MR-16)
+            from . import _jdce_rust
+            if _jdce_rust.available():
+                _jdce_rust.build(self, path)
+                return
         folder = os.path.dirname(os.path.abspath(path))
         try:
             with builtins.open(path, "rb") as fh:

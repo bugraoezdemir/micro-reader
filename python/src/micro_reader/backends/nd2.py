@@ -123,7 +123,23 @@ def _sample_index(stored: np.ndarray):
     return stored
 
 
+def _rust_rules():
+    """micro-reader-core on the ND2 Rust route (its name tests and sniff, Workplan MR56),
+    else None."""
+    from .. import _routes
+    if not _routes.rust("ND2"):
+        return None
+    try:
+        import micro_reader_core as core
+    except ImportError:
+        return None
+    return core if hasattr(core, "nd2_sniff") else None
+
+
 def sniff(head: bytes, path: str) -> bool:
+    core = _rust_rules()
+    if core is not None:
+        return core.nd2_sniff(bytes(head), path)
     if head[:4] == structure.CHUNK_MAGIC.to_bytes(4, "little"):
         return True
     # legacy ND2 is a JPEG 2000 box file: the JP2 signature alone would also
@@ -137,6 +153,12 @@ class Nd2Parser:
 
     def __init__(self, path: str):
         self.path = path
+        self._read_structure(path)
+        self._check(path)
+
+    def _read_structure(self, path: str) -> None:
+        """attrs, loops, picture, experiment and frames (frame chunk -> offset of its
+        header) from the file."""
         with builtins.open(path, "rb") as fh:
             ver = structure.version(fh.read(structure.START_CHUNK.size))
             cmap = structure.chunkmap(fh)
@@ -164,6 +186,11 @@ class Nd2Parser:
             #: raw picture metadata and experiment, for ``_nd2_metadata``
             self.picture = picture.get("SLxPictureMetadata", picture)
             self.experiment = experiment
+        # frame chunk -> offset of its header; data offsets are read lazily
+        self.frames = {int(name[13:-1]): offset for name, (offset, _) in cmap.items()
+                       if name.startswith(b"ImageDataSeq|")}
+
+    def _check(self, path: str) -> None:
         if self.attrs.compression == "lossy":
             raise UnsupportedFormatError(f"{path!r}: lossy ND2 compression")
         a = self.attrs
@@ -177,7 +204,7 @@ class Nd2Parser:
         #: read sample i -> its stored position, or None: read as stored
         self._stored = None
         if self.samples > 1:
-            self.sample_order = stored_sample_order(self.picture, self.samples)
+            self.sample_order = self.stored_order(self.samples)
             if self.sample_order is None:
                 warnings.warn(f"{path!r}: the file does not state the order of its "
                               f"{self.samples} colour samples; they are read as stored and "
@@ -194,12 +221,23 @@ class Nd2Parser:
         kinds = [loop.kind for loop in self.loops]
         if len(set(kinds)) != len(kinds):
             raise UnsupportedFormatError(f"{path!r}: repeated experiment loops {kinds}")
-        # frame chunk -> offset of its header; data offsets are read lazily
-        self.frames = {int(name[13:-1]): offset for name, (offset, _) in cmap.items()
-                       if name.startswith(b"ImageDataSeq|")}
         self._data_at: dict = {}
         self._lock = threading.Lock()
         self.handles = ThreadHandles(path)
+
+    def stored_order(self, samples: int):
+        """``stored_sample_order`` of this file."""
+        return stored_sample_order(self.picture, samples)
+
+    def placed(self) -> bool:
+        """Whether the images can have a position (``_nd2_metadata.placed``)."""
+        from ._nd2_metadata import placed
+        return placed(self.picture)
+
+    def point_names(self) -> list:
+        """The ``dPosName`` of every valid XY point (``_nd2_metadata._xy_points``)."""
+        from ._nd2_metadata import _xy_points
+        return [p.get("dPosName") for p in _xy_points(self.experiment)]
 
     def size(self, kind: str) -> int:
         return next((loop.count for loop in self.loops if loop.kind == kind), 1)
@@ -403,8 +441,8 @@ class _Nd2File(File):
     def _declare_coordinate_systems(self):
         # the positions' one stage frame (plan 4.5), when they can have a
         # position at all: none without the camera-to-stage matrix
-        from ._nd2_metadata import STAGE, placed
-        return (CoordinateSystem(STAGE),) if placed(self._nd2.picture) else ()
+        from ._nd2_metadata import STAGE
+        return (CoordinateSystem(STAGE),) if self._nd2.placed() else ()
 
     def close(self) -> None:
         super().close()
@@ -414,9 +452,8 @@ class _Nd2File(File):
 def _point_plate(nd2: Nd2Parser):
     """(per position its plate index, [Plate]) when every XY point is named
     after a well (module docstring), else None."""
-    from ._nd2_metadata import _xy_points
     from .._plate import Plate, Well, layout, row_label, standard_layout, well_of
-    names = [p.get("dPosName") for p in _xy_points(nd2.experiment)]
+    names = nd2.point_names()
     if not names or len(names) != nd2.size("P"):
         return None
     # a bare "P1", "S2" names a position, not a well: every name must carry what
@@ -441,15 +478,37 @@ def _point_plate(nd2: Nd2Parser):
                          wells=tuple(Well(r, c, f"{row_label(r)}{c + 1}") for r, c in wells))]
 
 
+def parser_classes():
+    """(parser, image class) of the Python route: the reference in tests, and the reads of
+    a file on the Rust model once the engine is switched off (``_nd2_model``)."""
+    return Nd2Parser, _Nd2Image
+
+
 def may_index(name: str) -> bool:
     """``group_files``' cheap test (reads nothing): a file of a NIS-Elements
     well-plate run (``Well<well>..._Seq<n>.nd2``) opens its run as a plate."""
+    core = _rust_rules()
+    if core is not None:
+        return core.nd2_may_index(name)
     from ._nd2_run import RUN_FILE
     return bool(RUN_FILE.match(name))
 
 
 def open(path: str, tiles: str = "separate", resolutions: str = "base",  # noqa: A001 - backend protocol name
          plates: bool = False, multifile: bool = True):
+    from .. import _routes
+    if _routes.rust("ND2"):
+        # the whole model in Rust (Workplan MR56): images, plates, runs, legacy files,
+        # metadata, reads
+        from . import _nd2_model
+        if _nd2_model.available():
+            return _nd2_model.open(path, plates, multifile)
+    return open_python(path, plates=plates, multifile=multifile)
+
+
+def open_python(path: str, plates: bool = False, multifile: bool = True):
+    """A version 2 / 3 file on the Python route (``MICRO_READER_ND2=python``; the
+    reference in tests), or on the Rust model's older route when the engine is off."""
     with builtins.open(path, "rb") as fh:
         if legacy.is_legacy(fh.read(12)):
             return legacy._LegacyNd2File(path)
@@ -458,14 +517,14 @@ def open(path: str, tiles: str = "separate", resolutions: str = "base",  # noqa:
         from ._nd2_run import RUN_FILE, _Nd2RunFile
         if RUN_FILE.match(os.path.basename(path)):
             return _Nd2RunFile(path)
-    nd2 = Nd2Parser(path)
+    parser_class, image_class = parser_classes()
+    nd2 = parser_class(path)
     plate = _point_plate(nd2) if plates else None
     index, found = plate if plate is not None else ([None] * nd2.size("P"), [])
-    images = [_Nd2Image(nd2, p, index[p]) for p in range(nd2.size("P"))]
+    images = [image_class(nd2, p, index[p]) for p in range(nd2.size("P"))]
     if len(images) > 1:                     # _naming: the XY points' names tell them apart
-        from ._nd2_metadata import _xy_points
-        points = _xy_points(nd2.experiment)
-        if len(points) == len(images):
-            for image, point in zip(images, points):
-                image._label = (point.get("dPosName") or "").strip() or None
+        names = nd2.point_names()
+        if len(names) == len(images):
+            for image, name in zip(images, names):
+                image._label = (name or "").strip() or None
     return _Nd2File(path, images, nd2, plates=found)

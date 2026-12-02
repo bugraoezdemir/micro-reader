@@ -168,7 +168,7 @@ See [Memory and threads](https://bugraoezdemir.github.io/micro-reader/guide/perf
 
 `micro-reader` uses native decoding libraries provided by `micro-reader-codecs`. These include libjpeg-turbo, jxrlib, OpenJPEG, libdeflate and zstd.
 
-Decoding is parallelised across CPU cores, and native decoding releases Python's global interpreter lock. A single read can therefore make use of multiple cores. For TIFF and CZI files, the read engine in `micro-reader-core` reads, decodes and places all the pieces of a region in one call, on its own threads. Decoded blocks are also cached, so nearby region requests can reuse data that has already been decoded.
+Decoding is parallelised across CPU cores, and native decoding releases Python's global interpreter lock. A single read can therefore make use of multiple cores. Every format is parsed and read in Rust, by `micro-reader-core`: its read engine reads, decodes and places all the pieces of a region in one call, on its own threads. Decoded blocks are also cached, so nearby region requests can reuse data that has already been decoded. The earlier Python readers are still included for a few releases: the environment variable `MICRO_READER_ROUTE=python` uses them for every format, and one such as `MICRO_READER_TIFF=python` or `MICRO_READER_HDF5=python` for that format only.
 
 The benchmarks below show typical reading times for several microscopy formats.
 

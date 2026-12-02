@@ -54,12 +54,14 @@ import warnings
 import xml.etree.ElementTree as ET
 from dataclasses import replace
 
+from .. import _routes
 from .. import _parts
 from .._base import File, Image
 from .._errors import CorruptFileError, MissingImagesWarning, UnsupportedFormatError
 from .._metadata import quantity
 from .._mosaic import Mosaic
 from .._spatial import CoordinateSystem, system_id
+from . import _rules
 
 NAME = "omp2info"
 #: the index file of a set: a folder holding it opens it (docs/COMPOSITE.md)
@@ -69,21 +71,103 @@ MATL = "{http://www.olympus.co.jp/hpf/protocol/matl/model/matl}"
 STAGE = system_id("stage")
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return b"<matl:properties" in head
 
 
+@_rules.rule
 def may_index(name: str) -> bool:
     """``group_files``' cheap test (reads nothing)."""
     return name.lower().endswith(".omp2info")
 
 
-def _number(element, tag: str, where: str) -> float:
-    text = element.findtext(MATL + tag)
+def _number(text, tag: str, where: str) -> float:
+    """The number *text* of ``matl:<tag>`` (None: the element is missing)."""
     try:
         return float(text)
     except (TypeError, ValueError):
         raise CorruptFileError(f"{where}: no number in matl:{tag} ({text!r})") from None
+
+
+#: the numbers of a group's ``matl:areaInfo``
+AREA_INFO = ("areaLeft", "areaTop", "areaWidth", "areaHeight")
+
+
+def _index(path: str) -> dict:
+    """The index's texts: {"map", "overlap", "groups": [{"areas": [(image, xIndex,
+    yIndex)], "info": {areaLeft, ...} or None}]} -- from ElementTree, or from Rust
+    (``micro_reader_core.omp2info_index``) with ``MICRO_READER_OIR=rust``; one logic
+    makes the set from them."""
+    if _routes.rust("OIR"):
+        try:
+            import micro_reader_core as core
+        except ImportError:
+            core = None
+        if core is not None and hasattr(core, "omp2info_index"):
+            try:
+                return core.omp2info_index(path)
+            except ValueError as exc:
+                raise CorruptFileError(f"{path!r}: {exc}") from None
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError as exc:
+        raise CorruptFileError(f"{path!r}: not readable XML ({exc})") from None
+    groups = []
+    for group in root.iter(MATL + "group"):
+        info = group.find(MATL + "areaInfo")
+        groups.append({
+            "areas": [((a.findtext(MATL + "image") or "").strip(), a.findtext(MATL + "xIndex"),
+                       a.findtext(MATL + "yIndex")) for a in group.findall(MATL + "area")],
+            "info": None if info is None else {k: info.findtext(MATL + k) for k in AREA_INFO}})
+    return {"map": (root.findtext(f"{MATL}map/{MATL}image") or "").strip() or None,
+            "overlap": root.findtext(f"{MATL}stage/{MATL}overlap"), "groups": groups}
+
+
+def _set(path: str) -> dict:
+    """The tiling set: {"map", "missing" [names not found], "groups": [{"tiles": [(name,
+    xIndex, yIndex, corner (x, y) nm, found path or None)], "step": (x, y) nm}]} -- from
+    Rust (``micro_reader_core.omp2info_set``, decision MR-17) with ``MICRO_READER_OIR=rust``,
+    else from the index's texts here. A step is an area's size times ``1 - overlap /
+    200``: half the overlap per seam."""
+    if _routes.rust("OIR"):
+        try:
+            import micro_reader_core as core
+        except ImportError:
+            core = None
+        if core is not None and hasattr(core, "omp2info_set"):
+            try:
+                return core.omp2info_set(path)
+            except ValueError as exc:
+                raise CorruptFileError(str(exc)) from None      # the model names the file
+    where = os.path.basename(path)
+    index = _index(path)
+    folder = os.path.dirname(os.path.abspath(path))
+    groups = []
+    for group in index["groups"]:
+        info = group["info"]
+        areas = [(name, int(_number(x, "xIndex", where)), int(_number(y, "yIndex", where)))
+                 for name, x, y in group["areas"]]
+        if info is not None and areas:
+            groups.append((areas, {k: _number(info[k], k, where) for k in AREA_INFO}))
+    if not groups:
+        raise CorruptFileError(f"{path!r}: the protocol lists no tiled area")
+    overlap = index["overlap"]
+    try:
+        share = 1 - float(overlap) / 200 if overlap else 1.0
+    except ValueError:
+        raise CorruptFileError(f"{path!r}: no number in matl:overlap ({overlap!r})") from None
+    missing, out = [], []
+    for areas, info in groups:
+        tiles = []
+        for name, xi, yi in areas:
+            hit = _parts.find(folder, name) if name else None
+            if hit is None:
+                missing.append(name)
+            tiles.append((name, xi, yi, (info["areaLeft"] + xi * info["areaWidth"] * share,
+                                         info["areaTop"] + yi * info["areaHeight"] * share), hit))
+        out.append({"tiles": tiles, "step": (info["areaWidth"] * share, info["areaHeight"] * share)})
+    return {"map": index["map"], "missing": missing, "groups": out}
 
 
 class _Members:
@@ -180,38 +264,11 @@ class _TilingFile(File):
 
     def _build(self, path: str, tiles: str) -> None:
         where = os.path.basename(path)
-        try:
-            root = ET.parse(path).getroot()
-        except ET.ParseError as exc:
-            raise CorruptFileError(f"{path!r}: not readable XML ({exc})") from None
-        folder = os.path.dirname(os.path.abspath(path))
-        self._folder = folder
-        self._map = (root.findtext(f"{MATL}map/{MATL}image") or "").strip() or None
-        groups = []                              # (areas [(file, x, y)], info) per mosaic group
-        for group in root.iter(MATL + "group"):
-            info = group.find(MATL + "areaInfo")
-            areas = [((a.findtext(MATL + "image") or "").strip(),
-                      int(_number(a, "xIndex", where)), int(_number(a, "yIndex", where)))
-                     for a in group.findall(MATL + "area")]
-            if info is not None and areas:
-                groups.append((areas, {k: _number(info, k, where) for k in
-                                       ("areaLeft", "areaTop", "areaWidth", "areaHeight")}))
-        if not groups:
-            raise CorruptFileError(f"{path!r}: the protocol lists no tiled area")
-        overlap = root.findtext(f"{MATL}stage/{MATL}overlap")
-        try:
-            share = 1 - float(overlap) / 200 if overlap else 1.0    # half the overlap per seam
-        except ValueError:
-            raise CorruptFileError(f"{path!r}: no number in matl:overlap ({overlap!r})") from None
-
-        found, missing = {}, []
-        for areas, _info in groups:
-            for name, _x, _y in areas:
-                hit = _parts.find(folder, name) if name else None
-                if hit is None:
-                    missing.append(name)
-                else:
-                    found[name] = hit
+        self._folder = os.path.dirname(os.path.abspath(path))
+        tiling = _set(path)
+        self._map = tiling["map"]
+        missing = tiling["missing"]
+        found = {name: hit for g in tiling["groups"] for name, _x, _y, _c, hit in g["tiles"] if hit is not None}
         if not found:
             raise CorruptFileError(f"{path!r}: none of its {len(missing)} tile files is there "
                                    f"(e.g. {missing[0]!r})")
@@ -233,22 +290,20 @@ class _TilingFile(File):
         self._can_mosaic = "x" in px and "y" in px
 
         images = []
-        for g, (areas, info) in enumerate(groups):
+        for g, group in enumerate(tiling["groups"]):
             placed = []
-            for k, (name, xi, yi) in enumerate(areas):
-                if name not in found:
+            for k, (name, xi, yi, corner, hit) in enumerate(group["tiles"]):
+                if hit is None:
                     continue
-                corner = (info["areaLeft"] + xi * info["areaWidth"] * share,
-                          info["areaTop"] + yi * info["areaHeight"] * share)
                 tile = _Tile(len(images) if tiles == "separate" else 0, self._members,
                              found[name], like, f"{where} group {g} tile {k} "
-                             f"({os.path.splitext(name)[0]})", {"series": g, "tile": k}, corner)
-                placed.append((tile, xi, yi, corner))
+                             f"({os.path.splitext(name)[0]})", {"series": g, "tile": k}, tuple(corner))
+                placed.append((tile, xi, yi, tuple(corner)))
                 if tiles == "separate":
                     images.append(tile)
             if tiles == "mosaic" and placed:
-                step_x = info["areaWidth"] * share / px["x"].to("nanometer").value
-                step_y = info["areaHeight"] * share / px["y"].to("nanometer").value
+                step_x = group["step"][0] / px["x"].to("nanometer").value
+                step_y = group["step"][1] / px["y"].to("nanometer").value
                 corner = (min(c[0] for *_r, c in placed), min(c[1] for *_r, c in placed))
                 images.append(_TilingMosaic(
                     len(images), [(t, round(yi * step_y), round(xi * step_x)) for t, xi, yi, _c in placed],

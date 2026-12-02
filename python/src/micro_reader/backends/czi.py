@@ -46,12 +46,13 @@ from typing import Optional
 
 import numpy as np
 
-from .. import _codecs, _engine, _jpeg_restarts, _memory, _pool, _stream
+from .. import _codecs, _engine, _jpeg_restarts, _memory, _pool, _routes, _stream
 from .._base import File, Image
 from .._errors import CorruptFileError, MicroReaderError, UnsupportedFormatError
 from .._io import DecodeCache, ThreadHandles
 from .._plate import Plate, Well, layout as layout_names, row_label
 from .._spatial import CoordinateSystem
+from . import _rules
 
 NAME = "czi"
 #: reads a plate's layout and indexes its images by well and field
@@ -93,6 +94,7 @@ DECODE_CACHE_BYTES = 64 << 20       # decoded compressed tiles kept for reuse
 STREAM_PIECE_BYTES = 8 << 20        # rows of a streamed subblock decoded at a time
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return head[:10] == MAGIC
 
@@ -729,7 +731,8 @@ class _CziImage(Image):
         restarts = self._czi.restarts
         if s.position not in restarts:
             with _memory.reserve(size, f"{self._czi.path!r}: a compressed JPEG subblock"):
-                index = _jpeg_restarts.RestartIndex.build(self._czi._handles.read(base, size))
+                index = _jpeg_restarts.RestartIndex.build(self._czi._handles.read(base, size),
+                                                          rust=_routes.rust("CZI"))
             restarts[s.position] = index
         return restarts[s.position]
 
@@ -1407,4 +1410,16 @@ class _CziFile(File):
 
 def open(path: str, tiles: str = "separate", resolutions: str = "base",  # noqa: A001 - backend protocol
          plates: bool = False) -> _CziFile:
+    # the Rust model (Workplan RP1) by default: it matches the Python reader on every
+    # real-data CZI (tools/czi_model_parity.py, every level). MICRO_READER_CZI=python
+    # keeps the Python reader (the reference for the checks); files the Rust model
+    # leaves to Python (open_model gives None) stay with it.
+    if _routes.rust("CZI"):                         # Rust by default (_routes.DEFAULTS)
+        from . import _czi_rust
+        if _czi_rust.available():
+            if tiles not in TILE_POLICIES:
+                raise ValueError(f"tiles={tiles!r}: one of {TILE_POLICIES}")
+            model = _czi_rust.open_model(path, tiles, plates)
+            if model is not None:
+                return _czi_rust._RustCziFile(path, model, resolutions, plates)
     return _CziFile(path, tiles, resolutions, plates)

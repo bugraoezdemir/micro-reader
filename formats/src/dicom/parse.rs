@@ -226,7 +226,7 @@ fn parse(mut r: Reader, path: PathBuf, options: &Options, source: Option<Arc<Vec
 fn check_looks_like_dicom(r: &mut Reader) -> Result<()> {
     let b = r.peek(8)?;
     if b.len() < 8 {
-        return Err(DicomError::new(ErrorKind::NotDicom, "too short for a DICOM element").at(r.pos()));
+        return Err(DicomError::new(ErrorKind::NOT_DICOM, "too short for a DICOM element").at(r.pos()));
     }
     let group_le = u16::from_le_bytes([b[0], b[1]]);
     let group_be = u16::from_be_bytes([b[0], b[1]]);
@@ -234,7 +234,7 @@ fn check_looks_like_dicom(r: &mut Reader) -> Result<()> {
     if plausible(group_le) || plausible(group_be) {
         Ok(())
     } else {
-        Err(DicomError::new(ErrorKind::NotDicom,
+        Err(DicomError::new(ErrorKind::NOT_DICOM,
                             format!("no \"DICM\" preamble, no file meta, and the first group {group_le:04X} is not a DICOM group"))
             .at(r.pos()))
     }

@@ -322,9 +322,10 @@ def test_spatial_index_finds_tiles_on_a_large_grid(tmp_path):
     expected, _ = write_czi(path, tiles)
     with _native(path, tiles="mosaic") as img:
         series = img.images[0]
-        tiles_index = series._planes[(0, 0, 0)]
-        assert len(tiles_index.query((60, 66, 80, 88))) == 1
-        assert len(tiles_index.query((59, 67, 79, 89))) == 9
+        if hasattr(series, "_planes"):           # the Python reader's index (the Rust
+            tiles_index = series._planes[(0, 0, 0)]      # one: formats/src/model.rs tests)
+            assert len(tiles_index.query((60, 66, 80, 88))) == 1
+            assert len(tiles_index.query((59, 67, 79, 89))) == 9
         for key in _keys(expected[0].shape, n=20):
             np.testing.assert_array_equal(series[key], expected[0][key])
 
@@ -774,7 +775,8 @@ def test_label_and_preview_are_unplaced_and_their_file_declares_nothing(tmp_path
     with _native(path) as f:
         assert [s.id for s in f.coordinate_systems] == ["stage"]
         assert metadata_reads[0] == 0
-        assert [inner.coordinate_systems for inner in f._attached] == [(), ()]
+        if hasattr(f, "_attached"):              # the Python reader: its embedded files
+            assert [inner.coordinate_systems for inner in f._attached] == [(), ()]
         check_invariants(f)
         slide, *attached = f.images
         assert slide.metadata.coordinate_system == "stage"

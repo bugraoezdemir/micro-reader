@@ -202,10 +202,11 @@ def test_mmstack_positions_pick_their_ome_image_by_series():
     path = _real("formats/tiff/micromanager/aics-mm2-2pos/*MMStack_2-Pos000_000.ome.tif")
     with micro_reader.open(path) as f:
         assert [dict(im.index) for im in f.images] == [{"series": 0}, {"series": 1}]
-        assert all(im._series.kind == "mmstack" for im in f.images)
-        cache: dict = {}
-        ids = [_tiff_metadata._ome_image(im, cache).get("ID") for im in f.images]
-        assert ids == ["Image:0", "Image:1"]
+        if hasattr(f.images[0], "_series"):                  # the Python route's internals
+            assert all(im._series.kind == "mmstack" for im in f.images)
+            cache: dict = {}
+            ids = [_tiff_metadata._ome_image(im, cache).get("ID") for im in f.images]
+            assert ids == ["Image:0", "Image:1"]
         xs = [im.metadata.position["x"].value for im in f.images]
         assert xs[1] - xs[0] == pytest.approx(512.0)        # StageLabel X -256 / 256
 

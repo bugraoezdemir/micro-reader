@@ -11,10 +11,55 @@ description = "micro-reader's file-format parsers in pure Rust, for micro-reader
 name = "micro_reader_formats"
 
 [features]
-default = ["dicom"]
+default = ["dicom", "czi", "tiff", "nd2", "lif", "hdf5", "oir", "vsi", "mrxs", "cellh5", "vms", "trestle", "ptu", "nrrd", "gatan", "nifti", "oif", "plates", "companion", "mrc", "dv", "klb", "ndpis", "ics", "raster", "metamorph", "micromanager", "bdv", "ecat", "amira", "obf", "sdt", "dcimg"]
 dicom = ["dep:miniz_oxide"]
+czi = ["dep:roxmltree"]
+tiff = ["dep:serde_json", "dep:roxmltree", "dep:memmap2"]
+nd2 = ["dep:miniz_oxide", "dep:roxmltree", "plates"]
+lif = ["dep:roxmltree"]
+hdf5 = ["dep:serde_json", "dep:roxmltree", "bdv"]
+oir = ["dep:roxmltree"]
+oif = ["dep:memmap2"]
+plates = ["dep:roxmltree", "dep:miniz_oxide", "dep:serde_json", "tiff"]
+companion = ["tiff", "plates"]
+vsi = []
+mrxs = ["dep:miniz_oxide"]
+cellh5 = ["hdf5", "dep:miniz_oxide"]
+vms = ["tiff"]
+trestle = ["tiff"]
+ptu = ["dep:memmap2"]
+nrrd = ["dep:miniz_oxide"]
+gatan = ["dep:memmap2"]
+nifti = ["dep:miniz_oxide"]
+ecat = []
+amira = ["dep:miniz_oxide"]
+obf = ["dep:miniz_oxide"]
+sdt = ["dep:miniz_oxide"]
+dcimg = []
+mrc = []
+dv = ["mrc"]
+klb = []
+ndpis = ["tiff"]
+ics = ["dep:miniz_oxide"]
+raster = []
+metamorph = ["plates"]
+micromanager = ["plates", "dep:serde_json", "dep:serde_core"]
+bdv = ["dep:roxmltree", "tiff"]
 
 [dependencies]
 # DICOM's Deflated Explicit VR Little Endian transfer syntax (raw deflate); pure
 # Rust, MIT / Zlib / Apache-2.0, already in micro-reader-codecs
 miniz_oxide = { version = "0.8", optional = true }
+# the CZI metadata XML; pure Rust, MIT / Apache-2.0
+roxmltree = { version = "0.21", optional = true }
+# JSON in TIFF descriptions and Micro-Manager headers (keys kept in file order);
+# pure Rust, MIT / Apache-2.0
+# float_roundtrip: numbers read to the nearest double, as Python's json reads them (the
+# default parser is off by one in the last digit now and then: a Micro-Manager stage z)
+serde_json = { version = "1", optional = true, features = ["preserve_order", "float_roundtrip"] }
+# serde's traits (serde_json's own dependency): Micro-Manager metadata.txt read with a
+# visitor that keeps the keys the model reads, MIT / Apache-2.0
+serde_core = { version = "1", optional = true }
+# TIFF structure reads through a memory map on Windows (one ReadFile per IFD
+# otherwise); MIT / Apache-2.0
+memmap2 = { version = "0.9", optional = true }

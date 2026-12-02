@@ -328,6 +328,37 @@ fn dicom_uid_name(uid: &str) -> &'static str {
     micro_reader_formats::dicom::uid_name(uid)
 }
 
+/// What `path` opens as whole-slide DICOM (a folder, a DICOMDIR or one instance,
+/// decision DCM-7 = a), as micro-reader's model.
+#[pyfunction]
+fn dicom_open(py: Python<'_>, path: &str) -> PyResult<crate::model_py::PyModel> {
+    let p = std::path::PathBuf::from(path);
+    let model = py.detach(|| micro_reader_formats::dicom::slide::open(&p)).map_err(to_py_err)?;
+    Ok(crate::model_py::PyModel { inner: model })
+}
+
+/// The first file (by name) of the whole-slide series `path` belongs to, among the
+/// files beside it; None when `path` is no whole-slide instance.
+#[pyfunction]
+fn dicom_series_main(py: Python<'_>, path: &str) -> PyResult<Option<String>> {
+    let p = std::path::PathBuf::from(path);
+    py.detach(|| micro_reader_formats::dicom::slide::series_main(&p))
+        .map(|m| m.map(|p| p.display().to_string())).map_err(to_py_err)
+}
+
+/// Whether `folder` holds a whole-slide instance or a DICOMDIR (itself or one level down).
+#[pyfunction]
+fn dicom_holds_slides(py: Python<'_>, folder: &str) -> bool {
+    let p = std::path::PathBuf::from(folder);
+    py.detach(|| micro_reader_formats::dicom::slide::holds_slides(&p))
+}
+
+/// Whether a file's first bytes are a whole-slide instance's.
+#[pyfunction]
+fn dicom_is_slide_head(head: &[u8]) -> bool {
+    micro_reader_formats::dicom::slide::is_slide_head(head)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDicomFile>()?;
     m.add("DicomParseError", m.py().get_type::<DicomParseError>())?;
@@ -335,6 +366,10 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dicom_tag, m)?)?;
     m.add_function(wrap_pyfunction!(dicom_is_identifying, m)?)?;
     m.add_function(wrap_pyfunction!(dicom_uid_name, m)?)?;
+    m.add_function(wrap_pyfunction!(dicom_open, m)?)?;
+    m.add_function(wrap_pyfunction!(dicom_series_main, m)?)?;
+    m.add_function(wrap_pyfunction!(dicom_holds_slides, m)?)?;
+    m.add_function(wrap_pyfunction!(dicom_is_slide_head, m)?)?;
     m.add("DICOM_DICT_EDITION", micro_reader_formats::dicom::tables::dictionary::EDITION)?;
     m.add("DICOM_DEID_EDITION", micro_reader_formats::dicom::deid::EDITION)?;
     Ok(())

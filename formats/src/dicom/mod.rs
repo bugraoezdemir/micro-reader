@@ -23,6 +23,7 @@ pub mod dict;
 pub mod error;
 pub mod frames;
 pub mod parse;
+pub mod slide;
 pub mod source;
 pub mod tables;
 pub mod value;

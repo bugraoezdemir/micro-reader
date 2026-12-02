@@ -338,12 +338,19 @@ def test_large_legacy_nd2_frames_decode_only_the_region(tmp_path, small_budget):
     frames = (RNG.integers(0, 40, (1, 2, 1200, 2400)) + np.arange(2400)).astype("u2")
     path = str(tmp_path / "big.nd2")
     write_legacy_nd2(path, frames, [])
+    from micro_reader import _engine
+    eng = _engine.engine()
+    if eng is not None:
+        eng.clear_cache()
     with _native(path) as f:
         image = f.images[0]
         np.testing.assert_array_equal(image[0, :, 0, 500:600, 700:800],
                                       frames[0, :, 500:600, 700:800])
         np.testing.assert_array_equal(image[0, 1, 0], frames[0, 1])
-        assert not image.decode_cache.get((0, 0))             # nothing decoded whole
+        if hasattr(image, "decode_cache"):                    # the Python route
+            assert not image.decode_cache.get((0, 0))         # nothing decoded whole
+        else:                                                 # the Rust model's engine
+            assert eng.cached_bytes() < frames[0, 0].nbytes   # nothing decoded whole
 
 
 def _jpeg(pixels, **options) -> bytes:

@@ -1,9 +1,254 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (2026-12-02)
+
+Requires micro-reader-codecs `>=0.0.7,<0.1` (was `>=0.0.6`) and micro-reader-core
+`>=0.1.0,<0.2` (was `>=0.0.1,<0.1`). Released with micro-reader-codecs 0.0.7 and
+micro-reader-core 0.1.0.
+
+Every format is now parsed and read in Rust, by micro-reader-core, by default. A speed
+session on 354 files of 26 format families found every family's reads at or below the
+earlier Python readers' time, with identical pixels (see Changed). The Python readers stay
+for a few releases: `MICRO_READER_ROUTE=python` uses them for every format and
+`MICRO_READER_<FORMAT>=python` for one. Please report a file that reads differently, or
+slower, on the default route. New formats, read in Rust only: DICOM whole-slide images,
+3DHISTECH MIRAX, Hamamatsu VMS and DCIMG, CellH5, PicoQuant PTU, NRRD, Gatan DM3 / DM4,
+NIfTI and Analyze 7.5, ECAT 7, AmiraMesh, Abberior OBF, Becker & Hickl SDT, and GIF, PNM,
+PCX and TGA.
 
 ### New
 
+- **Hamamatsu DCIMG (.dcimg)**, read in Rust only. The new module `dcimg` of
+  micro-reader-formats follows lens-biophotonics' dcimg (MIT), and the new backend
+  `dcimg` wraps it. The format is not published.
+  - **Images:** one per frame (index `sequence`: the file does not say whether frames
+    are time points or planes), uint8 or uint16; the old (version 7) and new layouts,
+    padded rows, frame footers.
+  - **The first 4 pixels:** many cameras overwrite the first 4 pixels of one line of
+    each frame with a time stamp and keep the values elsewhere in the file. They are put
+    back, as the reference does. The line comes from the sensor crop record. That record
+    is not always at the place the reference reads it, so it is found by its frame size:
+    the OME samples hold it at bytes 680 and 688, where the reference's 712 would leave
+    the time stamp in place. Without a crop record the pixels are read as stored, with a
+    warning.
+  - **Checked** on the five OME sample sets (old and new layout). In the fixed lines no
+    time stamp is left, and the restored pixels match their neighbours. Written files of
+    both layouts read back identical. The reference was not run (not installed).
+- **Becker & Hickl SDT (.sdt)**, read in Rust only. The new module `sdt` of
+  micro-reader-formats follows the layout of Christoph Gohlke's sdtfile (BSD-3), and the
+  new backend `sdt` wraps it.
+  - **Images:** one per histogram bin (index `lifetime`, the bin's time in
+    `metadata.index_values`), as for PTU. The image blocks are along c when they share
+    one shape, else each block is its own series.
+  - **Data:** u16, u32 and f64 counts, raw or ZIP (deflate). A block is decoded as a
+    stream, so bins are read in groups of up to 256 MB. All 4096 bins of the OME sample
+    (two 2 GB blocks in a 30 MB file) take about a minute.
+  - **Left out, with a warning:** blocks that are no image of histograms (single decays,
+    FCS, MCS) and LZ4 blocks.
+  - **Checked** on the OME sample: its first pixels equal a decode of the same ZIP member
+    with Python's own zlib. Written files read back identical (raw and ZIP, both block
+    header revisions). sdtfile itself was not run, because it is not installed.
+- **Abberior / Imspector OBF (.obf)**, read in Rust only. The new module `obf` of
+  micro-reader-formats follows the layout of Bio-Formats' OBFReader (BSD), and the new
+  backend `obf` wraps it.
+  - **Images:** one per stack, named by the stack; the axes from the dimension labels
+    (X, Y, Z, T, C) in the stored order, e.g. `tzyx`. Stacks micro-reader does not read
+    are left out with a warning: lifetime histograms (SPCM), and labels it does not know.
+  - **Data:** raw and zlib, contiguous (stack versions up to 5) and chunked (version 6),
+    entered at the nearest flush point for a read. Samples an acquisition stopped before
+    writing read as 0, with a `MissingImagesWarning`.
+  - **Pixel size:** length / size in each dimension's SI unit (metres, seconds).
+  - **Checked** on the OME samples. Raw stacks are identical to their bytes, and zlib
+    stacks to a whole-stream zlib decode. The chunked v6 files are identical to the v4
+    files of the same data. Written files read back identical: raw and zlib, chunked,
+    flush points, short writes.
+  - **Not read:** the older Imspector `.msr` format (`CDataStack`, the OME sample
+    zenodo-10476252), and the OME-XML in the file's metadata (its keys are listed).
+- **AmiraMesh / Avizo lattices (.am)**, read in Rust only: the new module `amira` of
+  micro-reader-formats reads the text header and the data sections; the new backend
+  `amira` wraps it.
+  - **Images:** one per `Lattice` field, its components along c; surfaces and other
+    AmiraMesh objects are refused.
+  - **Encodings:** raw in either byte order, HxZip (also with the size 0 Avizo writes),
+    HxByteRLE and ASCII. A compressed field is decoded whole on its first read and kept.
+  - **Pixel size:** the top-level `BoundingBox` of a uniform lattice ((max - min) /
+    (n - 1)), in the unit of `Units { Coordinates }`. Without a unit there is no pixel
+    size: none is assumed.
+  - **Checked** on the three OME sample sets. Amira's and MIB's exports of BF_Check.tif
+    are identical to that TIFF, and the electron tomogram gets 25.72 Å, as its embedded
+    MRC header says. Written files of every type and encoding read back identical.
+- **GIF, PNM, PCX and TGA**, read in Rust only: the module `raster` of
+  micro-reader-formats reads their headers (new module `raster::more`), the new module
+  `raster` of micro-reader-codecs decodes them, and the backend `raster` reads them
+  whatever `MICRO_READER_RASTER` says.
+  - **GIF:** every frame along t, drawn on the logical screen as GIF specifies
+    (position, transparency, disposal). One palette for every frame: its indices (or
+    greys). Frames with palettes of their own: each frame's palette applied, greys when
+    every palette is grey, else R G B. Restore-to-previous on the first frame restores
+    the empty screen, as GIF says; Pillow keeps the frame's pixels there.
+  - **PNM:** `P1` to `P6`, binary and ASCII; the stored values (`maxval` is a fact).
+    PBM bits as stored: 1 is black.
+  - **PCX:** 1, 2, 4 and 8 bits on one plane, 16 colours on four planes, 24 bits.
+  - **TGA:** colour-mapped, true-colour and grey, raw or run-length encoded, any
+    orientation. Read by a valid header with TGA 2.0's signature or a TGA extension.
+  - **Checked against Pillow** on files Pillow writes of every mode (GIF animations
+    with partial, transparent and disposed frames among them): every value is
+    identical. Not checked: 15 and 16-bit TGA colours (Pillow does not write them).
+- **Zeiss SEM TIFFs (Bio-Formats' LEO files): their pixel size.** Tag 34118 is parsed in
+  Rust (`tiff::meta::zeiss_sem`), on both TIFF routes; the pixel size is its
+  `Image Pixel Size` (the stored image's), else the field width over the image width.
+  `File.format` is `zeiss-sem`. Checked on the five OME samples against tifffile's
+  parse: the pixels were already read; the pixel sizes are new. The "wrong scale bar"
+  sample of Bio-Formats PR 4353 gets 1.595 µm, the image's, not the scan's 3.19 µm.
+- **ECAT 7 (.v, CTI / Siemens PET image files)**, read in Rust only: the new module
+  `ecat` of micro-reader-formats reads the main header, the matrix directory and the frame
+  subheaders, and reads the voxels; the new backend `ecat` wraps it.
+  - **Axes:** t (one matrix per frame), z, y, x; every frame must have the same size and
+    data type.
+  - **Values:** the stored ones, in the stored voxel order. Each frame's scale factor, the
+    calibration factor, the data units and the patient orientation are kept as facts and
+    not applied.
+  - **Pixel size:** the voxel size (cm, given in µm); t when the frames start at an even
+    step.
+  - **Data types:** bytes, VAX and Sun integers, IEEE floats. VAX integers are read little
+    endian, the VAX's own order; nibabel reads them big endian, so the two disagree on
+    such files (none among the samples).
+  - **Checked against nibabel** on the OME sample and on written files of every data type
+    with a chained matrix directory: every value is identical.
+  - **Not read:** VAX floats, gated files, several bed positions, and the non-image file
+    types (sinograms, attenuation and normalisation files) are refused with a message.
+- **NIfTI (.nii, .nii.gz, .hdr + .img) and Analyze 7.5** (Workplan MR46), read in Rust
+  only: the new module `nifti` of micro-reader-formats reads the header and the data, and
+  the new backend `nifti` wraps it.
+  - **Headers:** NIfTI-1 and NIfTI-2 in either byte order, single files and pairs, gzip;
+    Analyze 7.5 `.hdr` files without the NIfTI magic.
+  - **Axes:** x, y, z, t from `dim`; the fifth dimension (components) is c; RGB and RGBA
+    voxels are colour samples.
+  - **Values:** the stored ones. `scl_slope` and `scl_inter` are kept in the original
+    metadata and not applied.
+  - **Pixel size:** `pixdim` in the unit of `xyzt_units`.
+  - **Checked against nibabel** on the nine NIH test files from the OME downloads, and on
+    written files of every kind: every value is identical.
+- **Gatan Digital Micrograph (.dm3, .dm4)** (Workplan MR45), read in Rust only: the new
+  module `gatan` of micro-reader-formats parses the tag tree and plans the reads; the read
+  engine reads the pixels.
+  - **Images:** each image of `ImageList` except Digital Micrograph's thumbnail. The third
+    axis is z or t by its calibration's unit; otherwise it is the `sequence` index.
+  - **Metadata:** the pixel size per axis from `Calibrations` (µm, nm, Å and so on;
+    reciprocal units are left out). Every tag is kept in the original metadata.
+  - **Checked against ncempy** on the 18 OME samples (image.sc 36590: the SEM montages
+    Bio-Formats 6.4 could not read, and 10000 x 10000 scans): every pixel and pixel size is
+    identical, and reads take 40% of ncempy's time.
+  - **Not read:** complex and RGB images.
+- **NRRD (.nrrd, .nhdr)** (Workplan MR44), read in Rust only: the new module `nrrd` of
+  micro-reader-formats parses the header and reads the data, and the new backend `nrrd`
+  wraps it.
+  - **Data:** attached or detached (one data file, a `LIST` or a `%d` pattern of files);
+    raw, gzip, text and hex encodings; `line skip` and `byte skip` (-1: the file's last
+    bytes); either byte order. bzip2 is refused.
+  - **Axes:** spatial axes (by `kinds`, else by a space direction that is not `none`, a
+    spacing or an axis minimum that is not NaN) are x, y, z; `time` is t; the first other
+    axis is c, or the colour samples when it is the fastest axis and its kind a colour. A
+    file that marks no axis has x, y, z first, and a further axis is the `sequence` index.
+  - **Pixel size:** the space directions' lengths, else the spacings, in the header's units.
+  - **Checked against pynrrd** on the six OME samples (tensor volumes, a gzip-attached file,
+    a diffusion series): every value is identical.
+- **PicoQuant PTU (.ptu)** (FLIM photon records; Workplan MR43), read in Rust only: the
+  new module `ptu` of micro-reader-formats counts the photon records into an image
+  histogram, and the new backend `ptu` wraps it.
+  - **Images:** one per delay-time bin (index `lifetime`, the delay in
+    `metadata.index_values`), axes `tczyx`, uint16 photon counts. Bins run up to the largest
+    delay time a photon has; channels run from the first to the last with photons; incomplete
+    first and last frames are left out. These are ptufile's rules.
+  - **Records:** T3 records of PicoHarp, HydraHarp (v1, v2), TimeHarp 260 and MultiHarp;
+    line and frame markers, bidirectional and sinusoidal scans, z-stacks.
+  - **Metadata:** the pixel size (`ImgHdr_PixResol`; z from `ImgHdr_PixResolZ`), and the
+    time step when there are several frames.
+  - **Checked against ptufile** (the reference) on 300 sample files (Leica Stellaris and
+    PicoQuant SymPhoTime): every count is identical. The whole histogram takes about the
+    same time as ptufile's (42 s against 50 s for the 300 files, on a busy machine).
+  - **Not read:** T2 records, point and line measurements, and images without line markers.
+- **Hamamatsu VMS slides (.vms)** (Workplan MR41), read in Rust only: the new module `vms` of
+  micro-reader-formats and the new backend `vms`.
+  - **Images:** the scan, its levels the grid of JPEG files and the map file, then the macro
+    image. OpenSlide also offers the grid decoded at 1/2, 1/4 and 1/8 scale; those are not
+    stored, and are left out.
+  - **Tiles:** each JPEG is cut at its restart markers (one restart interval by one MCU
+    row) and decoded alone with its header patched to the tile, as for NDPI. The tiles'
+    starts come from the optimisation file where the restart marker is where it says, else
+    from scanning the row, once.
+  - **Pixel size:** `PhysicalWidth` / `PhysicalHeight` (nm) over the scan's size.
+  - **Checked against OpenSlide** on its CMU-1 test slide: identical pixels in every region
+    compared, the same size, pixel size and macro image, and the map is OpenSlide's level 3.
+    Regions read again are twice as fast as OpenSlide.
+  - **Not yet:** the slide's JPEG files are not parts of it (opened alone, each is a plain
+    JPEG); VMU (uncompressed) slides.
+- **CellH5 (.ch5)** (CellCognition's HDF5 layout; Workplan MR40), read in Rust only: the
+  new module `cellh5` of micro-reader-formats reads it with the crate's own HDF5 reader (no
+  h5py), and the new backend `cellh5` wraps it.
+  - **Images:** one per position (`sample / plate / experiment / position / image/channel`),
+    axes `ctzyx`, named "<plate> <well> <position>".
+  - **Metadata:** channel names and colours and the voxel size from
+    `/definition/image/channel`; the time step from the frames' stamps, only when they rise
+    from every frame to the next (the IDR sample stamps when its frames were written: 93
+    frames in 4 s).
+  - **Reads:** planned in Rust; the chunks are decoded by the read engine's new "hdf5"
+    codec. On the IDR sample (idr0013) every pixel is identical to h5py, and the whole image
+    reads in a quarter of h5py's time.
+  - **Not read:** segmentation (`image/region`), objects and features.
+- **3DHISTECH MIRAX slides (.mrxs)** (Workplan MR34; eubi issue #72), read in Rust only:
+  the new module `mrxs` of micro-reader-formats parses `Slidedat.ini`, `Index.dat` and the
+  position map and places the tiles, and the new backend `mrxs` wraps it as DICOM's does.
+  Bio-Formats does not read MIRAX.
+  - **What opens:** the `.mrxs`, its folder, or any file in the folder: the slide.
+  - **Images:** the scan as a pyramid of its zoom levels, then the macro, label and thumbnail
+    images (named by their role, as OpenSlide names them).
+  - **Brightfield and fluorescence:** brightfield slides are RGB. Fluorescence slides have one
+    channel per filter, named and coloured from Slidedat.ini; the filters are the components
+    of the stored images (`STORING_CHANNEL_NUMBER` 0, 1, 2: blue, green, red). OpenSlide shows
+    those components as an RGB picture.
+  - **Geometry as OpenSlide's:** the level sizes, the camera positions from the position map
+    (also deflate-compressed, slide version 2.2), the overlaps and the drawing order (later
+    tiles cover earlier ones). Where no camera image lies, a brightfield scan has the slide's
+    fill colour and a fluorescence scan 0.
+  - **Checked against OpenSlide** on its five public test slides (CMU-1 and two of its quick
+    saves, two fluorescence slides; `tools/mrxs_parity.py`): the first level is identical
+    pixel for pixel, as are all associated images. At the other levels OpenSlide resamples
+    tiles placed between pixels and micro-reader places them at the nearest pixel, so a few
+    pixels differ by a few levels (median 2-4).
+  - **Speed:** 1024 x 1024 regions of the first level of CMU-1 read in about two thirds of
+    OpenSlide's time.
+  - **Not read yet:** slides of BMP images (refused by name).
+- **DICOM whole-slide images** (VL Whole Slide Microscopy Image; Workplan WP18, DCM4).
+  `micro_reader.open` reads them, and they are the first format micro-reader reads through its
+  Rust model (Workplan WP20, decision MR-11): micro-reader-core builds the images, levels,
+  metadata and positions, and plans every read for the engine. The new backend `dicom` only
+  wraps that model.
+  - **What opens:** a folder opens every whole-slide series in it and one level down. A DICOMDIR
+    opens the whole series of every instance it lists. One instance opens its series
+    (decision DCM-7).
+  - **Images:** each series gives its main pyramid, then an extended-focus pyramid named
+    "extended focus" (DCM-5), then its label, overview, macro, thumbnail and map images, named
+    by their role. Channels and focal planes stored in separate instances are joined, and so are
+    the parts of a concatenation. TILED_FULL and TILED_SPARSE frames are both read, and a tile
+    that is not stored reads as 0.
+  - **Decoding:** JPEG (baseline, extended, lossless), JPEG 2000 and uncompressed frames, on the
+    engine. JPEG-LS, RLE and HTJ2K are refused by name (DCM-4, DCM5).
+  - **Coordinates:** there is one slide coordinate system per Frame of Reference. An image that
+    is turned or mirrored on the slide, as every sample is, gets an affine edge into it in
+    `File.coordinate_transformations`, in millimetres (DCM-6). The first pixel's recorded slide
+    position is `metadata.stage_position`, because the corner-or-centre convention is not
+    verified yet.
+  - **Metadata:** pixel sizes, channel names and illumination wavelengths are read. The UIDs,
+    transfer syntaxes and the specimen-label flags of DCM-9 go in the image's `_extra`, and the
+    role goes in `_role`, until image roles are public (MR2). Nothing the de-identification
+    profile lists is read, except UIDs (DCM-8).
+  - **Checked against pydicom** (with Pillow decoding) on every whole-slide sample: 27 folders,
+    88 images, 736 frames on 249 of 255 levels. 83 images are identical. JPEG 2000 stored as
+    YCbCr is within 1, and the four 4:2:0 JPEG map images are within 3 (a difference between
+    the two JPEG decoders). One damaged overview is refused, and pydicom cannot decode it either.
+  - **Not yet:** reading several images in one engine call (`read_many`) copies each DICOM
+    image's read; the other DICOM images (CT, MR and the rest) come with DCM7.
 - **micro-reader-core: a DICOM parser** (Workplan WP18, DCM3). It is the first module of
   the new Rust crate `micro-reader-formats` (`formats/`): micro-reader's format parsers
   in pure Rust, one module per format, shared with micro-glancer (decision MR-12).
@@ -27,8 +272,661 @@
     place.
   - **Speed:** the 839 files parse in 0.6 s, against pydicom's 1.9 s for a lazy
     read. A whole-slide base level with 8,004 tiles is indexed in 30 ms.
-  - **Not readable yet:** DICOM images are not yet readable through `micro_reader.open`;
-    that is DCM4.
+- **CZI is read through its Rust model** (Workplan RP1, the second format after DICOM).
+  micro-reader-core builds the images, mosaics, pyramid levels, channel parts, plates and
+  metadata, and plans every read for the engine. The `czi` backend wraps that model.
+  - **Structure:** Rust reads the header, the subblock directory, the attachment directory,
+    and recovers damaged files whose directory and data disagree
+    (`micro_reader_core.czi_structure`).
+  - **Checked against the Python reader** on all 151 CZI sample files, with tiles separate and
+    as a mosaic: all 302 are identical. The check covers images, names, index values, every
+    pyramid level with its zoom and origin, parts, plates, damage, metadata, and the pixels of
+    every level. The whole check took 478 s on the Rust model and 563 s on the Python reader.
+  - **Chunked subblocks and large subblocks on the engine too** (Workplan MR56). The engine
+    decodes CZI's chunked compression (7) itself, with a new `chunked-czi` codec: zstd or LZ4
+    chunks with hi-lo packing. A compressed subblock is now decoded whole when it fits the
+    memory budget, as TIFF segments are. Only a subblock larger than the whole budget, or
+    JPEG XR when the engine is built without jxrlib, still sends the file to the Python
+    reader. None of the 151 samples does.
+  - **The Python reader stays available:** set `MICRO_READER_CZI=python` to use it. It is the
+    reference the checks compare against.
+- **micro-reader-core: the TIFF port's first stages** (Workplan MR25). Rust reads a TIFF
+  file's structure, its pages and its series as tifffile does: classic TIFF, BigTIFF and NDPI.
+  The series kinds covered are uniform, generic, ImageJ, shaped, NDTiff, OME (also across
+  several files), ScanImage, STK, LSM, Micro-Manager stacks, NDPI, SVS, QPI and SCN.
+  - **Checked against tifffile** on 1304 sampled TIFF files (5 per folder). The structure and
+    the series are identical on all of them except 18 that both refuse. The pages differ only
+    on NDPI's JPEG restart markers, which are not ported yet.
+  - **Also ported and checked against tifffile:** every tag value, NDPI's JPEG restart markers
+    as tiles, the series names, and the file metadata micro-reader reads. That metadata covers
+    ImageJ (the description and the IJMetadata tags), MetaMorph STK (the UIC tags), Zeiss LSM
+    (CZ_LSMINFO and its channel colours, wavelengths, time stamps and positions), the
+    Micro-Manager header, ScanImage's frame data and ROI groups, and MetaSeries.
+  - **The Rust route** (`MICRO_READER_TIFF=rust`, the default since this release) reads TIFF
+    through the Rust model. A stand-in for
+    tifffile's objects lets micro-reader's TIFF code plan and decode as before. Files whose
+    parse warns and kinds not ported yet still open with tifffile. Segments that only
+    tifffile's decoders read are decoded with tifffile's decoder for the same page. The whole
+    test suite passes in this mode.
+  - **Faster than tifffile** when opening a file and reading its metadata. On 620 sampled
+    files Rust mode takes 2.71 s against 3.73 s, and every series kind is faster: Zeiss LSM
+    takes 0.13 of tifffile's time, ScanImage 0.35, NDPI 0.37 and Micro-Manager stacks 0.50.
+    Nothing is computed before it is needed. A file that only points to its set's metadata
+    file no longer computes its own series. The OME-XML that micro-reader's metadata reads
+    is now parsed in Rust. The members of OME and plate file sets open through the Rust
+    model too.
+  - **Ventana BIF and Philips TIFF** series are ported, including Philips' corrected sizes of
+    its padded pyramid levels.
+  - **Checked against tifffile on all 70,061 TIFF files of the samples**: the pages, tag
+    values, series and file metadata are identical, except 73 files that both refuse. The
+    IJMetadata and Micro-Manager tags are also identical, on the 189 and 122 files that have
+    them. A page without tags now reads as tifffile reads it (no shape, no data).
+  - **TIFF stays on tifffile by default** until the port matches it on the real-data matrix
+    (decision V-3).
+  - **MD Gel files with scaled values read as the measured ones** (decision MR-18; they read
+    as meaningless numbers before): MDFileTag 2 (square roots) and 128 (divided by a scale)
+    give float32, the stored values squared times ScalePixel or times ScalePixel, as
+    tifffile's transform computes them, with a `StoredValuesWarning`; on both routes, on
+    the Rust route decoded by the read engine (`Codec(scaled=...)`).
+  - **The images and their reads are made in Rust too** (Workplan MR56, first stage): on the
+    `MICRO_READER_TIFF=rust` route the new module `tiff::model` decides which series are
+    images, makes the images and plans every read for the engine, and the new
+    `backends/_tiff_model.py` only wraps them.
+    - **Decided in Rust:** an ImageJ acquisition that stopped early, LSM previews left out,
+      and the whole-slide rules. The slide rules are the series kept and their names, Leica
+      SCN macros, and the tile placement of Ventana DP 200 and iScan BIF scans. The axes and
+      indices are decided there too, with `rename`, as are the pyramids, Micro-Manager
+      position labels and missing positions, ScanImage frames as time, the truncation
+      checks and every refusal and warning of opening.
+    - **Planned in Rust:** strips and tiles, uncompressed strip runs, separate sample planes,
+      series stored as one block, pages in other files (Micro-Manager, NDTiff, OME sets),
+      missing pages and segments read as the no-data value, and BIF's composed levels.
+      `read_many` puts the rows of many images in one engine call.
+    - **The read engine decodes what fell back** (MR56 stage 3): LZMA / xz segments (new
+      `decode::lzma` in micro-reader-codecs on lzma-rs, pure Rust, MIT), packed samples (1 to
+      32 bits, unpacked as micro-reader's TIFF reader unpacks them: whole bytes of a
+      little-endian file assembled little-endian, anything else as one bit stream), and
+      FillOrder 2 (the stored bits reversed). A segment is decoded whole when it fits the
+      memory budget (a quarter of the RAM by default), holding its share while it decodes.
+      Of the 70,068 TIFF-family sample files, every one micro-reader reads is now read on the
+      model; the others are not TIFF files (macOS `._` files) or damaged, and both routes
+      refuse them.
+    - **File sets read through Rust** (MR56 stage 4): a file set's members open as plain
+      pages on the model (`tiff.open_pages` / `pages_file`), and the new `tiff::fileset`
+      plane set (`micro_reader_core.PlaneSet`) opens members on demand, checks every page
+      (and, for an OME companion, each member's UUIDs and page sizes, with the same
+      errors), and plans every read of a set's image -- companions, MetaMorph `.nd`,
+      Micro-Manager image-per-file, Flex and the plates whose planes are TIFF files
+      (Harmony, CellVoyager, InCell, MetaXpress, ScanR, JDCE) -- as one engine call across
+      its members, `read_many` included. A member the engine cannot decode sends its set
+      back to the Python path. `File.check_members` asks the plane set too, so no member
+      opens in Python for the check.
+    - **OME companions are made in Rust** (new module `companion_files`,
+      `micro_reader_core.CompanionFiles`): a companion's images, plates and metadata (the
+      members' own metadata filling what the companion lacks), a member opened alone (its
+      block of the companion), the `BinaryOnly` stub followed to its metadata file, an
+      OME-TIFF whose XML lists planes in other files, the OME plate check and the older
+      ScanR plate, all with the Python path's warnings and errors. A companion is parsed
+      once per process, as before.
+    - **Every series kind of tifffile in Rust** (MR56 stage 5, new module `tiff::rare`):
+      Olympus FluoView and SIS, NIH Image, MD Gel, EER, Argos AVS, Trestle, Mikroscan,
+      Motic, Huron, Indica Labs, GeoTIFF and FLIMage, as tifffile 2026.11.26 builds them; no
+      file opens with tifffile for its kind any more. The kinds are recognised by
+      tifffile's own tests now (Mikroscan, Motic, Trestle, Huron, AVS, EER and MD Gel were
+      recognised by other ones: the OpenSlide Trestle slide read as a generic TIFF). EER is
+      decoded by the read engine on the model, its frames along t. Where tifffile raises
+      on a file's series, the older route reads it, so the error is the same.
+    - **The TIFF owner rules in Rust** (`tiff::owners`; `owner_part("tiff", ...)`,
+      `tiff_may_own`, `tiff_may_index`, `tiff_worth_opening`): NDTiff datasets and
+      Micro-Manager stacks, and which OME-TIFFs `group_files` opens as indexes.
+    - **The Rust route needs no tifffile** (MR56 stage 6): it opens and reads every file
+      without it, with every format's switch on (the suite passes with tifffile blocked
+      for micro-reader, `MICRO_READER_TEST_NO_TIFFFILE=1`). Without tifffile, a compression
+      only tifffile decodes is refused by name when read (`pip install tifffile
+      imagecodecs`), a file the Rust parser refuses gets the parser's reason, and series
+      tifffile would raise on are refused naming their metadata. OIF / OIB planes stored
+      compressed are decoded in Rust (`OifModel.decode_plane`). The route of a switch that
+      is not set comes from one table, `micro_reader._routes.DEFAULTS` (TIFF: Python until
+      the speed session).
+    - **Still on the older route:** tifffile's own codecs (CCITT, LERC, JPEG XR in TIFF and
+      others; no sample uses them), a segment larger than the whole memory budget, and
+      series tifffile raises on. The MetaMorph and Micro-Manager
+      members' tags come from the Rust parser on this route; reading what they mean in
+      Rust is those formats' own ports (`MICRO_READER_METAMORPH` /
+      `MICRO_READER_MICROMANAGER`).
+    - **The metadata is read in Rust too** (MR56 stage 2, new module `tiff::metadata`), with
+      the rules and order of `_tiff_metadata`: OME-XML (sizes, the planes' time stamps over a
+      declared increment with the same warning, channels, the first plane's stage position,
+      Modulo lambda and lifetime values), Zeiss LSM, ImageJ, MetaMorph STK, MetaSeries,
+      NDTiff, the slide formats (SVS, SCN, BIF, QPTIFF and Philips, positions on the slide),
+      Zeiss SEM, and the resolution tags (centimetres only), ScanImage's frame rate and an
+      Imaris export's z step. Companion files read their members' own metadata from it.
+    - **Checked:** the whole suite passes on this route, and the new tests/test_tiff_model.py
+      compares both routes on files of every layout tifffile writes. On the real TIFF samples
+      the images, names, indices, levels, metadata and pixels are identical on both routes.
+- **micro-reader-core: ND2 read in Rust by default** (Workplan RP2). Rust reads an ND2
+  file's structure: the chunk map, Nikon's CLX-lite metadata (or XML in version 2 files),
+  the attributes and the experiment loops. A frame's data range is read from its chunk
+  header when first needed, as the Python parser does.
+  - **The metadata is computed in Rust too:** pixel sizes, channels with their names,
+    colours and wavelengths, the position of the first pixel, the XY points and their names,
+    the stored order of RGB samples, and the frame interval from the frames' stamps. Where
+    the Python code would raise on a value of an unexpected type, Rust leaves the value to
+    it, so the error stays the same.
+  - **Checked against the Python parser:** the structure and metadata of all 512 version 2
+    and 3 sample files are identical (`tools/nd2_parity.py`, `tools/nd2_meta_parity.py`). End
+    to end (`micro_reader.open` both ways, images, metadata and pixels), the 127 single files
+    and all 391 plate files are identical, opened alone and as plates (point plates and
+    NIS-Elements well-plate runs).
+  - **Rust is the default.** `MICRO_READER_ND2=python` keeps the Python parser, which stays
+    the reference in tests (`tests/test_nd2_rust_metadata.py`). Well-plate runs use the
+    same parser as single files.
+  - **Speed:** opening a file and reading every image's metadata takes 0.76 s on Rust
+    against 1.12 s on Python over the 512 files. Two quadratic searches (the chunk map and the
+    frame list, by name) are gone, which helps files of many frames; the same fix went into
+    the Leica block list. An uncompressed frame of several channels is now read once for all
+    of them, not once per channel.
+  - **The whole model in Rust now** (Workplan MR56, decision MR-17). The new module
+    `nd2::model` of micro-reader-formats builds what backends/nd2.py and _nd2_run.py built
+    in Python:
+    - the checks of opening and their warnings;
+    - the images, with their names and labels and RGB samples in R, G, B order;
+    - the plate of a file whose XY points are named after wells;
+    - NIS-Elements well-plate runs: the run's files, its fields and its layout, taken from
+      the job definition or else guessed, with the same warnings and refusals;
+    - each image's metadata and every read plan.
+
+    The new backend module `_nd2_model.py` only wraps them. On this route no ND2 frame is
+    read by Python any more:
+    - **Padded rows:** rows padded to a size that is not a whole number of pixels (21
+      samples) are read by the engine. Its codecs take a stored row size, `row_bytes`.
+    - **Legacy ND2:** the version 1 and 2 files (JPEG 2000 box files) are read by the new
+      module `nd2::legacy`: the box map, Nikon's old XML dialect, the experiment loops and
+      their sizes from the text description, and the metadata.
+    - **Large legacy frames:** a frame too large to decode whole is decoded by area. The
+      engine's JPEG 2000 codec has an `area` mode that decodes only each read's rectangle,
+      in bands within the memory budget.
+    - **Name tests in Rust:** `sniff` and `may_index` (the well-plate run file name) run in
+      Rust on this route.
+  - **What changes:** a metadata value of an unexpected type raised Python's `TypeError`.
+    The file's metadata is now refused by name with `CorruptFileError` ("its metadata
+    cannot be read (...)"). A lossy file is refused at opening, as before.
+  - **Checked:** all 512 version 2 and 3 samples, alone and with `plates=True`, and the 3
+    well-plate runs give 639 comparisons, all identical: images, names, labels, indices,
+    plates, coordinate systems, warnings, metadata and pixels (`tools/nd2_model_parity.py`).
+    The 6 legacy samples are identical too.
+  - **The hybrid module:** `backends/_nd2_rust.py` (Python's parser class fed by Rust) and
+    `tools/nd2_meta_parity.py` are no longer used.
+- **micro-reader-core engine: one channel of interleaved samples** is copied with a strided
+  pass per sample instead of one copy call per pixel.
+- **micro-reader-core: Leica files read in Rust by default** (Workplan RP3). Rust reads a
+  Leica file's structure (`micro_reader_core.lif_structure`, `LifModel`).
+  - **What it covers:** the LIF, LOF and LIFEXT containers with their XML and memory blocks,
+    XLIF frame files, and XLEF and XLCF references (URL-quoted, in any letter case, with cycles
+    refused). For every image element it gives the memory block and the layout of its samples.
+  - **No XML parsed in Python any more:** what the metadata reads of each image element (the
+    dimensions, the channels' lookup tables, the hardware setting with its detectors or
+    widefield channels, the stage position, the tile scan, the run's UniqueID and time stamps)
+    comes from the Rust parse as the same raw values ElementTree gives. One logic in
+    `_lif_metadata` turns them into pixel sizes, channels, positions and coordinate systems on
+    both routes, so they cannot drift apart.
+  - **Checked against the Python reader** on all 207 Leica sample files: the structure, each
+    image's facts and layout (`tools/lif_facts_parity.py`), and everything `micro_reader.open`
+    gives, tiles separate and as mosaics, are identical; all 207 files are also identical end
+    to end with their pixels. Memory blocks in files are read through plans made in Rust and run
+    on the engine, as long as their samples lie on whole pixels; XLIF frame files go through the
+    Python code.
+  - **The whole model in Rust now** (Workplan MR56, decision MR-17). The new module `lif::model`
+    of micro-reader-formats builds what backends/lif.py and _lif_metadata.py built in Python:
+    - the images, with their indices for tiles, rotations and lambda scans, and their names;
+    - the canvas of a tile scan (`tiles="mosaic"`);
+    - each image's metadata: pixel sizes, channel names from the hardware setting, LUT
+      colours, wavelengths, and stage and tile positions;
+    - the coordinate system of each series, one stage frame per session.
+
+    The new backend module `_lif_model.py` only wraps them. No Leica pixel is read by Python
+    any more:
+    - **XLIF frame files:** LOF frames are read in place by the engine. TIFF frames are decoded
+      through the TIFF model and the engine. JPEG, PNG and BMP frames are decoded by a new
+      Rust picture decoder (`picture.rs` in core). Decoded frames stay in a 128 MB cache.
+    - **Other layouts:** rows padded to a size that is not a whole number of pixels go to the
+      engine (`row_bytes`). Layouts the engine cannot express, and reads with the engine
+      switched off, are read in Rust without the engine (`LeicaFiles.read`).
+    - **Name tests in Rust:** `owner`, `may_own`, `may_index` and `sniff` run in Rust on this
+      route (new module `lif::owners`).
+  - **Checked:** all 207 Leica samples, tiles separate and as mosaics, give 414 comparisons,
+    all identical: images, names, indices, mosaic tiles, metadata, coordinate systems, member
+    files, warnings and pixels (`tools/lif_model_parity.py`). They are identical with the
+    engine off too. The owner rules give the same answer on all 565 Leica-named files, and
+    `sniff` on 23,667 files of every format.
+  - **Rust is the default.** `MICRO_READER_LIF=python` keeps the Python reader, which stays the
+    reference in tests (`tests/test_lif_rust_facts.py`). `backends/_lif_rust.py` (Python's
+    reader fed by Rust) is no longer used.
+  - **Speed:** opening a file and reading every image's metadata takes 0.80 s on Rust against
+    2.31 s on Python over 203 files, and no file is slower. Before, the Rust route parsed every
+    image element again in Python and was slower than Python on large files.
+- **Plate formats on Rust** (Workplan RP5; decision MR-17: the whole model in Rust,
+  so Rust programs such as micro-glancer can use it). A new `plates` module of
+  micro-reader-formats holds what the plate formats share -- the layout and its warning,
+  which planes of each field have a file and the one warning naming what is missing,
+  ragged fields (channels with different z) -- and one module per format. Each reads its
+  index files, lays out the plate, keeps the fields with files and makes each field's
+  metadata (pixel sizes, z and t steps, channels, the first pixel relative to its well's
+  centre) in Rust; the plane TIFFs are read on the TIFF route as before. Every switch is
+  checked against the Python reader on the real plates:
+  - **Harmony and Columbus** (`MICRO_READER_HARMONY=rust`): 10 of 10 readable index files
+    identical (2 more refused alike).
+  - **IN Cell** (`MICRO_READER_INCELL=rust`): 17 of 17.
+  - **Cellomics** (`MICRO_READER_CELLOMICS=rust`; the `.C01` planes inflated in Rust): 2 of 2.
+  - **MetaXpress** (`MICRO_READER_METAXPRESS=rust`): 26 of 26.
+  - **ImageXpress HCS.ai** (`MICRO_READER_JDCE=rust`): 11 of 11.
+  - **CellVoyager CV7000 / CV8000** (`MICRO_READER_CV7000=rust`; timelines merged as
+    Bio-Formats merges them): 20 of 20 readable measurements (2 more refused alike).
+  - **Opera Flex** (`MICRO_READER_FLEX=rust`; the FlexXML read on the Rust TIFF parser):
+    13 of 13, in a sixth of the time.
+  - **OME companion files and OME-TIFF file sets** (`MICRO_READER_COMPANION=rust`): the
+    companion's (or the OME-TIFF's own) OME-XML, its member files and their UUIDs, the
+    planes of each image and a companion's plate are read in Rust; the image metadata is
+    made by the same OME-XML code as on the TIFF route. Companion files and scanR
+    descriptors: 9 of 9 identical on the Rust route (2 more read alike on the TIFF route, 1
+    refused alike); member TIFFs and plate TIFFs: 28 of 28 on the Rust route (742 more alike
+    on the TIFF route).
+  - **Olympus scanR** (`MICRO_READER_SCANR=rust`): the descriptor, the plate's plan from its
+    companion's file names, and for older plates the whole plate from the descriptor, the
+    data file names and the acquisition log. Each folder is listed once, as on the Python
+    route. 3 of 3 plates identical.
+- **The other formats on Rust** (Workplan RP6; decision MR-17: the whole model in
+  Rust, the Python backend only wraps it):
+  - **MRC** (`MICRO_READER_MRC=rust`) and **DeltaVision** (`MICRO_READER_DV=rust`): the
+    header, the image in its stored axes, the pixel sizes and (DeltaVision) the time step,
+    the wavelengths and the channel names from the softWoRx logs are made in Rust, and the
+    pixels are read there by one section reader both share (rows bottom-up, the same
+    three ways of reading, so the read counts are the same). DeltaVision 16 of 16 files
+    identical to the Python route, MRC 4 of 4, and the 6.9 GB MRC sample on 15 sampled
+    regions.
+  - **KLB** (`MICRO_READER_KLB=rust`): the header, the block table, the pixel sizes and
+    the blocks each read touches in Rust, and each block read and inflated there (bzip2
+    and zlib from micro-reader-codecs, without Python's lock). A block of another size
+    than its shape is refused with the Python route's message. 3 of 3 files identical.
+  - **JPEG, PNG and BMP** (`MICRO_READER_RASTER=rust`): each picture's header (size,
+    samples, type, palette or grey lookup table, BMP offset, compression, row order and
+    bit fields; a JPEG or PNG inside a BMP) in Rust, refused with the Python route's
+    messages. 30 of 30 sample pictures identical. The pixels of a whole picture are now
+    decoded in Rust too (Workplan MR56; core `picture.rs`, `raster_decode`), the same
+    decoder the Leica XLIF frames use. 49 of 49 sample pictures identical. An interlaced
+    PNG of packed samples or palette indices now reads even without the native codecs.
+    Pictures too large to keep decoded are still read by rows in Python (PNG streams, JPEG
+    restart markers).
+  - **MetaMorph `.nd` sets** (`MICRO_READER_METAMORPH=rust`): the `.nd` keys, the set they
+    describe with its refusals, the naming rule, which file is which stage position,
+    timepoint and wavelength, the warning for planes several files fit, and the fields
+    kept. 4 of 4 sets identical.
+  - **Micro-Manager image-per-file acquisitions** (`MICRO_READER_MICROMANAGER=rust`): the
+    metadata.txt files (the Summary whole, each plane's entry read for the keys used),
+    which position folders belong to the acquisition, each position's planes, the sizes
+    and the fields kept. 8 of 8 metadata files identical; the 35 MB sample opens in 0.27 s
+    against 0.47 s.
+  - **BigDataViewer / BigStitcher XML** (`MICRO_READER_BDV=rust`): the SpimData XML -- base
+    path, HDF5 and partition files, view setups, attribute names, time points, missing
+    views and each view's transforms -- in Rust, each refusal raised when its part is
+    asked for, as before; the HDF5 side is read as before. 13 of 13 datasets identical (5
+    non-HDF5 loaders refused alike).
+- **The RP6 Rust routes read in Rust too** (follow-ups, same switches):
+  - KLB: the whole read -- the blocks a read touches decoded in parallel without Python's
+    lock, kept in a block cache of the Python reader's size, put into place.
+  - ICS / IDS: uncompressed pixels read by the section reader MRC uses, with the Python
+    reader's read pattern and counts (gzip pixels stream as before, decoded by
+    micro-reader-codecs).
+  - BMP pixels decoded in Rust (micro-reader-codecs `decode::bmp`: palette bits, RLE8 /
+    RLE4, 24 bits, bit fields scaled as before).
+  - MetaMorph and Micro-Manager take what the member TIFFs record (focus and stage
+    positions, illumination names, acquisition times; Micro-Manager's plane metadata) from
+    the Rust TIFF parser; no member file is opened for it.
+  - The owner rules -- which file opens which set -- of DeltaVision, ICS, MetaMorph,
+    Micro-Manager and BigDataViewer in Rust: the same answer as the Python rules for every
+    file and folder of the samples (2910 checks, 416 parts).
+  - BigDataViewer with `MICRO_READER_HDF5=rust` as well reads entirely on Rust: 13 of 13
+    datasets identical.
+- **MetaMorph and Micro-Manager wholly in Rust** on their Rust routes (Workplan MR56;
+  `MICRO_READER_METAMORPH=rust`, `MICRO_READER_MICROMANAGER=rust`). The Rust models
+  (`metamorph::model`, `micromanager::model`; core `MetamorphFiles`, `MicromanagerFiles`)
+  now build the images too, and make every metadata choice. The Python backends only wrap
+  what they return. The Python route stays the reference.
+  - MetaMorph: one image per stage position. A set whose wavelengths have different z is
+    ragged, its parts placed by the members' own focus positions (STK `AbsoluteZ`,
+    MetaSeries `z-position`). The metadata: x / y pixel sizes from the first member's
+    own metadata, the stage coordinates and illumination names from its MetaSeries
+    `PlaneInfo`, the z step from `ZStepSize` (else the focus step), the time step from
+    the `acquisition-time-local` stamps, with the same warnings when the `.nd` file and
+    the members disagree.
+  - Micro-Manager: one image per position. The metadata: pixel size, z step, the time
+    step (the planes' `ElapsedTime-ms` before the Summary's interval), the stage
+    coordinates, channel names and colours, with the same warnings. The first plane
+    TIFF's own Micro-Manager metadata (the ImageJ `Info`, else tag 51123) is read in Rust.
+  - Each set's member files are opened, checked and planned by the set's Rust plane set.
+    A MetaMorph member is one stack of planes (`fileset::At::Stack`), so its reads and
+    `check_members` run in Rust too, on either MetaMorph route, whenever the TIFF route is
+    Rust and the read engine is on.
+  - JSON numbers are now read to the nearest double, as Python's `json` reads them
+    (serde_json's `float_roundtrip`). Before, one Micro-Manager stage z came out one
+    digit off in the last place.
+  - Checked against the Python route (`tools/metamorph_mm_parity.py`: images, parts,
+    names, metadata, every warning, pixel digests, `check_members`, side files). All 10
+    sample sets are identical, and so are 22 sets written by the tests' writers in
+    other shapes: ragged MetaSeries and STK sets, disagreeing z steps and channel names,
+    stage positions, time steps, missing files, colours, 1.4 / 2.0 / 2.0.0 layouts.
+  - Removed from core, as nothing uses them any more: `metamorph_set`,
+    `micromanager_acquisition`, `mm_plane_tags` and `metaseries_pages`.
+- **ICS gzip pixels read in Rust** on the ICS Rust route (`MICRO_READER_ICS=rust`;
+  Workplan MR56). The deflate stream is inflated in Rust (new `formats::inflate`: a port
+  of micro-reader-codecs' streaming inflater and of `_stream`'s pool). Decoders keep their
+  place between reads and share a checkpoint index (every 1/128 of the stream, at least
+  1 MB, at most 128), so a jump back resumes near its target. The pixels go through the
+  same section reader as uncompressed pixels (`mrc::Sections::read_via`), with the same
+  read pattern, counts and messages. Before, the Python wrapper streamed them.
+  `tools/ics_gzip_parity.py` compares the whole image and 24 random regions in random
+  order, pixels and read counts. All 5 sample files are identical, and so are gzip copies
+  of three of them, the largest 1.27 GB decoded (348 MB compressed), at the same speed as
+  the Python route.
+- **Every backend's own rules in Rust** (Workplan MR19 / MR56): the sniffs, the
+  `group_files` name tests (`may_index`, `may_own`) and the owner rules. The new module
+  `formats::rules` holds the 74 rules that were still Python only, across 31 backends,
+  among them the owner rules of VSI, Flex, MIRAX, OIR, OIF, Harmony, ScanR, Cellomics,
+  JDCE, MetaXpress, InCell and CV7000. The Columbus owner rule (it follows the measurement
+  index's `Native XML` reference) is in `plates::columbus`.
+  - In Python, `backends._rules.rule` decorates each of these functions. On the format's
+    Rust route the function asks micro-reader-core; on the Python route it runs as
+    before, and stays the reference (`__wrapped__`). Formats read only in Rust (DICOM,
+    MIRAX, VMS, PTU, NRRD) ask Rust whenever micro-reader-core is there.
+  - `may_own` answers in Rust without the folder listing: it says which names in the
+    folder would make the file a part, and Python checks them against the listing
+    `group_files` already caches.
+  - Checked with `tools/rules_parity.py` on every file (97,949) and folder of the samples:
+    7,563,034 answers, including parts, warnings and errors, all identical, with "yes"
+    answers for every rule but Luxendo's sniff (always no).
+  - `group_files` on the plates folder takes 10 s instead of 17.5 s with every switch
+    on Rust.
+  - Found while checking, older than these changes: on the TIFF Python route a
+    multi-file OME-TIFF (the CQ1 sample's `MeasurementResultMIP.ome.tif`, 309 images in
+    309 files) reports no member files, so `group_files` lists its 308 other files as
+    single images. The TIFF Rust route reports them and groups the set. The pixels are
+    identical on both routes.
+- **The import test** (Workplan MR56, "Done when"; `tests/test_rust_only.py`):
+  - No micro_reader module imports tifffile or h5py at module level.
+  - With every switch on Rust, files of 20 formats written by the tests' own writers are
+    opened, read and grouped with micro_reader unable to import tifffile or h5py. Not
+    one call into ElementTree, struct, zlib, gzip, h5py or tifffile may come from
+    micro_reader's code (`tests/_rust_only_driver.py`, in a process of its own).
+  - Calls made while a module is imported (the reference route's `struct.Struct`
+    constants) are not counted, but the reads of those Struct objects are.
+  - With one switch left on Python, the test names that format's parsing calls.
+  - What the trace of the real samples (1,994 files, every switch on Rust) still found
+    is now Rust too:
+    - TIFF's last-page check (`_check_complete`) asks the Rust parser
+      (`TiffModel.last_next`) instead of reading the file with `struct`;
+    - the restart index of a JPEG too large to decode whole (raster, CZI) is built and
+      cut in Rust (`formats::jpeg_restarts`, core `JpegRestarts`). The new
+      `tools/jpeg_restarts_parity.py` finds every index field, band and codestream
+      identical on the 12 sample JPEGs and on 80 generated ones (64 of them cut);
+    - the raster Rust route reads the header in Rust before any Python kind test.
+  - `_routes.DEFAULTS` now holds CZI's Rust default too (`czi.py` already defaulted to
+    Rust on its own). Before, the parts that ask the route table, the JPEG restart index
+    and CZI's sniff, used Python by default while CZI itself read on Rust.
+- **The Rust routes' slow spots found by the speed session (Workplan MR48) fixed** (the
+  pixels the same; every route checked against the Python route on the samples):
+  - scanR plates with an OME companion: the companion's member files and its plate were
+    found by searching lists (a plate of 2304 fields opened in 3.3 s): 0.29 s, as Python.
+  - Plates whose files are checked one by one (every plate format, Micro-Manager): each
+    folder is listed once instead of asking the file system per file, which on Windows
+    costs a hundred microseconds each: a CV8000 plate of 6912 planes opens in 0.28 s
+    (Python 0.6 s, before 1.1 s).
+  - HDF5 chunks whose rows are short (channels last, as ilastik writes them): planned as
+    the pixels' samples, or the trailing axes folded together, so the engine gets a row
+    per pixel row rather than per value; the chunk index made in Rust. ilastik files read
+    as fast as through h5py or faster (before up to 20 times slower).
+  - TIFF series of thousands of small pages (ScanImage): a page's description and
+    JPEG tables no longer make its whole tag list; its first read 1.4 times the Python
+    route's instead of 5 times (later reads the same).
+  - cellSens VSI: a region is filled first only when tiles are missing (it was always
+    filled): reads as fast as the Python route.
+- **HDF5 on the Rust route (`MICRO_READER_HDF5=rust`): small chunks no longer cost a
+  Python step each.** Every chunk a read covers, compressed or not, is planned at once (in
+  numpy) and read and decoded by the read engine in one call; before, an uncompressed chunk
+  was a Python read and copy of its own (about 45 µs), and a BigDataViewer file of 32 x 32
+  chunks read 6 times slower than through h5py. Now the Rust route reads the BigDataViewer
+  samples 1.5 to 4 times faster than h5py (e.g. 1.5 s against 2.2 s, 6.8 s against 18.2 s),
+  the pixels identical. The same reader serves Luxendo, Imaris, ilastik and plain HDF5.
+- **A plate or file set whose files are all missing warns before it is refused** on the
+  Rust routes, as on the Python route (the missing-images warning was lost with the error).
+- **micro-reader-codecs: a bzip2 decoder** (`decode::bzip2`, `decode::bzip2_to_vec`), for
+  KLB blocks: one stream or several concatenated, as Python's `bz2.decompress` reads them.
+  The `bzip2` crate on its pure-Rust backend (libbz2-rs-sys), so there is no C to build;
+  its licence ships in `THIRD_PARTY_LICENSES.txt` of both wheels. Also
+  `decode::zlib_to_vec`, a zlib stream decoded whole when it does not fit its buffer.
+  - **Hamamatsu NDPIS** (`MICRO_READER_NDPIS=rust`): the set file, its members, their
+    channel names and wavelengths (read on the Rust TIFF parser) and the colour band of each
+    channel in Rust. The one local set is identical.
+  - **ICS / IDS** (`MICRO_READER_ICS=rust`): the header (with or without its separator
+    line), the layout and pixel type with every refusal, where the pixels are (`.ids`,
+    `.ids.gz`, after `end`, or `source file`), a gzip member's deflate stream, and the
+    pixel sizes and Huygens wavelengths in Rust; the pixels are read as before. 3 of 3
+    readable files identical (1 refused alike), and the 6.6 GB Huygens result on 15 sampled
+    regions.
+- **A file refused on a Rust route is refused with the Python route's message.** Before,
+  the Rust error's kind came first ("malformed: '…' is truncated", "unsupported: '…'") on
+  the RP4 to RP6 routes; the class was already right.
+- **Olympus / Evident formats on Rust** (Workplan RP4). On each Rust route the
+  whole image model is made in Rust (decision MR-17), so Rust programs such as
+  micro-glancer can use it; the Python backend only wraps it. The Rust routes become the
+  default after one speed session for all ports (decision MR-16, task MR48).
+  - **OIR** (`MICRO_READER_OIR=rust`): planes from their UIDs, the frame, the channel
+    order, the refusals and the facts the metadata is made from (`OirModel`); reads planned
+    in Rust and run on the engine's raw codec. All 71 readable OIR files of the collection
+    are identical on the two routes (images, metadata, pixels).
+  - **FluoView tiling sets (.omp2info)**, on the same switch: the index, the tile files
+    found and their grid positions (`omp2info_set`). Both samples give the same set.
+  - **VSI and ETS** (`MICRO_READER_VSI=rust`): the `.vsi`'s metadata tree, its volumes
+    paired with the ETS files of its image folder, the dimension slots, the image names and
+    the metadata facts (`VsiModel`); the ETS tiles (raw, JPEG, lossless JPEG, JPEG 2000,
+    PNG) read on the engine. The macro picture is read as before. All 33 VSI and ETS files
+    are identical on the two routes.
+  - **OIF and OIB** (`MICRO_READER_OIF=rust`): the settings, the OIB's compound file (a new
+    compound-file reader in Rust: every stream as runs in the file, the small ones in the
+    mini stream too), the sizes, plane names, lambda bands, plane TIFF layouts and the
+    metadata facts (`OifModel`), with numbers read in any locale (`0,207.0` is 0.207);
+    planes read on the engine, a plane not stored raw by tifffile as before. All 97 OIB and
+    OIF files are identical on the two routes.
+- **micro-reader-core: an HDF5 parser in Rust, first stage** (Workplan MR5).
+  `micro_reader_core.hdf5_structure` walks a file's groups and gives every dataset with its
+  shape, element type, layout, filter pipeline and chunks.
+  - **What it reads:** superblocks 0 and 2, object headers 1 and 2 with their continuations,
+    symbol-table groups, compact links and dense links (v2 B-tree and fractal heap), and the
+    version 1 B-tree chunk index. A survey of the sample files found these are the parts of
+    HDF5 they use.
+  - **Attributes:** compact and dense ones are read too, including large Imaris attributes
+    stored as huge heap objects, and variable-length strings from the global heap.
+  - **Checked against h5py** on all 119 HDF5 sample files (Imaris, BigDataViewer, ilastik,
+    Luxendo, Fiji): every dataset, every chunk and every attribute is identical. The check
+    takes 3.8 s against h5py's 13.6 s.
+  - **Reading through it** (`MICRO_READER_HDF5=rust`, the default since this release): a stand-in for h5py's
+    reading API (`backends/_h5_rust.py`) on `micro_reader_core.H5Model`, which reads one
+    object at a time: links (hard, soft, external), attributes, datasets with their whole
+    element type, layout, filters, fill value and chunk index. The five HDF5 backends
+    (Imaris, BigDataViewer, ilastik, Luxendo, Fiji) take it through `_hdf5.h5py_module()`
+    unchanged. Values follow h5py's rules (numpy scalars, `numpy.bytes_` for fixed strings,
+    `str` for variable-length strings in attributes and `bytes` in datasets, bool enums,
+    creation order where a group or object tracks it). What it does not model (null
+    dataspaces, references, variable-length sequences, virtual datasets, steps and lists in
+    selections, chunk indexes of layout version 4) is handed to h5py for that object.
+  - **Checked against h5py** (`tools/h5_parity.py --data`) on all 121 HDF5 sample files:
+    every object, key, link, attribute (value, type, dtype and bytes), dataset property, chunk
+    and data region is identical, except two Imaris files whose LZ4 chunks h5py cannot read
+    without its plugin and the stand-in decodes (56 s against h5py's 213 s with the data).
+    End to end (`micro_reader.open` both ways), all 117 HDF5 and BigDataViewer files that
+    open are identical.
+  - **HDF5 chunks on the read engine:** a new engine codec, "hdf5", runs the filter pipeline
+    in Rust (deflate, shuffle, Fletcher-32, LZ4, LZF, zstd and scaleoffset for integers;
+    `core/src/hdf5_filters.rs`). An N-dimensional chunk is one segment, placed plane by plane.
+    All 117,294 chunks checked decode to the same bytes as the Python pipeline
+    (`tools/h5_chunk_parity.py`). On the Rust route every chunk the engine decodes goes to it.
+  - **The models in Rust, without h5py** (Workplan MR5 / MR56, decision MR-17). On the
+    Rust route, the `hdf5`, `ilastik`, `ims` and `luxendo` backends now open files on a model
+    built entirely in Rust. The new backend module `_h5_model.py` only wraps it. Neither h5py
+    nor the stand-in is used. The new parts of micro-reader-formats:
+    - `hdf5::tree` navigates the files: paths, soft and external links, h5py's iteration
+      orders, attribute values and chunk maps. At most 64 files stay open at once.
+    - `hdf5::plan` plans every read for the engine: contiguous and chunked datasets, fill
+      values for chunks never written, channels-last axes as a pixel's samples.
+    - `hdf5::models` tells the layouts apart and builds the Luxendo file, Fiji HDF5 and
+      ilastik models.
+    - `hdf5::imaris` builds Imaris files: cropped to `ImageSize`, multi-file sets with
+      missing parts, the extent, time points and channels, and the refusal of HDF5 files of
+      no known layout.
+    - `hdf5::luxendo` builds Luxendo experiments: link files, identity from the JSON or the
+      names, and each file checked against its place when first read.
+  - **A filter the engine does not decode** (Blosc, szip, bitshuffle and others) is refused
+    by name, pointing to hdf5plugin, as on the h5py route.
+  - **Checked:** all 121 HDF5 sample files with resolutions "base" and "all" give 242
+    comparisons, all identical: backend, format, images, names, metadata, warnings, pixels,
+    and the refusals' messages (`tools/hdf5_model_parity.py`). The HDF5 test files pass on
+    this route (367 tests).
+  - **BigDataViewer on the model too:** the `bdv` backend opens datasets on the Rust model
+    on this route (`hdf5::bigdataviewer`, on top of the XML of `bdv`). Rust builds the
+    images (setups grouped by tile, angle and illumination, channels stacked, stored levels,
+    `dataType` and the original format's int16), the placements (positions in `global`,
+    edges into `global` and `global-registered`), the mosaics of `tiles="mosaic"` and the
+    summary's mosaic hint. Placements are worked out when first asked for, so a malformed
+    registration is refused then, as before. Python only draws a mosaic from its tile
+    images, as every mosaic is drawn.
+    - **Checked:** all 28 BigDataViewer sample files (the XMLs and the HDF5 files beside
+      them), with tiles
+      "separate" and "mosaic" and resolutions "base" and "all", give 112 comparisons, all
+      identical: images, names, metadata, members, coordinate systems and transformations,
+      the summary, warnings, pixels and refusals (`tools/bdv_model_parity.py`).
+  - **The rules in Rust too** (`hdf5::rules`): which layout an HDF5 file has (`_hdf5.kind`,
+    cached per file as before), the sniffs of the `bdv`, `ilastik`, `hdf5` and `ims`
+    backends, and the Imaris and Luxendo owner rules and name tests (`ims.owner`,
+    `ims.may_own`, `luxendo.owner`, `luxendo.may_own`, `luxendo.sniff_folder`). On this
+    route nothing about HDF5 runs on h5py any more.
+    - **Checked:** every file and folder of the sample collection (97,949 files, 26,234
+      folders) gives the same answer on both routes for every rule, warnings included, with
+      answers of yes for every rule among them (`tools/hdf5_rules_parity.py`). With h5py
+      blocked from importing, all 139 HDF5 and BigDataViewer sample files open, read,
+      give their metadata and edges and group as before; the 22 refused are refused for
+      what they hold, as on the Python route.
+  - **Left:** h5py as a test-only dependency, and making this route the default once
+    the speed against h5py is measured.
+  - **Not yet the default:** the read benchmarks ran beside a learning run that kept every
+    CPU busy, so the speed against h5py is not measured yet.
+- **micro-reader-core: the OIR port's first stage** (Workplan RP4). Rust reads an OIR file's
+  block index as `micro_reader_core.oir_scan`, and finds its continuation files with
+  `oir_continuations`.
+  - **What it gives:** each plane's pixel blocks by their UID, the frame properties, the
+    lsmimage XML and the channels' lookup-table colours.
+  - **Checked against the Python reader** on all 72 OIR sample files and their continuation
+    files: all identical, in 1.3 s against 8.8 s. OIR is still read by the Python backend.
+  - **ETS:** the tile files of cellSens VSI, read as `micro_reader_core.ets_file` (header,
+    background, pyramid, every tile's offset and size). All 24 sample ETS files are
+    identical to the Python reader.
+- **micro-reader-codecs:** JPEG 2000 frames whose three components are Y, Cb and Cr without a
+  colour transform the codestream would name are converted to RGB on request (the engine's
+  "ycbcr" colour for `jpeg2k`), as Aperio's subsampled YCbCr already was.
+
+### Changed
+
+- **Every format is read in Rust by default** (Workplan MR48, 2026-12-02). TIFF (and
+  through it OME-TIFF, the slides, MetaMorph and Micro-Manager, the plates' planes), the
+  HDF5 family (Imaris, ilastik, Luxendo, Fiji HDF5, BigDataViewer), OIR, OIF / OIB, VSI,
+  MRC, DV, KLB, ICS, JPEG / PNG / BMP, NDPIS, the OME companion and the plates (Harmony,
+  Columbus, CV7000, InCell, MetaXpress, ScanR, Cellomics, JDCE, Flex) join ND2, Leica and
+  CZI. The speed session on the EMBL cluster (354 files, 26 families) found every family's
+  reads at or below the Python route's time, pixels identical on every file, nothing left
+  open after close.
+  - `MICRO_READER_ROUTE=python` reads every format on the Python route, and
+    `MICRO_READER_<FORMAT>=python` (`TIFF`, `HDF5`, `OIR`, ... : `micro_reader._routes.FORMATS`)
+    one format, which wins over `MICRO_READER_ROUTE`; for a few minor releases (MR47). Please
+    report a file that reads differently, or slower, on the Rust route.
+  - Without native code (`MICRO_READER_NO_NATIVE=1`) or with the read engine off
+    (`MICRO_READER_ENGINE=0`) a switch that is not set means the Python route.
+  - Every switch is now read through `_routes`, which `DEFAULTS` decides; CI runs the
+    tests on both routes.
+
+### Fixed
+
+- **Leica XLEF / XLCF files written on Windows open on Linux and macOS.** Their references
+  to parts (`..%5Cseries001.lof`, URL-quoted backslashes, often in another letter case than
+  the file) were looked up level by level, and `..` was looked up as a name, so they were not
+  found on a case-sensitive file system. `..` and `.` are now steps, on both routes.
+- **A plate plane that is not a TIFF is refused naming it** on the Rust route too, as the
+  Python route does (`'<file>': not a TIFF file: header=b'...'`); before, the Rust route
+  said only "not a TIFF file: not a TIFF file".
+- **MedScan Trestle slides are placed right.** Their tiles overlap their neighbours (by the
+  `OverlapsXY` of the image description), and tifffile, which reports them as if they
+  touched, gave a torn image of the wrong size (CMU-1: 46592 x 33792 instead of 40000 x
+  27712, no pixel as OpenSlide's). A new backend, `trestle`, reads them in Rust: each level's
+  tiles advance by the tile size less the overlap, later tiles on top, and the level's size
+  has the overlaps taken off, as OpenSlide reads them. On OpenSlide's CMU-1 every level
+  compared is identical pixel for pixel, as are the level sizes, the pixel size
+  (XResolution, which Trestle writes as µm per pixel) and the macro image (`<name>.Full`).
+  Where no tile lies, the slide's `Background Color`.
+- **The decode pool follows the CPUs the process may use.** Its default size was
+  `os.cpu_count()`, the whole machine's. A Slurm job of 16 CPUs on a 256-CPU cluster node
+  decoded with 256 threads, and its reads were up to 7 times slower. The default is now the
+  process's CPUs: `os.process_cpu_count()` on Python 3.13, the affinity mask on Linux, else
+  `os.cpu_count()` (`_pool.usable_cpus()`). `MICRO_READER_DECODE_THREADS` and
+  `set_decode_threads()` still set it.
+- **Rust route read speed** (found by the cluster speed session of 2026-12-01):
+  - OIF keeps its plane files open (up to 64, least recently used closed first) instead of
+    opening one per read; `close()` releases them. On NFS this took a read of an OIF
+    series from 3.9 to 1.3 times the Python reader's time.
+  - Leica XLEF / XLIF frames:
+    - TIFF frames are decoded on the decode pool's threads, as on the Python route, not on
+      one thread.
+    - Rows are copied into the output in runs, the bounds checked once per run, instead
+      of value by value. Warm reads of cached frames were 5 to 40 times slower than the
+      Python reader's; they are now level with it.
+    - The first sample of an RGB frame decoded for a one-channel image is taken out in
+      one pass; a 1600 x 1200 frame took 50 ms, from an allocation per pixel.
+  - KLB opens its file once and its decoding threads share the handle (positional reads),
+    instead of opening it again for every block: on NFS that cost 0.3-0.5 ms per block.
+    `close()` releases it.
+  - JPEG / PNG / BMP pictures (`MICRO_READER_RASTER=rust`) are decoded straight into the
+    output array, without a buffer of their own and a copy, and the check for a JPEG cut
+    short only searches the bytes after its last end-of-image marker. A 5.5 MB JPEG read
+    1.38 times the Python reader's time; it is now level.
+  - Big-endian values are swapped as words (`swap_units`, in the formats crate), which the
+    compiler vectorises, instead of byte by byte: in the read engine (big-endian TIFF
+    planes such as Micro-Manager's, 6.2 -> 3.5 ms for an 8 MB plane, the Python reader
+    4.8 ms) and in MRC / ICS, NIfTI, NRRD, ECAT and AmiraMesh.
+- **`micro_reader.open` reads a file's head once.** The part check and the format check
+  read it each before (two opens of the file); now they share one read, and the first
+  256 KB stay at hand for the file's reader while `open` runs (`_parts.head_scope`,
+  `known_head`). The Rust models of MRC, DV and KLB parse their headers (DV's extended
+  header, KLB's block table) from it instead of opening the file again (`MrcModel`,
+  `DvModel`, `KlbModel` take `head` and `size`; `micro_reader_formats::prefix`). On a
+  network file system each stat, open and close asks the server: single-file opens on the
+  Rust route were about 1 ms slower than on the Python route there.
+
+## 0.5.2 (2026-11-30)
+
+Requires micro-reader-codecs `>=0.0.6,<0.1` (was `>=0.0.4`) and the same micro-reader-core
+(`>=0.0.1,<0.1`). Released with micro-reader-codecs 0.0.6 and micro-reader-core 0.0.2.
+
+### Fixed
+
+- micro-reader-codecs 0.0.5 could not be imported on 64-bit ARM Linux (aarch64: ARM servers,
+  Docker and Linux VMs on Apple silicon): `undefined symbol: jpeg_destroy_decompress`.
+  micro-reader then fell back to its reference decoders without saying so, which are slower
+  and, where imagecodecs is not installed, not there for every codec. The codecs' build named
+  libjpeg-turbo before the C shim that calls it, and the GNU linker of that platform resolves
+  static libraries in that order; the other platforms' linkers do not, so their wheels were
+  whole. micro-reader-codecs 0.0.6 links them in the right order, and CI now installs and
+  imports every wheel on its own platform before it can be published. micro-reader-core 0.0.2
+  is the same code as 0.0.1, rebuilt with the codecs it links (its 0.0.1 wheels were whole).
+- An OME companion's image without a `Name` is named after the companion without its whole
+  suffix: `set.companion.ome` gives `set`, not `set.companion`. The same holds for the
+  file's collection root (`File.collection.name`). ome_zarr_pyramid's `file_stem` follows
+  the same rule.
 
 ## 0.5.1 (2026-11-27)
 

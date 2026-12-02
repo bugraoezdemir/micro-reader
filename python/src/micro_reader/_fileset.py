@@ -27,6 +27,7 @@ from collections import OrderedDict
 
 import numpy as np
 
+from . import _routes
 from ._base import Image
 from ._errors import CorruptFileError, MissingImagesWarning, UnsupportedFormatError
 
@@ -46,11 +47,91 @@ class Members:
     each member is one 2-D image. *check(path, file)*: run once per member, the
     first time it is opened; it raises when the member does not belong."""
 
-    def __init__(self, limit: int = None, pages: bool = False, check=None):
+    def __init__(self, limit: int = None, pages: bool = False, check=None, expect=None, rust_set=None):
         self._open: OrderedDict = OrderedDict()   # path -> [micro_reader File, users]
         self._lock = threading.Lock()
         self._limit, self._pages, self._check = limit, bool(pages), check
         self._checked: set = set()
+        #: a companion's core (``check`` is its ``check_member``): what the Rust plane
+        #: set checks every member against
+        self._expect = expect
+        self._set = rust_set                      # the Rust plane set (``rust``): given, or made
+        self._set_off = False
+        #: set file -> [ThreadHandles (the engine's file), reads holding it]
+        self._handles: OrderedDict = OrderedDict()
+
+    # -- the Rust plane set (Workplan MR56 stage 4) -----------------------------------
+
+    def rust(self):
+        """The members in Rust (``micro_reader_core.PlaneSet``: opened, checked and
+        planned there) on the TIFF Rust route with the engine on; None otherwise, or after
+        a member the engine cannot decode sent the set back to the Python path."""
+        if self._set is None and not self._set_off:
+            from . import _codecs
+            from .backends import _tiff_rust
+            if not self._rust_allowed():
+                self._set_off = True
+                return None
+            checks = _checks(self._expect) if self._expect is not None else None
+            self._set = _tiff_rust._core.PlaneSet(self._pages, OPEN_MEMBERS if self._limit is None else self._limit,
+                                                  checks, bool(_codecs.has_libjpeg_turbo()))
+        return self._set
+
+    def _rust_allowed(self) -> bool:
+        """Whether reads may run on a Rust plane set: the TIFF Rust route with the engine on."""
+        from . import _engine
+        from .backends import _tiff_rust
+        return (_routes.rust("TIFF") and _engine.engine() is not None and _tiff_rust.available()
+                and hasattr(_tiff_rust._core, "PlaneSet")
+                and not (self._check is not None and self._expect is None))
+
+    def share(self, rust_set) -> None:
+        """Read on *rust_set*, a format model's plane set (its members already open
+        there), when reads may run in Rust (``rust``)."""
+        if self._set is None and not self._set_off and self._rust_allowed():
+            self._set = rust_set
+
+    def python(self) -> None:
+        """Back to the Python path (a member the engine does not decode yet)."""
+        self._set, self._set_off = None, True
+
+    def hold(self, files) -> list:
+        """Hold the set's *files* (indexes) for a read: their engine files stay open until
+        ``release``. Returns what to release."""
+        from ._io import ThreadHandles
+        files = sorted(set(files))
+        with self._lock:
+            names = None
+            for k in files:
+                entry = self._handles.get(k)
+                if entry is None:
+                    names = names or self._set.files()
+                    entry = self._handles[k] = [ThreadHandles(names[k]), 0]
+                entry[1] += 1
+                self._handles.move_to_end(k)
+        return files
+
+    def release_files(self, files) -> None:
+        """End a read's hold (``hold``); then close the engine's files of members no read
+        holds, past as many as members stay open."""
+        limit = 2 * (OPEN_MEMBERS if self._limit is None else self._limit)
+        with self._lock:
+            for k in files:
+                entry = self._handles.get(k)
+                if entry is not None:
+                    entry[1] -= 1
+            for k in list(self._handles):
+                if len(self._handles) <= limit:
+                    break
+                entry = self._handles[k]
+                if entry[1] == 0:
+                    del self._handles[k]
+                    entry[0].close()
+
+    def _engine_numbers(self, eng, files) -> dict:
+        """{set file: the engine's number} of *files* (held: ``hold``)."""
+        with self._lock:
+            return {k: self._handles[k][0].engine_file(eng) for k in files}
 
     def acquire(self, path: str):
         from .backends import tiff
@@ -94,6 +175,9 @@ class Members:
     def plane_info(self, path: str, shape=None) -> tuple:
         """(dtype, read_unit) of the 2-D image in member *path*; checks its
         shape against *shape* (y, x) when given."""
+        found = self._rust_info(path, None, 1, shape)
+        if found is not None:
+            return found
         entry = self.acquire(path)
         try:
             image = entry[0].images[0]
@@ -109,6 +193,9 @@ class Members:
         """(dtype, read_unit (y, x), shape (y, x)) of page *ifd* of member
         *path* (opened as pages); a page that is not one 2-D plane of
         *samples* samples raises."""
+        found = self._rust_info(path, ifd, samples, None)
+        if found is not None:
+            return found
         entry = self.acquire(path)
         try:
             image, _k = _page(entry[0], ifd, path, samples)
@@ -117,11 +204,59 @@ class Members:
         finally:
             self.release(entry)
 
+    def _rust_info(self, path, ifd, samples, shape):
+        """``page_info`` / ``plane_info`` from the Rust plane set, or None (Python path)."""
+        rs = self.rust()
+        if rs is None:
+            return None
+        try:
+            dtype, unit, yx = rs.info(path, None if ifd is None else int(ifd), samples,
+                                      None if shape is None else tuple(shape))
+        except ValueError as exc:
+            if OLDER in str(exc):
+                self.python()
+                return None
+            raise _set_error(exc) from None
+        return np.dtype(dtype), (tuple(unit) if unit is not None else None), tuple(yx)
+
     def close(self) -> None:
         with self._lock:
             for member, _users in self._open.values():
                 member.close()
             self._open.clear()
+            for h, _users in self._handles.values():
+                h.close()
+            self._handles.clear()
+
+
+#: a Rust plane set's answer when a member goes to the older route
+OLDER = "[older route]"
+#: a Rust plane set's companion check that fails on the UUIDs (companion.NotInItsSet)
+NOT_IN_ITS_SET = "[not in its set] "
+
+
+def _checks(core) -> dict:
+    """A companion core's expectations per member, for the Rust plane set:
+    {path: (listed UUID, companion UUID, companion path, [(IFD, rows, columns, dtype or
+    None, samples)])} (``Core.check_member``)."""
+    out = {}
+    for path, pages in core.member_pages.items():
+        out[path] = (core.member_uuid.get(path), core.uuid, core.path,
+                     [(int(ifd), int(s.sizes["y"]), int(s.sizes["x"]),
+                       None if s.dtype is None else str(np.dtype(s.dtype)), int(s.samples))
+                      for s, _plane, ifd in pages])
+    return out
+
+
+def _set_error(exc: Exception) -> Exception:
+    """The exception of a Rust plane set's refusal, as the Python path raises it."""
+    from .backends import _rust_error
+    text = str(exc)
+    if NOT_IN_ITS_SET in text:
+        from .backends.companion import NotInItsSet
+        start = text.index(NOT_IN_ITS_SET) + len(NOT_IN_ITS_SET)
+        return NotInItsSet(text[start:])
+    return _rust_error.error(exc)
 
 
 def _page(member, ifd: int, path: str, samples: int = 1):
@@ -178,6 +313,92 @@ class PlaneImage(Image):
         self._readable = readable
         self._samples = samples
         self._closed = False
+        self._set_image = None                  # its number in the Rust plane set
+
+    def _rust_set(self):
+        """The members' Rust plane set with this image added, or None (Python path)."""
+        rs = self._members.rust()
+        if rs is None or not self._readable:
+            return None
+        if self._set_image is None:
+            planes = [(key,) + ((m[0], int(m[1])) if isinstance(m, tuple) else (m, None))
+                      for key, m in self._planes.items()]
+            self._set_image = rs.add_image(planes, int(self.shape[3]), int(self.shape[4]), str(self.dtype),
+                                           self._samples, self.name)
+        return rs
+
+    def _rust_plan(self, rs, block, out):
+        """The Rust plane set's plan of *block* into *out*: (rows with the set's file
+        numbers, tables, out, codecs); the planes without a file filled with zeros and those
+        missing segments with their member's no-data value first."""
+        from .backends import tiff
+        from .backends._tiff_model import codec_spec
+        data, n, codecs, tables, zero, nodata = rs.plan(
+            self._set_image, [(s.start, s.stop) for s in block], list(out.strides), tiff.RAW_TASK_BYTES)
+        lead = out.shape[:3]
+        for p in zero:
+            out[np.unravel_index(p, lead)] = 0
+        for p, value in nodata:
+            out[np.unravel_index(p, lead)] = value
+        from . import _engine
+        rows = np.frombuffer(data, dtype=np.int64).reshape(n, _engine.NCOL).copy()
+        if n:
+            rows[:, 13] += out.__array_interface__["data"][0]
+        return rows, tables, out, [codec_spec(c) for c in codecs]
+
+    def _rust_read(self, block):
+        """``_read_block`` on the Rust plane set; None when it sent the set back to the
+        Python path."""
+        from . import _engine
+        rs = self._rust_set()
+        if rs is None:
+            return None
+        out = np.empty(tuple(s.stop - s.start for s in block), dtype=self.dtype)
+        try:
+            plan = self._rust_plan(rs, block, out)
+        except ValueError as exc:
+            if OLDER in str(exc):
+                self._members.python()
+                return None
+            raise _set_error(exc) from None
+        held = self._members.hold(plan[0][:, 0].tolist())
+        try:
+            return out, _engine.run_plans([(self, plan)], out)
+        finally:
+            self._members.release_files(held)
+
+    def _engine_split(self, batch, rows, tables, out, specs) -> tuple:
+        """The plan's rows into a batch of the engine's: its file numbers, codecs and
+        tables as the batch numbers them."""
+        if len(rows):
+            numbers = self._members._engine_numbers(batch.engine, set(rows[:, 0].tolist()))
+            codecs = [batch._codec(s) for s in specs]
+            at = [batch._table(t) for t in tables]
+            plane = int(self.shape[3]) * int(self.shape[4]) * self._samples * self.dtype.itemsize
+            batch.max_segment = max(batch.max_segment, plane)
+            for row in rows.tolist():
+                row[0] = numbers[row[0]]
+                row[3] = codecs[row[3]]
+                if row[4] >= 0:
+                    row[4] = at[row[4]]
+                batch.rows.append(tuple(row))
+                batch.owners.append(batch.owner)
+        return np.empty((0, 0), np.int64), [], out, specs
+
+    def _tasks(self, rows, tables, out, specs):
+        """The plan as one task (run_plans gives a read of one uncompressed piece here)."""
+        if not len(rows):
+            return iter(())
+        return iter([lambda: self._run_rows(rows, tables, out, specs)])
+
+    def _run_rows(self, rows, tables, out, specs) -> int:
+        from . import _engine, _memory, _pool
+        eng = _engine.engine()
+        rows = rows.copy()
+        numbers = self._members._engine_numbers(eng, set(rows[:, 0].tolist()))
+        rows[:, 0] = [numbers[k] for k in rows[:, 0].tolist()]
+        with _memory.reserve(min(_memory.memory_limit(), 4 << 20), "file set rows read by the engine"):
+            return eng.read(rows, specs, list(tables), out, _pool.decode_threads())
 
     def _read_block(self, block):
         if self._closed:
@@ -188,6 +409,9 @@ class PlaneImage(Image):
             raise UnsupportedFormatError(
                 f"{self.name!r} is ragged and its parts do not share a z grid: read its "
                 f"parts (image.parts)")
+        found = self._rust_read(block)
+        if found is not None:
+            return found
         (t0, t1), (c0, c1), (z0, z1) = ((s.start, s.stop) for s in block[:3])
         ys, xs = block[3], block[4]
         extra = tuple(block[5:])                # the samples, for pages of several
@@ -219,8 +443,21 @@ class PlaneImage(Image):
         return out, read
 
     def _plan_into(self, block, out, stack):
-        if self._closed or not self._readable or not self._members._pages:
+        if self._closed or not self._readable:
             return None                     # read_many reads it with _read_block
+        rs = self._rust_set()
+        if rs is not None:
+            try:
+                plan = self._rust_plan(rs, block, out)
+                held = self._members.hold(plan[0][:, 0].tolist())
+                stack.callback(self._members.release_files, held)
+                return [(self, plan)]
+            except ValueError as exc:
+                if OLDER not in str(exc):
+                    raise _set_error(exc) from None
+                self._members.python()
+        if not self._members._pages:
+            return None
         entries: list = []
         stack.callback(self._release, entries)
         (t0, t1), (c0, c1), (z0, z1) = ((s.start, s.stop) for s in block[:3])
@@ -302,6 +539,16 @@ class PlaneImage(Image):
             yield lambda path=path, ifd=ifd: self._check_one(path, ifd)
 
     def _check_one(self, path: str, ifd):
+        rs = self._rust_set()
+        if rs is not None:
+            try:
+                found = rs.check(self._set_image, path, None if ifd is None else int(ifd))
+            except ValueError as exc:
+                if OLDER not in str(exc):
+                    raise _set_error(exc) from None
+                self._members.python()
+            else:
+                return 1 if found is None else found
         entry = self._members.acquire(path)
         try:
             if ifd is None:

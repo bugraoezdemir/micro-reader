@@ -211,7 +211,7 @@ fn no_preamble_no_meta_implicit() {
 #[test]
 fn not_dicom() {
     let e = parse_bytes(b"\x89PNG\r\n\x1a\n0000000000".to_vec(), &Options::default()).unwrap_err();
-    assert_eq!(e.kind, ErrorKind::NotDicom);
+    assert_eq!(e.kind, ErrorKind::NOT_DICOM);
 }
 
 #[test]

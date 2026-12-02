@@ -58,11 +58,14 @@ import re
 import warnings
 from typing import Optional
 
-from .. import _parts
+import numpy as np
+
+from .. import _parts, _routes
 from .._base import File
 from .._errors import CompositeWarning, CorruptFileError, MicroReaderError, MissingImagesWarning
 from .._fileset import Members, PlaneImage, keep_fields
-from .._metadata import Channel, Metadata, color_hex, quantity, without_placeholder_white
+from .._metadata import Channel, Metadata, Quantity, color_hex, quantity, without_placeholder_white
+from . import _rules
 
 NAME = "micromanager"
 #: the index file of a set: a folder holding it opens it (docs/COMPOSITE.md)
@@ -86,11 +89,13 @@ _SAME = ("Prefix", "ChNames", "Frames", "Channels", "Slices", "Positions", "Comp
 
 # -- metadata.txt -----------------------------------------------------------------
 
+@_rules.rule
 def may_index(name: str) -> bool:
     """``group_files``' cheap test (reads nothing)."""
     return name.lower() == METADATA
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return (os.path.basename(path).lower() == METADATA and _SUMMARY.match(
         head.lstrip(b"\xef\xbb\xbf").decode("latin-1")) is not None)
@@ -289,6 +294,7 @@ def _plane_name(name: str) -> bool:
     return NAME_20.fullmatch(name) is not None or NAME_14.fullmatch(name) is not None
 
 
+@_rules.rule
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test (reads nothing but the folder listing
     *folders* caches)."""
@@ -303,6 +309,10 @@ def owner(path: str, head):
     the rule next to a Micro-Manager ``metadata.txt``, another position's
     ``metadata.txt``, ``display_and_comments.txt``, a position folder or the
     acquisition folder -> the main ``metadata.txt``."""
+    from . import _rust_owner
+    part = _rust_owner.owner("micromanager", "MICRO_READER_MICROMANAGER", path, head)   # the Rust rule, on the Rust route
+    if part is not _rust_owner.PYTHON:
+        return part
     from . import tiff
     if head is None:                                     # a folder
         if not os.path.isdir(path):
@@ -540,6 +550,53 @@ def _number(value) -> Optional[float]:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+#: a model's warning kinds
+_KINDS = {"composite": CompositeWarning, "missing": MissingImagesWarning, "user": UserWarning}
+
+
+def _model(path: str):
+    """The acquisition on the Rust model (Workplan MR56: images, metadata and the planes'
+    plane set made in Rust; ``MICRO_READER_MICROMANAGER=rust``), or None: the Python
+    route, or a plane the Rust TIFF model sends to the older route."""
+    if not _routes.rust("MICROMANAGER"):
+        return None
+    try:
+        import micro_reader_core as core
+    except ImportError:
+        return None
+    if not hasattr(core, "MicromanagerFiles"):
+        return None
+    from .. import _codecs
+    from .._fileset import OLDER
+    try:
+        return core.MicromanagerFiles(path, bool(_codecs.has_libjpeg_turbo()))
+    except ValueError as exc:
+        if OLDER in str(exc):
+            return None
+        from . import _rust_error
+        raise _rust_error.error(exc) from None
+
+
+class _MMModelImage(_MMImage):
+    """An image of the Rust model: its metadata made there (``MmFiles::metadata``)."""
+
+    def __init__(self, *args, model_k: int, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._model_k = model_k
+
+    def _read_metadata(self):
+        try:
+            found = self._owner._model.metadata(self._model_k)
+        except ValueError as exc:
+            from . import _rust_error
+            raise _rust_error.error(exc) from None
+        for kind, text in found["warnings"]:
+            warnings.warn(_KINDS.get(kind, UserWarning)(text), stacklevel=4)
+        return Metadata(pixel_sizes={a: Quantity(v, u) for a, v, u in found["pixel_sizes"]},
+                        stage_position={a: Quantity(v, u) for a, v, u in found["stage_position"]},
+                        channels=tuple(Channel(name=n, color=c) for n, c in found["channels"]))
+
+
 class _MMFile(File):
     backend = NAME
     format = "micromanager-files"   # image-per-file; MMStack stacks are the TIFF backend's "micromanager"
@@ -555,6 +612,10 @@ class _MMFile(File):
         super().__init__(path, images)
 
     def _images(self, path: str) -> list:
+        model = _model(path)
+        if model is not None:
+            return self._model_images(model)
+        # the Python route (the reference)
         data = read_metadata(path)
         self._summary = summary = data["Summary"]
         listed = positions(path, summary)
@@ -604,6 +665,33 @@ class _MMFile(File):
             images[-1]._label = label
         return images
 
+    def _model_images(self, model) -> list:
+        """The images of the Rust model (``_model``): Python only wraps them."""
+        self._model = model
+        info = model.info()
+        self._summary = info["summary"]
+        listed = [(label, md) for label, md in info["positions"]]
+        self._acquisition = os.path.dirname(os.path.dirname(os.path.abspath(self.path)))
+        self._position_files = [p for _label, p in listed if p is not None]
+        self._side = set(info["side_files"])
+        for kind, text in info["warnings"]:
+            warnings.warn(_KINDS[kind](text), stacklevel=4)
+        nt, nc, nz = (int(n) for n in info["sizes"])
+        self._nc = nc
+        self._members.share(model.plane_set())
+        dtype, shape_yx = np.dtype(info["dtype"]), tuple(info["shape_yx"])
+        unit = tuple(info["read_unit"]) if info["read_unit"] is not None else None
+        images = []
+        for k, e in enumerate(model.images()):
+            planes = {tuple(key): (p, 0) for key, (p, _page) in e["planes"].items()}
+            images.append(_MMModelImage(self._members, len(images), planes, (nt, nc, nz) + shape_yx, dtype,
+                                        e["name"], unit, {"series": e["series"]}, owner=self, meta={},
+                                        model_k=k))
+            # _naming: the acquisition's name for one position, the position's label for several
+            images[-1]._own_name = e["own_name"]
+            images[-1]._label = e["label"]
+        return images
+
     def _time_step(self) -> Optional[float]:
         """ms: ``Interval_ms``, else ``CustomIntervals_ms`` when its intervals
         after the first are all one value; 0 is unknown."""
@@ -631,6 +719,8 @@ class _MMFile(File):
     def _side_files(self) -> set:
         """The other positions' ``metadata.txt`` and ``display_and_comments.txt``:
         parts of the acquisition for ``group_files``."""
+        if getattr(self, "_model", None) is not None:
+            return set(self._side)
         out = {p for p in self._position_files if p != self.path}
         display = _parts.find(self._acquisition, DISPLAY)
         if display is not None:

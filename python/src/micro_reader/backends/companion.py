@@ -62,6 +62,7 @@ from dataclasses import replace
 
 import numpy as np
 
+from .. import _routes
 from .. import _parts
 from .._base import File
 from .._errors import CompanionWarning, CorruptFileError, UnsupportedFormatError
@@ -72,6 +73,7 @@ from .._spatial import CoordinateSystem
 from .tiff import PLAIN_PAGES
 from ._tiff_metadata import (OME_DEFAULT_LENGTH, STAGE, _children, _local, ome_annotations,
                              ome_image_metadata, ome_plane_position, tiff_metadata)
+from . import _rules
 
 NAME = "companion"
 #: takes plates=True: a companion that describes a plate reads as one
@@ -93,11 +95,13 @@ OME_TYPES = {"int8": "i1", "int16": "i2", "int32": "i4", "uint8": "u1", "uint16"
              "double-complex": "c16", "bit": "?"}
 
 
+@_rules.rule
 def may_index(name: str) -> bool:
     """``group_files``' cheap test (reads nothing): an OME companion file (``.companion.ome``)."""
     return name.lower().endswith(('.ome', '.ome.xml'))
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     name = path.lower()
     return name.endswith((".companion.ome", ".ome", ".ome.xml")) and b"<OME" in head
@@ -132,7 +136,7 @@ class _Series:
             if self._meta is None:
                 meta = ome_image_metadata(self.element, dict(self.sizes), self.sizes["c"],
                                           {"series": self.number},
-                                          lambda: ome_annotations(core.root))
+                                          lambda: self.annotations(core))
                 meta = meta or Metadata.unknown(self.sizes["c"])
                 if "z" not in meta.pixel_sizes and self.sizes["z"] > 1:
                     step = _position_z_step(self)
@@ -154,6 +158,14 @@ class _Series:
                                    int(e.get("TheZ", 0))): e
                                   for e in _children(pixels, "Plane")}
             return self._plane_at.get(tuple(plane))
+
+    def annotations(self, core: "Core") -> dict:
+        """{ID: [ModuloAlong attributes]} of the companion's XMLAnnotation elements."""
+        return ome_annotations(core.root)
+
+    def plane_elements(self) -> list:
+        """The OME ``Plane`` elements of its Pixels (anything with ``get``)."""
+        return _children(_children(self.element, "Pixels")[0], "Plane")
 
     def flat(self, t: int, c: int, z: int) -> int:
         at, i, step = {"t": t, "c": c, "z": z}, 0, 1
@@ -495,6 +507,16 @@ def _own_uuids(member) -> tuple:
     return root.get("UUID"), (stub.get("UUID") if stub is not None else None)
 
 
+def _core_class():
+    """``Core``, or the Rust route's ``RustCore`` with ``MICRO_READER_COMPANION=rust``
+    (the default since the speed session, decision MR-16)."""
+    if _routes.rust("COMPANION"):
+        from . import _companion_rust
+        if _companion_rust.available():
+            return _companion_rust.RustCore
+    return Core
+
+
 _cores: "OrderedDict[tuple, Core]" = OrderedDict()
 _cores_lock = threading.Lock()
 
@@ -508,13 +530,14 @@ def load(path: str, own_planes: bool = False) -> Core:
         stat = os.stat(path)
     except OSError as exc:
         raise CorruptFileError(f"{path!r}: {exc}") from None
-    key = (os.path.normcase(path), stat.st_mtime_ns, stat.st_size, own_planes)
+    key = (os.path.normcase(path), stat.st_mtime_ns, stat.st_size, own_planes,
+           _routes.route("COMPANION"))
     with _cores_lock:
         core = _cores.get(key)
         if core is not None:
             _cores.move_to_end(key)
             return core
-    core = Core(path, own_planes)
+    core = _core_class()(path, own_planes)
     with _cores_lock:
         _cores[key] = core
         while len(_cores) > CORE_CACHE:
@@ -531,6 +554,132 @@ _MEMBER_SIZES: dict = {}
 class NotInItsSet(CorruptFileError):
     """A file's UUID is not the one its set lists: CQ1's MIP index and its files.  As a
     plate such a set cannot be read; by its series it can."""
+
+
+# -- the Rust route (Workplan MR56 stage 4) --------------------------------------
+
+def _rust_companion():
+    """``micro_reader_core.CompanionFiles`` on the TIFF Rust route with the engine on (the
+    companion's images, metadata and member views made in Rust); None otherwise."""
+    if not _routes.rust("TIFF"):
+        return None
+    from .. import _engine
+    from . import _tiff_rust
+    if _engine.engine() is None or not _tiff_rust.available():
+        return None
+    return getattr(_tiff_rust._core, "CompanionFiles", None)
+
+
+class _OlderRoute(Exception):
+    """A member the read engine does not decode yet: the Python path reads the set."""
+
+
+#: companions whose encoding fallback was told (by path, time and size): parsed again per
+#: open on the Rust route, told once, as the Python route tells it when it parses
+_TOLD: set = set()
+
+
+def _rust_fallback(cf, source: str, stacklevel: int = 5) -> None:
+    """The CompanionWarning of a companion read in another encoding than it declares,
+    once per file (as it is changed)."""
+    if cf.fallback is None:
+        return
+    try:
+        st = os.stat(source)
+        key = (os.path.normcase(os.path.abspath(source)), st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = (source,)
+    if key in _TOLD:
+        return
+    _TOLD.add(key)
+    declared, where, used = cf.fallback
+    warnings.warn(CompanionWarning(
+        f"{source!r}: its XML declares {declared!r} but its bytes are not ({where}); read "
+        f"as {used!r}"), stacklevel=stacklevel)
+
+
+def _turbo() -> bool:
+    from .. import _codecs
+    return bool(_codecs.has_libjpeg_turbo())
+
+
+def _rust_call(call, *args, **kwargs):
+    """*call* on the Rust companion, its refusals as the Python path raises them."""
+    from .._fileset import OLDER, _set_error
+    try:
+        return call(*args, **kwargs)
+    except ValueError as exc:
+        if OLDER in str(exc):
+            raise _OlderRoute() from None
+        raise _set_error(exc) from None
+
+
+def _rust_warn(found, stacklevel: int = 4) -> None:
+    from .._errors import MissingImagesWarning, PlateLayoutWarning
+    kinds = {"missing": MissingImagesWarning, "layout": PlateLayoutWarning, "companion": CompanionWarning}
+    for kind, text in found:
+        warnings.warn(kinds.get(kind, UserWarning)(text), stacklevel=stacklevel)
+
+
+def _rust_metadata(found):
+    """The Rust companion's metadata (a dict) as micro-reader's, its warnings given."""
+    from .._metadata import Channel, Quantity
+    _rust_warn(found["warnings"], stacklevel=5)
+
+    def q(pair):
+        return None if pair is None else Quantity(pair[0], pair[1])
+    return Metadata(
+        pixel_sizes={a: Quantity(v, u) for a, v, u in found["pixel_sizes"]},
+        position={a: Quantity(v, u) for a, v, u in found["position"]},
+        coordinate_system=STAGE if found["system"] else None,
+        channels=tuple(Channel(name=n, color=c, emission_wavelength=q(em), excitation_wavelength=q(ex))
+                       for n, c, em, ex in found["channels"]),
+        index_values={n: Quantity(v, u) for n, v, u in found["index_values"]})
+
+
+class _RustCompanionImage(PlaneImage):
+    """One image of the Rust companion: its planes read through the companion's plane
+    set, its metadata from the companion (a member's block: from *start*)."""
+
+    def __init__(self, *args, companion, number: int, start=(0, 0, 0), member: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._companion, self._number, self._start, self._member = companion, number, tuple(start), member
+
+    def _read_metadata(self):
+        planes = None if self._member else [(p, int(ifd)) for p, ifd in self._planes.values()]
+        found = _rust_call(self._companion.metadata, self._number, self._start,
+                           int(self.shape[1]) if self._member else None, planes)
+        return _rust_metadata(found)
+
+
+def _rust_images(cf, found, members, member: bool = False) -> list:
+    images = []
+    for e in found["images"]:
+        planes = {tuple(k): (p, ifd) for k, p, ifd in e["planes"]}
+        image = _RustCompanionImage(members, len(images), planes, tuple(e["shape"]), np.dtype(e["dtype"]), e["name"],
+                                    None if e["unit"] is None else tuple(e["unit"]), dict(e["index"]),
+                                    companion=cf, number=e["series"], start=e["start"], member=member,
+                                    samples=e["samples"])
+        if not member:
+            image._own_name = e["own_name"]
+        images.append(image.as_axes(squeeze=e["drop"]) if member and e["drop"] else image)
+    return images
+
+
+def _rust_plates(found) -> list:
+    return [Plate(name=p["name"], row_names=tuple(p["row_names"]), column_names=tuple(p["column_names"]),
+                  wells=tuple(Well(r, c, label) for r, c, label in p["wells"]),
+                  acquisitions=tuple(Acquisition(k, name) for k, name in p["acquisitions"]))
+            for p in found["plates"]]
+
+
+def _rust_member_file(path: str, tif, cf, key: str, where: str):
+    """``_member_file`` on the Rust companion *cf*; closes *tif* (the members open in Rust)."""
+    found = _rust_call(cf.member_file, path, key, where)
+    tif.close()
+    _rust_warn(found["warnings"])
+    members = Members(limit=4, pages=True, rust_set=cf.plane_set())
+    return _MemberFile(path, _rust_images(cf, found, members, member=True), members, where)
 
 
 # -- the images ----------------------------------------------------------------
@@ -563,7 +712,9 @@ class _CompanionImage(PlaneImage):
             try:
                 image = member.images[0]
                 n = image.shape[image.axes.index("c")] if "c" in image.axes else 1
-                own = tiff_metadata(image, n, {}, resolution_tags=False)
+                read = getattr(image, "_model_metadata", None)      # the Rust TIFF model's image
+                own = (read(resolution_tags=False) if read is not None
+                       else tiff_metadata(image, n, {}, resolution_tags=False))
             finally:
                 member.close()
             found = ({} if own is None else
@@ -626,10 +777,9 @@ def _delta_t_step(s: _Series):
 def _position_z_step(s: _Series):
     """The z step from the planes' PositionZ at the first t and c, when they
     step evenly; None otherwise."""
-    pixels = _children(s.element, "Pixels")[0]
     at = {}
     unit = None
-    for plane in _children(pixels, "Plane"):
+    for plane in s.plane_elements():
         if int(plane.get("TheT", 0)) or int(plane.get("TheC", 0)):
             continue
         try:
@@ -661,6 +811,13 @@ class _CompanionFile(File):
         *path*); *plan*: the plates as ``Core.plates`` gives them, from a backend
         that knows them from elsewhere (ScanR: backends/scanr.py); *own_planes*: an
         OME-TIFF whose TiffData without a file name are its own planes (``Core``)."""
+        cls = _rust_companion()
+        if cls is not None:
+            try:
+                self._rust_init(cls, path, plates, companion, plan, own_planes)
+                return
+            except _OlderRoute:
+                pass                            # a member the engine does not decode yet
         core = load(companion or path, own_planes)
         if core.moved:
             written, used = core.moved[0]
@@ -668,7 +825,7 @@ class _CompanionFile(File):
                 f"{path!r}: {len(core.moved)} member paths are absolute and do not exist; read "
                 f"from the companion's folder instead (e.g. {written!r} -> {used!r})"),
                 stacklevel=3)
-        self._members = Members(limit=OPEN_MEMBERS, pages=True, check=core.check_member)
+        self._members = Members(limit=OPEN_MEMBERS, pages=True, check=core.check_member, expect=core)
         images = []
         try:
             held, tally = [], {}                # (series, its planes) with files
@@ -704,6 +861,15 @@ class _CompanionFile(File):
             self._members.close()
             raise
         super().__init__(path, images, plates=found)
+
+    def _rust_init(self, cls, path, plates, companion, plan, own_planes) -> None:
+        source = os.path.abspath(companion or path)
+        cf = _rust_call(cls, source, own_planes, OPEN_MEMBERS, True, _turbo())
+        _rust_fallback(cf, source)
+        found = _rust_call(cf.file, path, plates, plan)
+        _rust_warn(found["warnings"])
+        self._members = Members(limit=OPEN_MEMBERS, pages=True, rust_set=cf.plane_set())
+        File.__init__(self, path, _rust_images(cf, found, self._members), plates=_rust_plates(found))
 
     def close(self) -> None:
         super().close()
@@ -854,6 +1020,20 @@ def _follow(path: str, tif):
     return where, core, key
 
 
+def _rust_follow(path: str, tif):
+    """``_follow`` on the Rust route: None (not a stub), (False, why, written) or (True,
+    where, CompanionFiles, key); False when the Python path follows it."""
+    if _rust_companion() is None or type(tif).__name__ != "RustTiffFile":
+        return False
+    found = tif._model.follow(4, _turbo())
+    if found is None:
+        return None
+    _rust_warn(found[-1], stacklevel=5)
+    if found[0]:
+        _rust_fallback(found[2], found[1], stacklevel=6)
+    return found[:-1]
+
+
 def metadata_file_of(path: str, tif):
     """``open(..., multifile=True)`` (the default) on a member of a set: the
     metadata file its ``BinaryOnly`` stub points to, checked as ``_follow``
@@ -861,6 +1041,16 @@ def metadata_file_of(path: str, tif):
     "multifile chooses between CO-1 and CO-2").  None when the file is not a
     stub.  A metadata file that cannot be followed is an error: the set cannot
     be opened, and ``multifile=False`` opens the file alone."""
+    rust = _rust_follow(path, tif)
+    if rust is not False:
+        if rust is None:
+            return None
+        if not rust[0]:
+            why, written = rust[1], rust[2]
+            error = UnsupportedFormatError if why == "does not list it" else CorruptFileError
+            raise error(f"{path!r} keeps its metadata in {written!r}, which {why}: the set it belongs to "
+                        f"cannot be opened. multifile=False opens this file alone.")
+        return rust[1]
     try:
         followed = _follow(path, tif)
     except _NotFollowed as exc:
@@ -884,6 +1074,21 @@ def member_view(path: str, tif):
     CompanionWarning when the metadata file cannot be followed (it opens with
     default pixel sizes). When it returns the images, it has taken over *tif*
     (kept as the member, or closed)."""
+    rust = _rust_follow(path, tif)
+    if rust is not False:
+        if rust is None:
+            return None
+        if not rust[0]:
+            warnings.warn(CompanionWarning(
+                f"{path!r} keeps its metadata in the companion {rust[2]!r}, which {rust[1]}: it "
+                f"opens with default pixel sizes. Open the companion file to read the whole set."),
+                stacklevel=3)
+            return None
+        _ok, where, cf, key = rust
+        try:
+            return _rust_member_file(path, tif, cf, key, where)
+        except _OlderRoute:
+            pass
     try:
         followed = _follow(path, tif)
     except _NotFollowed as exc:
@@ -919,6 +1124,26 @@ def single_file_view(path: str, tif):
     companion's member opens, CO-2).  None when its XML lists no other file
     (it opens as it is).  Its pages must fit the XML and form one block, else
     ``CorruptFileError`` / ``UnsupportedFormatError``."""
+    cls = _rust_companion()
+    if cls is not None and type(tif).__name__ == "RustTiffFile":
+        try:
+            cf = cls(path, False, 4, False, _turbo())
+        except ValueError:
+            return None                               # no usable XML: it opens as it is
+        me = os.path.normcase(os.path.abspath(path))
+        if all(os.path.normcase(p) == me for p in cf.members):
+            return None                               # a single-file OME-TIFF
+        key = cf.key_of(path, None) or (cf.key_of(path, cf.uuid) if cf.uuid else None)
+        if key is None:
+            raise CorruptFileError(f"{path!r}: its OME-XML lists planes in other files but none "
+                                   "in this one")
+        misfit = cf.misfit(key, tif._model.page_shapes())
+        if misfit:
+            raise CorruptFileError(f"{path!r}: its own OME-XML {misfit}")
+        try:
+            return _rust_member_file(path, tif, cf, key, path)
+        except _OlderRoute:
+            pass
     try:
         core = load(path)
     except (CorruptFileError, UnsupportedFormatError):

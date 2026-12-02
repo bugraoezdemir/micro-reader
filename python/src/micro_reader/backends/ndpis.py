@@ -31,10 +31,13 @@ from typing import Optional
 
 import numpy as np
 
+from .. import _routes
 from .. import _parts
 from .._base import File, Image
-from .._errors import CorruptFileError, MissingImagesWarning, UnsupportedFormatError
+from .._errors import CompositeWarning, CorruptFileError, MissingImagesWarning, UnsupportedFormatError
 from .._metadata import Channel, Metadata, quantity
+from . import _rust_error
+from . import _rules
 
 NAME = "ndpis"
 #: group_files: the set file is an index naming its members
@@ -46,10 +49,12 @@ TAG_CHANNEL, TAG_EMISSION = 65434, 65451
 BANDS = ((380.0, 490.0, 2), (490.0, 580.0, 1), (580.0, 780.0, 0))
 
 
+@_rules.rule
 def may_index(name: str) -> bool:
     return name.lower().endswith(".ndpis")
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return head.lstrip(b"\xef\xbb\xbf").startswith(MAGIC)
 
@@ -108,6 +113,33 @@ class _Member:
     @property
     def slide(self) -> Image:
         return self.file.images[0]
+
+
+class _RustMember(_Member):
+    """A member the Rust model read (``micro_reader_core.ndpis_set``): opened through the
+    TIFF backend."""
+
+    def __init__(self, m: dict):                       # noqa: D107 - the model's member
+        self.path, self.name, self.band = m["path"], m["name"], int(m["band"])
+        self.wavelength = None if m["wavelength"] is None else float(m["wavelength"])
+        from . import tiff
+        self.file = tiff.open(self.path)
+
+
+def _rust_members(path: str):
+    """The members on the Rust model (Workplan RP6, decision MR-17; the default since the speed
+    session: ``MICRO_READER_NDPIS=rust``), or None without micro-reader-core."""
+    try:
+        import micro_reader_core as core
+    except ImportError:
+        return None
+    if not hasattr(core, "ndpis_set"):
+        return None
+    try:
+        model = core.ndpis_set(path)
+    except ValueError as exc:
+        raise _rust_error.error(exc) from None
+    return model
 
 
 class _NdpisImage(Image):
@@ -170,20 +202,28 @@ class _NdpisFile(File):
 def open(path: str, tiles: str = "separate", resolutions: str = "base") -> _NdpisFile:  # noqa: A001 - backend protocol
     folder = os.path.dirname(os.path.abspath(path))
     members, missing = [], []
+    model = _rust_members(path) if _routes.rust("NDPIS") else None
     try:
-        for name in read_set(path):
-            found = _parts.find(folder, name)
-            if found is None:
-                members.append(None)
-                missing.append(name)
-            else:
-                members.append(_Member(found))
-        if all(m is None for m in members):
-            raise CorruptFileError(f"{path!r}: none of its NDPI files is there ({missing})")
-        if missing:
-            warnings.warn(MissingImagesWarning(
-                f"{path!r}: {len(missing)} of its {len(members)} NDPI files are missing "
-                f"({missing}): their channels read as zeros"), stacklevel=4)
+        if model is not None:
+            kinds = {"composite": CompositeWarning, "missing": MissingImagesWarning}
+            for m in model["members"]:
+                members.append(None if m is None else _RustMember(m))
+            for kind, text in model["warnings"]:
+                warnings.warn(kinds[kind](text), stacklevel=4)
+        else:
+            for name in read_set(path):
+                found = _parts.find(folder, name)
+                if found is None:
+                    members.append(None)
+                    missing.append(name)
+                else:
+                    members.append(_Member(found))
+            if all(m is None for m in members):
+                raise CorruptFileError(f"{path!r}: none of its NDPI files is there ({missing})")
+            if missing:
+                warnings.warn(MissingImagesWarning(
+                    f"{path!r}: {len(missing)} of its {len(members)} NDPI files are missing "
+                    f"({missing}): their channels read as zeros"), stacklevel=4)
         first = next(m for m in members if m is not None)
         stem = os.path.splitext(os.path.basename(path))[0]
         n_levels = len(first.slide.resolutions)

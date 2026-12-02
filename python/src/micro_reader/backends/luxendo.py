@@ -62,6 +62,7 @@ from .._errors import CompositeWarning, CorruptFileError, MissingImagesWarning, 
 from .._metadata import Channel, Metadata, quantity
 from . import _hdf5
 from .hdf5 import LEVEL, _luxendo_metadata
+from . import _rules
 
 NAME = "luxendo"
 RAW = "raw"
@@ -145,6 +146,10 @@ def _is_ims_folder(name: str) -> bool:
 
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test (names and cached listings only)."""
+    core = _hdf5.rust_rules()
+    if core is not None:
+        now, named = core.luxendo_may_own(folder, name)
+        return now or (named is not None and named in folders.names(folder))
     low = name.lower()
     if low.endswith(SUFFIX) or low.endswith(".json"):
         return folders.base(folder, 1).lower() == RAW
@@ -158,6 +163,10 @@ def owner(path: str, head):
     """Any part of an experiment (module docstring) -> the experiment folder.
     A ``.lux.h5`` or link file is a ``member``: ``multifile=False`` reads it
     alone."""
+    from . import _rust_owner
+    part = _rust_owner.owner("luxendo", "MICRO_READER_HDF5", path, head)   # the Rust rule, on the Rust route
+    if part is not _rust_owner.PYTHON:
+        return part
     root = experiment_folder(path)
     if root is None:
         return None
@@ -165,11 +174,15 @@ def owner(path: str, head):
     return _parts.Part(root, root, member=member)
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return False                                     # an experiment is a folder
 
 
 def sniff_folder(path: str) -> bool:
+    core = _hdf5.rust_rules()
+    if core is not None:
+        return core.luxendo_sniff_folder(path)
     return experiment_folder(path) == os.path.abspath(path)
 
 
@@ -573,7 +586,18 @@ def _scan(raw: str) -> dict:
     return groups
 
 
-def open(path: str, tiles: str = "separate", resolutions: str = "base") -> _ExperimentFile:  # noqa: A001
+def open(path: str, tiles: str = "separate", resolutions: str = "base"):  # noqa: A001
+    from .. import _routes
+    if _routes.rust("HDF5"):
+        # the model in Rust (Workplan MR5, MR56): the experiment, its checks and reads; no h5py
+        from . import _h5_model
+        if _h5_model.available():
+            return _h5_model.open(path, NAME, tiles, resolutions, lambda: open_python(path, tiles, resolutions))
+    return open_python(path, tiles, resolutions)
+
+
+def open_python(path: str, tiles: str = "separate", resolutions: str = "base") -> _ExperimentFile:
+    """The experiment on the Python route (h5py): the reference in tests."""
     h5py = _hdf5.h5py_module("reading Luxendo experiments")
     root = experiment_folder(path)
     if root is None:

@@ -45,11 +45,13 @@ import warnings
 
 import numpy as np
 
+from .. import _routes
 from .. import _cfb, _parts, _pool
 from .._base import File, Image
 from .._errors import CorruptFileError, MissingImagesWarning, UnsupportedFormatError
 from .._io import ThreadHandles
 from .._metadata import Quantity, Channel, Metadata, color_hex, quantity
+from . import _rules
 
 NAME = "oif"
 OIB_INFO = "OibInfo.txt"
@@ -419,6 +421,7 @@ class _OifFile(File):
 
 # -- the backend protocol -----------------------------------------------------------------
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     lower = path.lower()
     if head[:8] == _cfb.MAGIC:
@@ -434,12 +437,14 @@ def sniff(head: bytes, path: str) -> bool:
     return False
 
 
+@_rules.rule
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test (reads nothing): a file in a
     ``<name>.oif.files`` folder may be a part."""
     return folders.base(folder).lower().endswith(".oif" + STORAGE_SUFFIX)
 
 
+@_rules.rule
 def owner(path: str, head):
     """The files of an OIF storage folder, and the folder, open the OIF
     (docs/COMPOSITE.md); a plane TIFF is an image on its own (read alone,
@@ -457,7 +462,20 @@ def owner(path: str, head):
     return _parts.Part(_parts.find(folder, main), os.path.join(folder, main), standalone)
 
 
+def _rust():
+    """The Rust route (``MICRO_READER_OIF=rust``, the default since the speed session, decision
+    MR-16): ``_oif_rust`` when micro-reader-core has the model, else None."""
+    if _routes.rust("OIF"):
+        from . import _oif_rust
+        if _oif_rust.available():
+            return _oif_rust
+    return None
+
+
 def open(path: str, tiles: str = "separate", resolutions: str = "base") -> _OifFile:  # noqa: A001 - backend protocol
+    rust = _rust()
+    if rust is not None:
+        return rust.open_file(path)
     files = _OibFiles(path) if path.lower().endswith(".oib") or \
         _parts.read_head(path)[:8] == _cfb.MAGIC else _OifFiles(path)
     try:

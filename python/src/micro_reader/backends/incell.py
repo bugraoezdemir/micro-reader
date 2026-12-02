@@ -27,6 +27,7 @@ import os
 import re
 import xml.etree.ElementTree as ET
 
+from .. import _routes
 from .. import _parts
 from .._base import File
 from .._errors import CorruptFileError
@@ -34,6 +35,7 @@ from .._fileset import (Members, PlaneImage, check_times, keep_fields, ragged_fi
                         z_parts)
 from .._metadata import Channel, Metadata, quantity
 from .._plate import Plate, Well, layout, row_label
+from . import _rules
 
 NAME = "incell"
 #: the index file of a set: a folder holding it opens it (docs/COMPOSITE.md)
@@ -43,15 +45,18 @@ SET_INDEX = True
 PLANE_NAME = re.compile(r"(?:[A-Za-z]+ - \d+\(fld \d+.*\)|t\d+_[A-Za-z]+\d+_s\d+_w\d+(?:_z\d+)?)\.tiff?")
 
 
+@_rules.rule
 def may_index(name: str) -> bool:
     """``group_files``' cheap test (reads nothing): the plate is an ``.xdce`` file."""
     return name.lower().endswith(('.xdce',))
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return path.lower().endswith(".xdce") and b"<ImageStack" in head
 
 
+@_rules.rule
 def owner(path: str, head):
     """A plane is a part of the ``.xdce`` beside it, read alone with
     ``open(multifile=False)``."""
@@ -92,11 +97,25 @@ class _InCellImage(PlaneImage):
                         channels=tuple(names.get(c, Channel()) for c in self._channels))
 
 
+def _rust():
+    """The Rust route (``MICRO_READER_INCELL=rust``; the default since the speed session,
+    decision MR-16): ``_incell_rust`` when micro-reader-core has the model, else None."""
+    if _routes.rust("INCELL"):
+        from . import _incell_rust
+        if _incell_rust.available():
+            return _incell_rust
+    return None
+
+
 class _InCellFile(File):
     backend = NAME
     format = "incell"
 
     def __init__(self, path: str):
+        rust = _rust()
+        if rust is not None:
+            rust.build(self, path)
+            return
         self.path = path
         self._members = Members()
         try:

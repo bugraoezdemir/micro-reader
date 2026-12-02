@@ -30,7 +30,9 @@ and copied elsewhere) and per-path file handles.
 from __future__ import annotations
 
 import builtins
+import contextlib
 import os
+import threading
 import warnings
 from typing import NamedTuple, Optional
 from urllib.parse import unquote
@@ -113,6 +115,13 @@ def resolve(dirname: str, ref: str, where: str) -> str:
         return path
     current = dirname
     for part in rel.split(os.sep):
+        # ".." and "." are steps, not names to look up: references written on Windows
+        # ("..\\series001.lof") in another letter case than the file failed on Linux
+        if part in ("", "."):
+            continue
+        if part == "..":
+            current = os.path.normpath(os.path.join(current, os.pardir))
+            continue
         found = find(current, part)
         if found is None:
             raise CorruptFileError(f"{where}: referenced file {ref!r} not found")
@@ -151,9 +160,52 @@ class Handles:
         self._by_path.clear()
 
 
-def read_head(path: str) -> bytes:
+#: the first bytes of a file kept for its reader while ``micro_reader.open`` runs
+#: (``known_head``): a single-file reader's header and tables mostly fit, so it opens
+#: nothing again. On NFS the buffered read of HEAD_BYTES fetches a 1 MB block anyway.
+KEPT_HEAD_BYTES = 256 << 10
+
+_heads = threading.local()
+
+
+@contextlib.contextmanager
+def head_scope():
+    """Within one ``micro_reader.open``: each file's head is read once (the part check and
+    the format check share it), and its reader can take it (``known_head``) instead of
+    opening the file again: on NFS every stat, open and close asks the server (0.1-0.5 ms
+    each; 2026-12-01). Nested scopes share the outermost one."""
+    if getattr(_heads, "cache", None) is not None:
+        yield
+        return
+    _heads.cache = {}
+    try:
+        yield
+    finally:
+        _heads.cache = None
+
+
+def _head_and_size(path: str) -> tuple:
+    cache = getattr(_heads, "cache", None)
+    key = os.path.abspath(path)
+    if cache is not None and key in cache:
+        return cache[key]
     with builtins.open(path, "rb") as fh:
-        return fh.read(HEAD_BYTES)
+        found = (fh.read(KEPT_HEAD_BYTES if cache is not None else HEAD_BYTES), os.fstat(fh.fileno()).st_size)
+    if cache is not None:
+        cache[key] = found
+    return found
+
+
+def read_head(path: str) -> bytes:
+    """The first HEAD_BYTES of *path* (the format checks' view)."""
+    return _head_and_size(path)[0][:HEAD_BYTES]
+
+
+def known_head(path: str) -> Optional[tuple]:
+    """``(first bytes, size)`` of *path* when this ``micro_reader.open`` read them
+    (``head_scope``), else None: a reader parses its header from them."""
+    cache = getattr(_heads, "cache", None)
+    return None if cache is None else cache.get(os.path.abspath(path))
 
 
 def part_of(path: str, head: Optional[bytes], backends) -> Optional[Part]:

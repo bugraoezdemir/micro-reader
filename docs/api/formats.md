@@ -6,8 +6,11 @@ All supported formats use the same `File` and `Image` model, with consistent acc
 
 | Format | Extensions | `backend` | `format` values | Indices you may see |
 | --- | --- | --- | --- | --- |
-| TIFF / BigTIFF | `.tif`, `.tiff`, `.btf`, `.lsm`, `.stk`, `.svs`, `.ndpi`, `.scn`, `.bif`, `.qptiff`, ... | `tiff` | `tiff`, `bigtiff`, `ome-tiff`, `imagej`, `lsm`, `stk`, `eer`, `svs`, `ndpi`, `scn`, `bif`, `qptiff`, `philips`, `ndtiff`, `micromanager`, `scanimage` | series, tile, view, phase, lifetime, sequence, resolution |
+| TIFF / BigTIFF | `.tif`, `.tiff`, `.btf`, `.lsm`, `.stk`, `.svs`, `.ndpi`, `.scn`, `.bif`, `.qptiff`, ... | `tiff` | `tiff`, `bigtiff`, `ome-tiff`, `imagej`, `lsm`, `stk`, `eer`, `svs`, `ndpi`, `scn`, `bif`, `qptiff`, `philips`, `ndtiff`, `micromanager`, `scanimage`, `zeiss-sem` | series, tile, view, phase, lifetime, sequence, resolution |
 | Hamamatsu NDPIS | `.ndpis` | `ndpis` | `ndpis` | series, resolution |
+| 3DHISTECH MIRAX | `.mrxs` (+ its folder: `Slidedat.ini`, `Index.dat`, `Data*.dat`) | `mrxs` | `mrxs` | series, resolution |
+| Hamamatsu VMS | `.vms` (+ its JPEG, map, macro and optimisation files) | `vms` | `vms` | series, resolution |
+| MedScan Trestle | `.tif` (+ `.Full` macro) | `trestle` | `trestle` | series, resolution |
 | OME companion | `.companion.ome`, `.ome`, `.ome.xml` | `companion` | `ome-companion` | Plate indices for plates; `series` with `plates=False` |
 | Zeiss CZI | `.czi` | `czi` | `czi` | series, tile, rotation, view, illumination, phase, block, resolution; plate indices by default, or `series` with `plates=False` |
 | Nikon ND2 | `.nd2` | `nd2` | `nd2`, `nd2-legacy`, `nd2-run` | Plate indices for plates; `series` with `plates=False` |
@@ -21,6 +24,16 @@ All supported formats use the same `File` and `Image` model, with consistent acc
 | HDF5: ilastik | `.h5` | `ilastik` | `ilastik` | series |
 | Luxendo experiments | A folder containing `raw/` (or any part of it) | `luxendo` | `luxendo` | series, tile, view |
 | HDF5: one Luxendo stack, Fiji | `.h5` | `hdf5` | `luxendo`, `fiji-hdf5` | series |
+| CellH5 | `.ch5` | `cellh5` | `cellh5` | series |
+| PicoQuant PTU (FLIM) | `.ptu` | `ptu` | `ptu` | series, lifetime |
+| NRRD | `.nrrd`, `.nhdr` (+ its data files) | `nrrd` | `nrrd` | series, sequence |
+| Gatan Digital Micrograph | `.dm3`, `.dm4` | `gatan` | `gatan-dm` | series, sequence |
+| NIfTI / Analyze 7.5 | `.nii`, `.nii.gz`, `.hdr` + `.img` | `nifti` | `nifti1`, `nifti2`, `analyze` | series |
+| ECAT 7 (PET) | `.v` | `ecat` | `ecat7` | series |
+| AmiraMesh / Avizo | `.am` | `amira` | `amiramesh` | series (one per lattice field) |
+| Abberior / Imspector OBF | `.obf`, `.msr` (OBF form) | `obf` | `obf` | series (one per stack) |
+| Becker & Hickl SDT | `.sdt` | `sdt` | `sdt` | lifetime (one image per histogram bin); series when blocks differ |
+| Hamamatsu DCIMG | `.dcimg` | `dcimg` | `dcimg` | sequence (one image per frame) |
 | ICS / IDS | `.ics`, `.ids` | `ics` | `ics` | series |
 | MetaMorph | `.nd` | `metamorph` | `metamorph` | series |
 | Micro-Manager 1.4 | `metadata.txt` | `micromanager` | `micromanager-files` | series |
@@ -28,6 +41,7 @@ All supported formats use the same `File` and `Image` model, with consistent acc
 | MRC | `.mrc`, `.mrcs`, `.map`, `.st`, `.ali`, `.rec` | `mrc` | `mrc` | series |
 | KLB | `.klb` | `klb` | `klb` | series |
 | PNG / JPEG / BMP | `.png`, `.jpg`, `.jpeg`, `.bmp` | `raster` | `png`, `jpeg`, `bmp` | series |
+| GIF / PNM / PCX / TGA | `.gif`, `.pbm`, `.pgm`, `.ppm`, `.pnm`, `.pcx`, `.tga` | `raster` | `gif`, `pnm`, `pcx`, `tga` | series |
 | Harmony | `Index.idx.xml` | `harmony` | `harmony-v4`, `harmony-v5`, ... | plate, acquisition, well, field |
 | Columbus | `ImageIndex.ColumbusIDX.xml` | `columbus` | `columbus` | plate, acquisition, well, field |
 | MetaXpress | `.HTD` | `metaxpress` | `metaxpress` | plate, acquisition, well, field |
@@ -54,6 +68,17 @@ The table summarises which metadata fields are available through `image.metadata
 | ImageJ TIFF | ✓ | ✓ | – / LUT | – | – |
 | Zeiss LSM | ✓ | ✓ | ✓ / ✓ | Lambda scans | – |
 | Whole-slide TIFF (SVS, SCN, BIF, QPTIFF, Philips) | ✓ | – | Some | – | SVS, SCN, QPTIFF |
+| MIRAX | ✓ | – | Fluorescence filters / ✓ | – | – |
+| Hamamatsu VMS | ✓ | – | – | – | – |
+| PicoQuant PTU | ✓ | ✓ | – | – | – |
+| NRRD | ✓ (with a unit) | – | – | – | – |
+| Gatan DM | ✓ | ✓ (a time axis) | – | – | – |
+| NIfTI | ✓ | ✓ | – | – | – |
+| ECAT 7 | ✓ | ✓ (frames at an even step) | – | – | – |
+| AmiraMesh | ✓ (with a unit in the header) | – | – | – | – |
+| OBF | ✓ | ✓ | Stack names | – | – |
+| SDT | – | – | – | Bin times (`lifetime`) | – |
+| DCIMG | – | – | – | – | – |
 | CZI | ✓ | ✓ | ✓ / ✓ | ✓ | ✓ |
 | ND2 | ✓ | ✓ | ✓ / ✓ | ✓ | ✓ (only when a camera-to-stage matrix is available) |
 | Leica | ✓ | ✓ | Dye names / LUT | Widefield emission, lambda scans | ✓ |
@@ -65,6 +90,7 @@ The table summarises which metadata fields are available through `image.metadata
 | MRC | ✓ (Å) | – | – | – | – |
 | KLB | ✓ | ✓ | – | – | – |
 | PNG / JPEG / BMP | – | – | – | – | – |
+| GIF / PNM / PCX / TGA | – | – | – | – | – |
 | Harmony | ✓ | ✓ | ✓ / – | ✓ | Relative to the well centre |
 | MetaXpress | ✓ | – | ✓ / – | – | – |
 | IN Cell | ✓ | – | ✓ / – | ✓ | – |
@@ -90,6 +116,7 @@ micro-reader supports the following TIFF variants:
 - ImageJ hyperstacks, Zeiss LSM, MetaMorph STK, ScanImage and EER.
 - Micro-Manager stacks (MMStack and NDTiff), including acquisitions distributed across multiple files.
 - Whole-slide TIFFs: Aperio SVS, Hamamatsu NDPI, Leica SCN, Ventana / Roche BIF (VENTANA DP 200 and iScan Coreo), PerkinElmer / Akoya QPTIFF and Philips.
+- Zeiss SEM TIFFs written by SmartSEM (Bio-Formats calls them LEO files). Their pixel size is the `Image Pixel Size` of tag 34118, the size of a pixel of the stored image. The tag's `Pixel Size` is the scan's pixel size, which differs when the image was stored at another resolution, so it is not used. Without an `Image Pixel Size`, the pixel size is the field width (`Width`) divided by the image width.
 
 With `axes=None`, TIFF images keep the axis order stored in the file (by default, every image is `t c z y x`). A dimension that the file does not name becomes the `sequence` index. Use `rename={"sequence": "z"}` (or `"t"` or `"c"`) to interpret it as an axis. See [Opening files](guide/opening.md#rename-assign-a-meaning-to-an-unnamed-dimension).
 
@@ -358,13 +385,19 @@ Pixel sizes are expressed in ångström.
 
 MRC stores the Y axis bottom-up. micro-reader flips the rows so that the image is returned top-down, matching the orientation used by other readers.
 
-## JPEG, PNG and BMP
+## JPEG, PNG, BMP, GIF, PNM, PCX and TGA
 
 Supported raster features include:
 
 - **PNG:** All colour types and bit depths, including interlaced images.
 - **BMP:** Palettes, RLE compression, bit fields and OS/2 headers.
 - **JPEG:** Baseline, progressive and lossless images.
+- **GIF:** Every frame, along `t`. Each frame is drawn on the logical screen as GIF specifies: at its position, with its transparent colour, and after the previous frame's disposal. When every frame uses one palette, the pixels are its indices (or its greys). When frames have palettes of their own, the same index can mean different colours in different frames, so each frame's palette is applied: the pixels are greys when every palette is grey, else R, G, B.
+- **PNM:** PBM, PGM and PPM, binary and ASCII (`P1` to `P6`). The values are the stored ones: `maxval` is not applied. PBM pixels keep their stored bits, where 1 is black.
+- **PCX:** 1 bit (stored values), 2 and 4 bits and 16 colours (the header's palette), 8 bits (the palette at the end of the file, or greys), and 24 bits.
+- **TGA:** Colour-mapped, true-colour and grey images, uncompressed or run-length encoded, in any orientation; grey with alpha has two samples. TGA has no magic number, so a file is read as TGA when its header is valid and it ends with the TGA 2.0 signature or has a TGA extension (`.tga`, `.icb`, `.vda`, `.vst`).
+
+GIF, PNM, PCX and TGA are read in Rust only, and need micro-reader-core.
 
 Raster images are decoded in full on the first read and kept in memory until the file is closed. For images larger than 256 MB, non-interlaced PNG files are read by rows, and JPEG files with restart markers are read in row bands.
 

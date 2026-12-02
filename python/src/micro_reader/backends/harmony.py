@@ -42,12 +42,14 @@ import os
 import re
 import xml.etree.ElementTree as ET
 
+from .. import _routes
 from .. import _parts
 from .._base import File
 from .._errors import CorruptFileError, UnsupportedFormatError
 from .._fileset import Members, PlaneImage, keep_fields
 from .._metadata import Channel, Metadata, quantity
 from .._plate import Plate, Well, layout, row_label, well_system, well_systems
+from . import _rules
 
 NAME = "harmony"
 #: the index file of a set: a folder holding it opens it (docs/COMPOSITE.md)
@@ -113,6 +115,7 @@ def _spelled(path: str) -> str:
     return os.path.join(folder, name)
 
 
+@_rules.rule
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test (reads nothing): a file in a side folder,
     in a measurement folder (next to ``Images``) or, unless it is a plane,
@@ -122,6 +125,7 @@ def may_own(folder: str, name: str, folders) -> bool:
         (base == "images" and not name.lower().endswith(PLANE_SUFFIXES))
 
 
+@_rules.rule
 def owner(path: str, head):
     """A measurement folder, its side folders and their files, the other
     files in it (hs: the measurement's own description) and the files in
@@ -152,6 +156,7 @@ def owner(path: str, head):
     return _parts.Part(index, index) if index is not None else None
 
 
+@_rules.rule
 def may_index(name: str) -> bool:
     """``group_files``' cheap test (reads nothing): an index is an XML file (``Index.idx.xml``, ``Index.xml``)."""
     return name.lower().endswith(('.xml',))
@@ -162,6 +167,7 @@ def may_index(name: str) -> bool:
 NAMESPACE = re.compile(rb'xmlns="[^"]*/HarmonyV\d+"')
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return b"EvaluationInputData" in head and NAMESPACE.search(head) is not None
 
@@ -275,6 +281,17 @@ class _HarmonyImage(PlaneImage):
         return {a: q for a, q in out.items() if q is not None}
 
 
+def _rust():
+    """The Rust route (``MICRO_READER_HARMONY=rust``, also for Columbus; the default since the
+    speed session, decision MR-16): ``_harmony_rust`` when micro-reader-core has the
+    model, else None."""
+    if _routes.rust("HARMONY"):
+        from . import _harmony_rust
+        if _harmony_rust.available():
+            return _harmony_rust
+    return None
+
+
 class _HarmonyFile(File):
     backend = NAME
     format = "harmony"
@@ -291,6 +308,9 @@ class _HarmonyFile(File):
             raise
 
     def _open(self, path: str, columbus: bool) -> None:
+        rust = _rust()
+        if rust is not None:
+            return rust.build(self, path, columbus)
         self.path = path
         try:
             root = ET.parse(path).getroot()

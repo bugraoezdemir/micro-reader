@@ -9,8 +9,45 @@
 //! with bit for bit.
 
 mod cache;
+mod errors;
 mod dicom_py;
+mod czi_py;
+mod tiff_py;
+mod nd2_py;
+mod lif_py;
+mod leica_frames;
+mod picture;
+mod hdf5_py;
+mod oir_py;
+mod mrxs_py;
+mod cellh5_py;
+mod vms_py;
+mod trestle_py;
+mod ptu_py;
+mod nrrd_py;
+mod gatan_py;
+mod nifti_py;
+mod ecat_py;
+mod amira_py;
+mod obf_py;
+mod sdt_py;
+mod dcimg_py;
+mod oif_py;
+mod plates_py;
+mod companion_py;
+mod mrc_py;
+mod klb_py;
+mod ndpis_py;
+mod ics_py;
+mod raster_py;
+mod metamorph_py;
+mod micromanager_py;
+mod bdv_py;
+mod owners_py;
+mod jpeg_restarts_py;
+mod model_py;
 mod engine;
+mod hdf5_filters;
 mod files;
 
 use micro_reader_codecs::decode::{self, JpegColour};
@@ -29,17 +66,22 @@ impl Codec {
     #[new]
     #[pyo3(signature = (kind, itemsize, samples, *, predictor=1, big_endian=false,
                         colour="auto", jpeg_header=false, eer=(7, 2, 2), gap=32768,
-                        bgr=false))]
+                        bgr=false, hdf5=Vec::new(), hdf5_mask=0, bits=0, reverse_bits=false, scaled=None,
+                        row_bytes=0, area=0))]
     #[allow(clippy::too_many_arguments)]
     fn new(kind: &str, itemsize: usize, samples: usize, predictor: u8, big_endian: bool,
-           colour: &str, jpeg_header: bool, eer: (u32, u32, u32), gap: usize, bgr: bool)
+           colour: &str, jpeg_header: bool, eer: (u32, u32, u32), gap: usize, bgr: bool,
+           hdf5: Vec<(u16, Vec<u32>)>, hdf5_mask: u32, bits: u32, reverse_bits: bool,
+           scaled: Option<(usize, bool, bool, f64)>, row_bytes: usize, area: usize)
         -> PyResult<Self> {
         let kind = engine::Kind::parse(kind)
             .ok_or_else(|| PyValueError::new_err(format!("unknown codec {kind:?}")))?;
         let colour = JpegColour::parse(colour)
             .ok_or_else(|| PyValueError::new_err(format!("unknown JPEG colour {colour:?}")))?;
         let c = engine::Codec { kind, itemsize, samples, predictor, big_endian, colour,
-                                jpeg_header, eer, gap, bgr };
+                                jpeg_header, eer, gap, bgr, hdf5, hdf5_mask, bits, reverse_bits,
+                                scaled: scaled.map(|(stored, signed, square, scale)| engine::Scaled { stored, signed, square, scale }),
+                                row_bytes, area };
         c.check().map_err(PyValueError::new_err)?;
         Ok(Self(c))
     }
@@ -168,6 +210,17 @@ impl Engine {
     }
 }
 
+/// An HDF5 chunk as stored -> its bytes through the filter pipeline `filters`
+/// ((id, parameters) as written; bit i of `mask`: filter i skipped), `nbytes` long
+/// (the read engine's decoder, hdf5_filters.rs; for tests against backends/_hdf5.py).
+#[pyfunction]
+fn hdf5_decode<'py>(py: Python<'py>, filters: Vec<(u16, Vec<u32>)>, data: &[u8], mask: u32,
+                    itemsize: usize, nbytes: usize) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py.detach(|| hdf5_filters::decode(&filters, data, mask, itemsize, nbytes))
+        .map_err(PyValueError::new_err)?;
+    Ok(PyBytes::new(py, &out))
+}
+
 #[pymodule]
 fn micro_reader_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -182,6 +235,40 @@ fn micro_reader_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PIECE_COLUMNS", columns.to_vec())?;
     m.add_class::<Codec>()?;
     m.add_class::<Engine>()?;
+    m.add_function(wrap_pyfunction!(hdf5_decode, m)?)?;
     dicom_py::register(m)?;
+    model_py::register(m)?;
+    czi_py::register(m)?;
+    tiff_py::register(m)?;
+    nd2_py::register(m)?;
+    lif_py::register(m)?;
+    hdf5_py::register(m)?;
+    oir_py::register(m)?;
+    mrxs_py::register(m)?;
+    cellh5_py::register(m)?;
+    vms_py::register(m)?;
+    trestle_py::register(m)?;
+    ptu_py::register(m)?;
+    nrrd_py::register(m)?;
+    gatan_py::register(m)?;
+    nifti_py::register(m)?;
+    ecat_py::register(m)?;
+    amira_py::register(m)?;
+    obf_py::register(m)?;
+    sdt_py::register(m)?;
+    dcimg_py::register(m)?;
+    oif_py::register(m)?;
+    plates_py::register(m)?;
+    companion_py::register(m)?;
+    mrc_py::register(m)?;
+    klb_py::register(m)?;
+    ndpis_py::register(m)?;
+    ics_py::register(m)?;
+    raster_py::register(m)?;
+    metamorph_py::register(m)?;
+    micromanager_py::register(m)?;
+    bdv_py::register(m)?;
+    owners_py::register(m)?;
+    jpeg_restarts_py::register(m)?;
     Ok(())
 }

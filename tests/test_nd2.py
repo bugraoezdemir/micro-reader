@@ -241,12 +241,14 @@ CAMERA_TURNED = {"dStgLgCT11": -1.0, "dStgLgCT12": 0.0, "dStgLgCT21": 0.0, "dStg
 def metadata_reads(monkeypatch):
     """How often an ND2 image's ``_read_metadata`` ran."""
     count = [0]
-    real = nd2_backend._Nd2Image._read_metadata
+    from micro_reader.backends import _nd2_model
+    for cls in (nd2_backend._Nd2Image, _nd2_model.ModelImage):    # Python and Rust reads
+        real = cls.__dict__["_read_metadata"]
 
-    def counting(self):
-        count[0] += 1
-        return real(self)
-    monkeypatch.setattr(nd2_backend._Nd2Image, "_read_metadata", counting)
+        def counting(self, real=real):
+            count[0] += 1
+            return real(self)
+        monkeypatch.setattr(cls, "_read_metadata", counting)
     return count
 
 

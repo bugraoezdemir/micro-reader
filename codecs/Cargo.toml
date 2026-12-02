@@ -1,6 +1,6 @@
 [package]
 name = "micro-reader-codecs"
-version = "0.0.5"
+version = "0.0.7"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -31,6 +31,12 @@ libdeflater = "1.26"          # zlib / deflate: libdeflate (MIT), C built with c
 # state can be copied, which checkpoints need
 miniz_oxide = "0.8"
 png = "0.18"                  # PNG, pure Rust
+# bzip2 (KLB blocks): the bzip2 crate (MIT / Apache-2.0) on its default backend
+# libbz2-rs-sys, libbzip2 ported to Rust (bzip2-1.0.6 licence, BSD-style): no C to build
+bzip2 = "0.6"
+# LZMA / xz (TIFF compression 34925; Python's lzma module on the older route): lzma-rs,
+# pure Rust, MIT
+lzma-rs = "0.3"
 image-webp = "0.2"            # WebP lossless + lossy, pure Rust
 # JPEG 2000 through OpenJPEG (BSD-2; the decoder imagecodecs uses), C built with
 # cc from pre-generated bindings: no libclang needed

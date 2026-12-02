@@ -119,10 +119,16 @@ def test_lz4_chunks_decoded_natively(tmp_path, shuffle, decode_threads):
     ref = write_ims_lz4(path, shuffle=shuffle)
     with micro_reader.open(path) as img:
         series = img.images[0]
-        layout = series._layout(0, 0)
-        assert layout.native and 32004 in layout.filters
+        layout = _python_layout(series)
+        assert layout is None or (layout.native and 32004 in layout.filters)
         for key in _keys(ref.shape):
             np.testing.assert_array_equal(series[key], ref[key], err_msg=str(key))
+
+
+def _python_layout(series):
+    """The Python reader's layout of t 0, c 0; None on the Rust model (MICRO_READER_HDF5=rust),
+    which decides what is read where itself."""
+    return series._layout(0, 0) if hasattr(series, "_layout") else None
 
 
 def _keys(shape, n=25, seed=3):
@@ -165,10 +171,11 @@ def test_matches_h5py_cropped(tmp_path, name, decode_threads):
         assert img.backend == "ims" and series.axes == "tczyx"
         assert series.shape == ref.shape                     # real size, not padded
         assert series.dtype == ref.dtype.newbyteorder("=")
-        assert series._layout(0, 0).native == (not name.endswith("_fallback"))
-        if name == "unwritten_chunks":                     # a mix of written and missing
-            layout = series._layout(0, 0)
-            assert (0, 0, 0) in layout.where and (0, 16, 0) not in layout.where
+        layout = _python_layout(series)
+        if layout is not None:
+            assert layout.native == (not name.endswith("_fallback"))
+            if name == "unwritten_chunks":                 # a mix of written and missing
+                assert (0, 0, 0) in layout.where and (0, 16, 0) not in layout.where
         for key in _keys(ref.shape):
             got = series[key]
             assert got.dtype.isnative
@@ -272,7 +279,8 @@ def test_zstd_filter_decoded_natively(tmp_path):
     data = _write_filtered(path, 32015, zstandard.ZstdCompressor().compress)
     with micro_reader.open(path) as img:
         series = img.images[0]
-        assert series._layout(0, 0).native
+        layout = _python_layout(series)
+        assert layout is None or layout.native
         np.testing.assert_array_equal(series[0, 0], data)
 
 
@@ -424,14 +432,15 @@ def test_multifile_group_files(tmp_path, monkeypatch):
 @pytest.fixture
 def metadata_reads(monkeypatch):
     """How often an Imaris image's ``_read_metadata`` ran."""
-    from micro_reader.backends import ims
+    from micro_reader.backends import _h5_model, ims
     count = [0]
-    real = ims._ImsImage._read_metadata
+    for cls in (ims._ImsImage, _h5_model.ModelImage):              # Python and Rust reads
+        real = cls.__dict__["_read_metadata"]
 
-    def counting(self):
-        count[0] += 1
-        return real(self)
-    monkeypatch.setattr(ims._ImsImage, "_read_metadata", counting)
+        def counting(self, real=real):
+            count[0] += 1
+            return real(self)
+        monkeypatch.setattr(cls, "_read_metadata", counting)
     return count
 
 
@@ -510,6 +519,10 @@ def test_coordinate_systems_after_close_raise(tmp_path):
     write_ims(path)
     f = ims.open(str(path))                             # not the session's open, which reads them
     f.close()
+    from micro_reader import _routes
+    if _routes.rust("HDF5"):                            # the Rust model decided them on opening
+        assert isinstance(f.coordinate_systems, tuple)
+        return
     with pytest.raises(ValueError, match="read coordinate_systems before closing"):
         f.coordinate_systems
 

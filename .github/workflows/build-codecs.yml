@@ -72,6 +72,21 @@ jobs:
             fi
             cmake --version
             if [ "$(uname -m)" = "x86_64" ]; then nasm -v; fi
+      # Import every wheel on its own platform before it is uploaded: a build can pass while the module cannot
+      # load. The 0.0.5 linux-aarch64 wheel did: GNU ld left libjpeg's symbols undefined (link order in
+      # codecs/build.rs), which only an import shows. Python 3.11 = the abi3 floor. The macos-x86_64 wheel is
+      # cross-compiled on an arm64 runner and cannot run there, so it is the one wheel not imported.
+      - uses: actions/setup-python@v5
+        if: matrix.platform.name != 'macos-x86_64'
+        with:
+          python-version: "3.11"
+      - name: Import the wheel
+        if: matrix.platform.name != 'macos-x86_64'
+        shell: bash
+        run: |
+          set -e
+          python -m pip install --no-index --find-links "${{ inputs.crate }}/dist" "micro-reader-${{ inputs.crate }}"
+          python -c "import importlib; m = importlib.import_module('micro_reader_${{ inputs.crate }}'); print('imported', m.__name__, getattr(m, '__version__', ''), m.__file__)"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.crate }}-wheel-${{ matrix.platform.name }}

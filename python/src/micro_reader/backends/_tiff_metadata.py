@@ -70,6 +70,10 @@ def tiff_metadata(image, n_channels: int, cache: dict, resolution_tags: bool = T
             if meta is not None:
                 return meta
             break
+    if getattr(tif, "is_sem", False):
+        meta = _zeiss_sem(image, n_channels)
+        if meta is not None:
+            return meta
     # a BinaryOnly stub keeps its metadata in another file (an OME companion):
     # its resolution tags are no pixel size (a 96 dpi display default gave 264.6 um)
     stub = bool(tif.is_ome and "BinaryOnly" in (tif.ome_metadata or ""))
@@ -219,11 +223,113 @@ def _children(element, name: str) -> list:
     return [e for e in element if _local(e.tag) == name]
 
 
+class _EtImage:
+    """An OME ``Image`` element (ElementTree) as ``ome_image_metadata`` reads it."""
+
+    def __init__(self, element):
+        self._element = element
+        pixels = _children(element, "Pixels")
+        self._pixels = pixels[0] if pixels else None
+
+    @property
+    def has_pixels(self) -> bool:
+        return self._pixels is not None
+
+    @property
+    def refs(self) -> set:
+        return {e.get("ID") for e in self._element if _local(e.tag) == "AnnotationRef"}
+
+    @property
+    def pixel_attrs(self):
+        return self._pixels
+
+    @property
+    def channels(self) -> list:
+        return _children(self._pixels, "Channel")
+
+    def first_plane(self):
+        """The first plane (TheZ = TheT = TheC = 0 when listed); None without planes."""
+        planes = _children(self._pixels, "Plane")
+        if not planes:
+            return None
+        return min(planes, key=lambda e: (int(e.get("TheT", 0)), int(e.get("TheZ", 0)),
+                                          int(e.get("TheC", 0))))
+
+    def stamped(self, n_t: int):
+        return _stamped_time_step(self._pixels, n_t)
+
+
+class _RustImage:
+    """An OME ``Image`` as the Rust model summarises it (``RustTiffFile.ome_summary``):
+    the same reads as ``_EtImage``, done in Rust."""
+
+    def __init__(self, refs: list, pixels, attrs: dict = None):
+        self._refs, self._px, self._attrs = refs, pixels, attrs or {}
+
+    def get(self, name, default=None):
+        """The Image element's attribute *name* (ID, Name), as ElementTree's ``get``."""
+        return self._attrs.get(name, default)
+
+    has_pixels = property(lambda self: self._px is not None)
+    refs = property(lambda self: set(self._refs))
+    pixel_attrs = property(lambda self: self._px[0])
+    channels = property(lambda self: self._px[1])
+
+    def first_plane(self):
+        return self._px[2]
+
+    def stamped(self, n_t: int):
+        """``_stamped_time_step`` from the planes' stamps the summary lists."""
+        if n_t < 2:
+            return None
+        at = {}
+        for t, delta, unit in self._px[3]:
+            if t in (0, n_t - 1):
+                at[t] = (delta, unit)
+        if len(at) != 2:
+            return None
+        try:
+            span = float(at[n_t - 1][0]) - float(at[0][0])
+        except ValueError:
+            return None
+        unit = at[0][1] or OME_DEFAULT_TIME
+        if (at[n_t - 1][1] or OME_DEFAULT_TIME) != unit:
+            return None
+        return quantity(span / (n_t - 1), unit)
+
+
+def _ome_images_rust(tif, cache: dict) -> bool:
+    """``_ome_images`` from the Rust model's summary of the OME-XML (a ``RustTiffFile``);
+    False when there is none (the Python reader reads the XML)."""
+    summarize = getattr(tif, "ome_summary", None)
+    found = summarize() if summarize is not None else None
+    if found is None:
+        return False
+    found_images, annotations = found
+    here = os.path.basename(tif.filehandle.path)
+    names = {}
+    images = []
+    for groups, refs, pixels, attrs in found_images:
+        first, starts = None, set()
+        for name, ifds in groups:
+            if name not in names:
+                names[name] = os.path.basename((name or here).replace("\\", "/")).lower()
+            low = names[name]
+            starts.update((low, ifd) for ifd in ifds)
+            if low == here.lower():
+                m = min(ifds)
+                first = m if first is None else min(first, m)
+        images.append((first, starts, _RustImage(refs, pixels, attrs)))
+    cache["ome"] = images
+    cache["annotations"] = annotations
+    return True
+
+
 def _ome_images(tif, cache: dict) -> list:
     """(first IFD of this file, {(file name, IFD) where a TiffData starts},
     Image element) per OME Image, parsed once; file names lower case, without
     folders (this file's own for a TiffData naming none)."""
-    if "ome" not in cache:
+    if "ome" not in cache and not _ome_images_rust(tif, cache):
         images = []
         try:
             root = ET.fromstring(tif.ome_metadata)
@@ -299,9 +405,10 @@ def _ome(image, n_channels: int, cache: dict):
 
 
 def ome_annotations(root) -> dict:
-    """{ID: XMLAnnotation element} of an OME root element (None: {})."""
-    return {e.get("ID"): e for e in (root.iter() if root is not None else [])
-            if _local(e.tag) == "XMLAnnotation"}
+    """{ID: [attributes of each ModuloAlong element]} of the XMLAnnotation elements
+    of an OME root element (None: {})."""
+    return {e.get("ID"): [dict(a.attrib) for a in e.iter() if _local(a.tag).startswith("ModuloAlong")]
+            for e in (root.iter() if root is not None else []) if _local(e.tag) == "XMLAnnotation"}
 
 
 def ome_image_metadata(element, shape: dict, n_channels: int, index: dict, annotations,
@@ -315,11 +422,12 @@ def ome_image_metadata(element, shape: dict, n_channels: int, index: dict, annot
     the field's centre to the first pixel); *index*: that image's index;
     *annotations*: a callable giving {ID: XMLAnnotation element}, called only
     when the image refers to an annotation.  *argb*: Channel ``Color`` holds
-    Java ARGB ints (Micro-Manager's OME writer), not OME's RGBA."""
-    pixels = _children(element, "Pixels")
-    if not pixels:
+    Java ARGB ints (Micro-Manager's OME writer), not OME's RGBA.  *element* may be
+    the Rust model's summary of one (``_RustImage``)."""
+    im = element if isinstance(element, (_EtImage, _RustImage)) else _EtImage(element)
+    if not im.has_pixels:
         return None
-    p = pixels[0]
+    p = im.pixel_attrs
     sizes = {}
     for axis, attr in (("x", "PhysicalSizeX"), ("y", "PhysicalSizeY"), ("z", "PhysicalSizeZ")):
         q = quantity(p.get(attr), p.get(attr + "Unit") or OME_DEFAULT_LENGTH)
@@ -328,7 +436,7 @@ def ome_image_metadata(element, shape: dict, n_channels: int, index: dict, annot
     q = quantity(p.get("TimeIncrement"), p.get("TimeIncrementUnit") or OME_DEFAULT_TIME)
     if q:
         sizes["t"] = q
-    stamped = _stamped_time_step(p, shape.get("t", 1))
+    stamped = im.stamped(shape.get("t", 1))
     if stamped is not None:
         # the planes' own times win over the declared increment, as in every format
         # (Bugra 2026-11-04; review cycle 2, R2-04: a Micro-Manager MMStack declared 1 ms,
@@ -345,7 +453,7 @@ def ome_image_metadata(element, shape: dict, n_channels: int, index: dict, annot
                     f"planes'"), stacklevel=4)
         sizes["t"] = stamped
     channels = []
-    for c in _children(p, "Channel"):
+    for c in im.channels:
         channels.append(Channel(
             name=c.get("Name") or None,
             color=_ome_color(c.get("Color"), argb),
@@ -354,16 +462,13 @@ def ome_image_metadata(element, shape: dict, n_channels: int, index: dict, annot
             excitation_wavelength=quantity(c.get("ExcitationWavelength"),
                                            c.get("ExcitationWavelengthUnit") or OME_DEFAULT_WAVELENGTH)))
     position = {}
-    planes = _children(p, "Plane")
-    if planes:
-        # the first plane (TheZ = TheT = TheC = 0 when listed)
-        first = min(planes, key=lambda e: (int(e.get("TheT", 0)), int(e.get("TheZ", 0)),
-                                           int(e.get("TheC", 0))))
+    first = im.first_plane()
+    if first is not None:
         position = ome_plane_position(first, sizes, shape)
     return Metadata(pixel_sizes=sizes, position=position,
                     coordinate_system=STAGE if position else None,
                     channels=_channels(channels, n_channels),
-                    index_values=_ome_index_values(element, index, annotations))
+                    index_values=_ome_index_values(im, index, annotations))
 
 
 #: how far a declared time step may differ from the planes' stamps before a warning
@@ -415,12 +520,12 @@ def ome_plane_position(plane, sizes: dict, shape: dict) -> dict:
 MODULO_INDICES = {"lambda": "emission", "lifetime": "lifetime"}
 
 
-def _ome_index_values(element, index: dict, annotations) -> dict:
+def _ome_index_values(im, index: dict, annotations) -> dict:
     """This image's value of the indices an OME ``Modulo`` annotation adds
     (D5: only those with a physical meaning: lambda, lifetime), from Start /
     Step and Unit and the image's *index*; labels and unit-less values are not
-    physical values."""
-    refs = {e.get("ID") for e in element if _local(e.tag) == "AnnotationRef"}
+    physical values.  *annotations*: a callable giving ``ome_annotations``."""
+    refs = im.refs
     if not refs:
         return {}
     found = annotations()
@@ -429,12 +534,10 @@ def _ome_index_values(element, index: dict, annotations) -> dict:
         annotation = found.get(ref)
         if annotation is None:
             continue
-        for along in annotation.iter():
-            if not _local(along.tag).startswith("ModuloAlong"):
-                continue
+        for along in annotation:
             name = MODULO_INDICES.get(along.get("Type", ""))
             k = index.get(name) if name else None
-            if k is None or "Start" not in along.attrib:
+            if k is None or "Start" not in along:
                 continue
             try:
                 start, step = float(along.get("Start")), float(along.get("Step", 1))
@@ -775,6 +878,22 @@ def _rational(tag):
     except (ZeroDivisionError, TypeError, IndexError):
         return None
     return number if number > 0 else None
+
+
+def _zeiss_sem(image, n_channels: int):
+    """A Zeiss SEM TIFF (tag 34118, SmartSEM; Bio-Formats' "LEO"), parsed in Rust: its
+    image pixel size for x and y (``meta::zeiss_sem_pixel_size``); None without one."""
+    try:
+        from micro_reader_core import zeiss_sem
+    except ImportError:
+        return None
+    found = zeiss_sem(image._path)
+    if not found or found[1] is None:
+        return None
+    q = quantity(*found[1])
+    if q is None:
+        return None
+    return Metadata(pixel_sizes={"x": q, "y": q}, channels=_unknown_channels(n_channels))
 
 
 def _resolution_tags(key) -> dict:

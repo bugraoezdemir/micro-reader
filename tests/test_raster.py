@@ -110,7 +110,10 @@ def test_png_interlaced(tmp_path, decoders, bits, colour, samples):
     pal = _colour_palette(1 << bits) if colour == 3 else None
     path = str(tmp_path / "i.png")
     write_png(path, values, bits=bits, colour=colour, plte=pal, filters=(1, 4), interlace=True)
-    if decoders == "reference" and (bits < 8 or colour == 3):
+    from micro_reader import _routes
+    if decoders == "reference" and (bits < 8 or colour == 3) and not _routes.rust("RASTER"):
+        # the numpy reference does not unfilter interlaced packed rows; the Rust decoder
+        # (MICRO_READER_RASTER=rust, Workplan MR56) reads them
         with pytest.raises(UnsupportedFormatError, match="interlaced"):
             _native(path).images[0][...]
         return
@@ -259,7 +262,10 @@ def test_truncated_png_is_reported(tmp_path, cut):  # libpng tolerates it, png-r
 
 def test_other_files_are_not_claimed():
     assert not raster.sniff(b"BM\x00\x00" + b"\x00" * 20, "x.bmp")   # "BM" alone is not enough
-    assert not raster.sniff(b"GIF89a" + b"\x00" * 20, "x.gif")
+    # GIF is read since the raster kinds read in Rust only (test_raster_more.py); PAM
+    # (P7) and a text file starting with a newline are not
+    assert not raster.sniff(b"P7\nWIDTH 4\n", "x.pam")
+    assert not raster.sniff(b"\n\x05\x01\x08" + b"\x00" * 200, "x.txt")
 
 
 @pytest.mark.parametrize("progressive", [False, True])

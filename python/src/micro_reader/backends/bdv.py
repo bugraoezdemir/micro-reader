@@ -68,6 +68,7 @@ from typing import Optional
 
 import numpy as np
 
+from .. import _routes
 from .. import _parts
 from .._base import File, Image
 from .._mosaic import Mosaic
@@ -76,6 +77,7 @@ from .._errors import (CompositeWarning, CorruptFileError, MissingImagesWarning,
 from .._metadata import Channel, Metadata, Quantity, quantity
 from .._spatial import CoordinateSystem, Transformation, image_key, system_id
 from . import _hdf5
+from . import _rules
 
 NAME = "bdv"
 #: group_files: the XML is an index file naming the HDF5 file(s)
@@ -108,12 +110,16 @@ SINGULAR = 1e-12
 IDENTITY = 1e-12
 
 
+@_rules.rule
 def may_index(name: str) -> bool:
     """``group_files``' cheap test (reads nothing): an XML file."""
     return name.lower().endswith(".xml")
 
 
 def sniff(head: bytes, path: str) -> bool:
+    core = _hdf5.rust_rules()
+    if core is not None:
+        return core.hdf5_sniff(NAME, bytes(head), path)
     if path.lower().endswith(".xml"):
         return b"<SpimData" in head
     return _hdf5.is_hdf5(head) and _hdf5.kind(path) == NAME
@@ -149,6 +155,7 @@ NOMINAL_TRANSFORMS = frozenset({"calibration", "translation to regular grid",
 MAX_NAMING_XMLS = 32
 
 
+@_rules.rule
 def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test: an HDF5 file with an XML of its name beside
     it (or, a partition file, of its master's name), or a viewer settings file
@@ -188,7 +195,14 @@ def naming_xmls(path: str) -> list:
                        and e.name.lower().endswith(".xml") and not e.name.lower().endswith(SETTINGS))
     except OSError:
         return []
-    return [n for n in names[:MAX_NAMING_XMLS] if _listing(os.path.join(folder, n), path)]
+    listing = _listing
+    if _routes.rust("BDV"):
+        try:
+            import micro_reader_core as core
+            listing = getattr(core, "bdv_listing", _listing)    # the XML read in Rust
+        except ImportError:
+            pass
+    return [n for n in names[:MAX_NAMING_XMLS] if listing(os.path.join(folder, n), path)]
 
 
 def owner(path: str, head: Optional[bytes]) -> Optional[_parts.Part]:
@@ -196,6 +210,10 @@ def owner(path: str, head: Optional[bytes]) -> Optional[_parts.Part]:
     it -- a partition file ``<name>-<tt>-<ss>.h5`` of the XML ``<name>.xml``
     that lists it; ``<name>.settings.xml`` (viewer settings) of the dataset
     XML ``<name>.xml``."""
+    from . import _rust_owner
+    part = _rust_owner.owner("bdv", "MICRO_READER_BDV", path, head)   # the Rust rule, on the Rust route
+    if part is not _rust_owner.PYTHON:
+        return part
     if path.lower().endswith(SETTINGS):
         name = os.path.basename(path)[:-len(SETTINGS)] + ".xml"
         xml = _parts.find(os.path.dirname(path), name)
@@ -411,6 +429,71 @@ class _Xml:
         no transforms for the view, or places it nowhere (``split``)."""
         parts = self.split(timepoint, setup)
         return parts[0] if parts is not None and parts[1] else None
+
+
+class _RustXml(_Xml):
+    """``_Xml`` on the Rust model (Workplan RP6, decision MR-17; the default since the speed
+    session: ``MICRO_READER_BDV=rust``): ``micro_reader_core.bdv_xml`` reads the SpimData
+    XML; each part's refusal is raised when that part is asked for, as ``_Xml`` does. The
+    transforms are composed here (``split``), as before."""
+
+    def __init__(self, path: str, core):               # noqa: D107 - the model's XML
+        self.path = path
+        try:
+            self._m = core.bdv_xml(path)
+        except ValueError as exc:
+            from . import _rust_error
+            raise _rust_error.error(exc) from None
+        self.format, self.base = self._m["format"], self._m["base"]
+
+    def _part(self, key: str):
+        value = self._m[key]
+        if value[0] == "error":
+            raise (UnsupportedFormatError if value[1] == "unsupported" else CorruptFileError)(value[2])
+        return value[1]
+
+    def pixel_files(self) -> list:
+        files = list(self._part("pixel_files"))
+        self.missing_files = list(self._m["missing_files"])
+        return files
+
+    def setups(self) -> list:
+        out = []
+        for m in self._part("setups"):
+            s = _Setup.__new__(_Setup)
+            s.id, s.name = int(m["id"]), m["name"]
+            s.size = tuple(int(v) for v in m["size"]) if m["size"] is not None else None
+            s.unit, s.voxel = m["unit"], [float(v) for v in m["voxel"]]
+            s.attributes = {t: int(v) for t, v in m["attributes"]}
+            out.append(s)
+        return out
+
+    def attribute_names(self) -> dict:
+        return {name: {int(k): v for k, v in names} for name, names in self._m["attribute_names"]}
+
+    def timepoints(self) -> list:
+        return [int(t) for t in self._part("timepoints")]
+
+    def missing(self) -> set:
+        return {(int(t), int(s)) for t, s in self._part("missing")}
+
+    def transforms(self, timepoint: int, setup: int) -> Optional[list]:
+        listed = self._part("registrations").get((timepoint, setup))
+        if listed is None:
+            return None
+        return [(name, np.vstack([np.reshape(values, (3, 4)), [0, 0, 0, 1]])) for name, values in listed]
+
+
+def _xml(path: str) -> _Xml:
+    """The XML on the route the switch picks."""
+    if _routes.rust("BDV"):
+        try:
+            import micro_reader_core as core
+        except ImportError:
+            core = None
+        if core is not None and hasattr(core, "bdv_xml"):
+            return _RustXml(path, core)
+    return _Xml(path)
 
 
 # -- images ---------------------------------------------------------------------
@@ -1031,11 +1114,23 @@ class _BdvFile(File):
         self._h5.close()
 
 
-def open(path: str, tiles: str = "separate", resolutions: str = "base") -> _BdvFile:  # noqa: A001 - backend protocol
+def open(path: str, tiles: str = "separate", resolutions: str = "base"):  # noqa: A001 - backend protocol
+    from .. import _routes
+    if _routes.rust("HDF5"):
+        # the model in Rust (Workplan MR5, MR56): no h5py. Reads with the engine switched
+        # off go to the Python route's tiles (a mosaic reads its tiles)
+        from . import _h5_model
+        if _h5_model.available():
+            return _h5_model.open(path, NAME, tiles, resolutions, lambda: open_python(path, "separate", resolutions))
+    return open_python(path, tiles, resolutions)
+
+
+def open_python(path: str, tiles: str = "separate", resolutions: str = "base") -> _BdvFile:
+    """The dataset on the Python route (h5py): the reference in tests."""
     h5py = _hdf5.h5py_module("reading BigDataViewer files")
     xml = None
     if path.lower().endswith(".xml"):
-        xml = _Xml(path)
+        xml = _xml(path)
         files = xml.pixel_files()
         h5_path = files[0]
         members = set(files)

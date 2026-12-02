@@ -53,19 +53,22 @@ import logging
 import os
 import re
 import struct
+import sys
 import threading
 import warnings
 
 import numpy as np
 
+from .. import _routes
 from .. import _codecs, _engine, _jpeg_restarts, _memory, _parts, _pool, _stream
 from . import _tiff_variants
 from .._base import INDEX_NAMES, File, Image
 from .._errors import (CorruptFileError, MicroReaderError, MissingImagesWarning, OpenInstead,
-                       UnsupportedFormatError)
+                       StoredValuesWarning, UnsupportedFormatError)
 from .._io import DecodeCache, ThreadHandles
 from .._spatial import CoordinateSystem
 from ._tiff_metadata import SLIDE, STAGE, scanimage_frame_rate
+from . import _rules
 
 NAME = "tiff"
 MAGIC = (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")   # classic and BigTIFF
@@ -327,6 +330,7 @@ _AS_NORMALISED = {"YX": lambda a: a[None, :, :, None],
                   "SYX": lambda a: a[..., None]}
 
 
+@_rules.rule
 def sniff(head: bytes, path: str) -> bool:
     return head[:4] in MAGIC
 
@@ -343,7 +347,22 @@ def may_index(name: str) -> bool:
     of a multi-file set, which its OME-XML names (gap hunt B-09: a 4-D set of 86
     files grouped as 86 single images).  Micro-Manager stacks are grouped by
     their names (``owner``), before this is asked."""
+    core = _rust_rules()
+    if core is not None:
+        return core.tiff_may_index(name)                # Rust (Workplan MR56 stage 5)
     return name.lower().endswith(OME_SUFFIXES)
+
+
+def _rust_rules():
+    """micro-reader-core on the TIFF Rust route (its owner rules and grouping tests,
+    Workplan MR56 stage 5), else None."""
+    if not _routes.rust("TIFF"):
+        return None
+    try:
+        import micro_reader_core as core
+    except ImportError:
+        return None
+    return core if hasattr(core, "tiff_worth_opening") else None
 
 
 #: a TiffData's file: <UUID FileName="...">
@@ -356,6 +375,9 @@ def worth_opening(path: str) -> bool:
     another file of the set; not for one file alone, nor for a ``BinaryOnly``
     stub, whose metadata file (a companion, or the set's master OME-TIFF) is
     the index -- so grouping a folder costs one full open per set."""
+    core = _rust_rules()
+    if core is not None:
+        return core.tiff_worth_opening(path)
     import tifffile
     if MMSTACK in os.path.basename(path).lower():
         return False                                    # Micro-Manager: grouped by names (owner)
@@ -389,6 +411,9 @@ def may_own(folder: str, name: str, folders) -> bool:
     """``group_files``' cheap test (reads nothing but the folder listing
     *folders* caches): a Micro-Manager stack file or side file, an
     ``NDTiff.index``, or any file next to one."""
+    core = _rust_rules()
+    if core is not None:
+        return core.tiff_may_own(name, NDTIFF_INDEX.lower() in folders.names(folder))
     lower = name.lower()
     return MMSTACK in lower or lower == NDTIFF_INDEX.lower() or         NDTIFF_INDEX.lower() in folders.names(folder)
 
@@ -406,6 +431,10 @@ def owner(path: str, head):
     timepoint's 63 planes are 61 in ``Pos0``, 2 in ``Pos0_1``), so a file is
     no image on its own, though each carries the full OME-XML:
     ``open(..., multifile=False)`` does not apply to them."""
+    from . import _rust_owner
+    part = _rust_owner.owner("tiff", "MICRO_READER_TIFF", path, head)   # the Rust rule, on the Rust route
+    if part is not _rust_owner.PYTHON:
+        return part
     name = os.path.basename(path)
     lower = name.lower()
     stack_file = lower.endswith((".tif", ".tiff")) and head is not None and head[:4] in MAGIC
@@ -515,7 +544,10 @@ class _TiffImage(Image):
         self._page_pos = _PAGE_AXES[page_axes]
         self._sep, _, self._length, self._width, self._contig = key.shaped
         self._file_dtype = np.dtype(key.dtype).newbyteorder(tif.byteorder)
-        self._raw = (key.compression == 1 and key.fillorder == 1
+        #: MD Gel's scaled values (Workplan MR-18): (square, numerator, denominator) of
+        #: ScalePixel; the image is float32, its pages decode as stored
+        self._values = _mdgel_values(tif, series, key)
+        self._raw = self._values is None and (key.compression == 1 and key.fillorder == 1
                      and not key.is_subsampled and key.sampleformat != 5
                      and key.bitspersample == 8 * self._file_dtype.itemsize)
         self._as_normalised = _AS_NORMALISED[page_axes]
@@ -598,6 +630,10 @@ class _TiffImage(Image):
         super().__init__(index, "".join(letters[i] for i in keep), [shape[i] for i in keep],
                          series.dtype, name=series.name or f"series{index}", read_unit=unit,
                          index=image_key)
+        #: what the pages decode to (the stored values of an MD Gel image of scaled ones)
+        self._stored_dtype = np.dtype(key.dtype).newbyteorder("=") if self._values else self.dtype
+        if self._values and share is None:
+            warnings.warn(StoredValuesWarning(_mdgel_warning(where, *self._values)), stacklevel=4)
         #: the format's own name (``_naming``): an OME ``Image@Name``, a slide
         #: image's role in lower case (``macro``, ``label``, ``map``)
         self._own_name = (series.name.lower() if series.kind != "ome" else series.name) or None
@@ -688,6 +724,8 @@ class _TiffImage(Image):
         return out.reshape(tuple(s.stop - s.start for s in block)), read
 
     def _plan_into(self, block, out, stack):
+        if self._values:
+            return None                     # read as stored, then scaled (_read_series)
         if not self._fixed:
             return [(self, self._plan_series(block, out))]
         it = iter(block)
@@ -698,14 +736,18 @@ class _TiffImage(Image):
 
     def _read_series(self, block):
         """Read *block* over all axes of the series."""
-        out = np.empty(tuple(s.stop - s.start for s in block), dtype=self.dtype)
+        out = np.empty(tuple(s.stop - s.start for s in block), dtype=self._stored_dtype)
         raws, decodes = plan = self._plan_series(block, out)
         if not decodes and len(raws) == 1 and raws[0][4] == (0, raws[0][2]):
             # whole rows of one uncompressed segment: one read here costs less than
             # handing it to the engine (run_plans checks the same, later)
-            return out, _pool.run(self._tasks(*plan))
-        # every page's uncompressed pieces and compressed segments, on all cores
-        return out, _engine.run_plans([(self, plan)], out)
+            read = _pool.run(self._tasks(*plan))
+        else:
+            # every page's uncompressed pieces and compressed segments, on all cores
+            read = _engine.run_plans([(self, plan)], out)
+        if self._values:
+            out = _mdgel_measured(out, *self._values)
+        return out, read
 
     def _plan_series(self, block, out) -> tuple:
         """(raws, decodes) that fill *out* (shaped like *block*, over all axes
@@ -1028,11 +1070,11 @@ class _TiffImage(Image):
         decode = AREA_DECODERS[self._codec]
         r0, r1, c0, c1 = part[1].start, part[1].stop, part[2].start, part[2].stop
         data = self._handles.read(offset, count)
-        row_bytes = (c1 - c0) * self._contig * self.dtype.itemsize
+        row_bytes = (c1 - c0) * self._contig * self._stored_dtype.itemsize
         per_band = max(1, min(STREAM_PIECE_BYTES, _memory.memory_limit() // 4) // row_bytes)
         for a in range(r0, r1, per_band):                   # bands within the budget
             b = min(r1, a + per_band)
-            area = np.empty((b - a, c1 - c0, self._contig), self.dtype)
+            area = np.empty((b - a, c1 - c0, self._contig), self._stored_dtype)
             with _memory.reserve(area.nbytes, f"{self._path!r}: part of a segment"):
                 got = decode(data, area, c0, a, c1, b)
                 if (got[1], got[0], got[2]) != area.shape:
@@ -1048,7 +1090,7 @@ class _TiffImage(Image):
         without restart markers, or progressive, decoded whole within the
         memory limit.  Runs on a pool thread."""
         index = self._restart_index(p, i, offset, count, jpegtables)
-        row_bytes = self._segment_shape(i)[1] * self._contig * self.dtype.itemsize
+        row_bytes = self._segment_shape(i)[1] * self._contig * self._stored_dtype.itemsize
         if not _jpeg_restarts.usable(index, row_bytes, _memory.fits):
             if not _memory.fits(nbytes):
                 raise _memory.too_large(what + " that cannot be cut at restart markers", nbytes)
@@ -1060,7 +1102,7 @@ class _TiffImage(Image):
         for a, b, rows in _jpeg_restarts.read_rows(
                 index, lambda s, e: self._handles.read(offset + s - shift, e - s), r0, r1,
                 lambda data, out: _codecs.jpeg_decode_into(data, out, colour=self._jpeg_colour),
-                (self._contig,), self.dtype, piece,
+                (self._contig,), self._stored_dtype, piece,
                 lambda n: _memory.reserve(n, f"{self._path!r}: rows of a JPEG segment")):
             dst[a - r0:b - r0] = rows[:, part[2], part[3]]
         return (r1 - r0) * index.width * self._contig
@@ -1180,7 +1222,7 @@ class _TiffImage(Image):
             if self._predictor != 1:
                 seg = unpredict(seg, self._predictor)
             return seg[None]
-        seg = np.empty(shape, self.dtype)
+        seg = np.empty(shape, self._stored_dtype)
         if codec == "eer":
             _codecs.eer_decode_into(data, seg.reshape(shape[:2]), *eer_parameters(self._key))
             return seg[None]
@@ -1204,6 +1246,13 @@ class _TiffImage(Image):
 
     def _decode_error(self, exc: Exception) -> Exception:
         """A tifffile decode failure, explained when imagecodecs is missing."""
+        key = self._key
+        if isinstance(exc, ImportError) and "tifffile" in str(exc):
+            # the Rust route without tifffile (a test-only dependency, MR56 stage 6)
+            return UnsupportedFormatError(
+                f"{self._path!r}: TIFF compression {key.compression} "
+                f"({getattr(key.compression, 'name', '?')}) is decoded by tifffile and "
+                "imagecodecs, which are not installed: pip install tifffile imagecodecs")
         try:
             import imagecodecs  # noqa: F401
         except ImportError:
@@ -1271,7 +1320,38 @@ TIFF_FORMATS = (("is_ome", "ome-tiff"), ("is_imagej", "imagej"), ("is_lsm", "lsm
                 ("is_stk", "stk"), ("is_eer", "eer"), ("is_svs", "svs"), ("is_ndpi", "ndpi"),
                 ("is_scn", "scn"), ("is_bif", "bif"), ("is_qpi", "qptiff"),
                 ("is_philips", "philips"), ("is_ndtiff", "ndtiff"),
-                ("is_mmstack", "micromanager"), ("is_scanimage", "scanimage"))
+                ("is_mmstack", "micromanager"), ("is_scanimage", "scanimage"),
+                ("is_sem", "zeiss-sem"))
+
+
+def _mdgel_values(tif, series, key):
+    """MD Gel's scaled values (tifffile's ``mdgel_metadata``: MDFileTag 2, the square
+    roots, or 128, divided by a scale): (square, ScalePixel numerator, denominator) of a
+    float32 series of integer pages; None otherwise (Workplan MR-18)."""
+    if getattr(series, "kind", "") != "mdgel" or np.dtype(series.dtype) != np.float32 or \
+            np.dtype(key.dtype).kind not in "iu":
+        return None
+    tags = tif.pages.first.tags
+    if 33445 not in tags:
+        tags = tif.pages[1].tags
+    if tags.valueof(33445) not in (2, 128):
+        return None
+    n, d = tuple(tags.valueof(33446))[:2]
+    return tags.valueof(33445) == 2, int(n), int(d)
+
+
+def _mdgel_measured(stored, square: bool, n: int, d: int):
+    """tifffile's MD Gel transform: float32, squared, times the scale."""
+    a = stored.astype(np.float32)
+    return (a ** 2 if square else a) * (n / d)
+
+
+def _mdgel_warning(where: str, square: bool, n: int, d: int) -> str:
+    if square:
+        return (f"{where}: an MD Gel file storing the square roots of its values (MDFileTag 2): read as the "
+                f"measured values, the stored values squared times ScalePixel {n}/{d}, as float32")
+    return (f"{where}: an MD Gel file storing its values divided by a scale (MDFileTag 128): read as the "
+            f"measured values, the stored values times ScalePixel {n}/{d}, as float32")
 
 
 def tiff_format(tif) -> str:
@@ -1384,7 +1464,9 @@ def _without_missing(images: list, path: str) -> list:
             continue
         if id(series) not in present:
             short.extend(_short_of_summary(image._tif, series))
-            mask = np.array([page is not None for page in series.pages], bool)
+            there = getattr(series, "present", None)     # the Rust model's series know it
+            mask = there() if there is not None else \
+                np.array([page is not None for page in series.pages], bool)
             whole = int(np.prod(image._lead_shape, dtype=np.int64))
             present[id(series)] = mask.reshape(image._lead_shape) if mask.size == whole else None
         mask = present[id(series)]
@@ -1467,6 +1549,27 @@ class _TiffLog(logging.Handler):
         return next((m for m in self.messages if _TRUNCATED.search(m)), None)
 
 
+def _tifffile_or_refuse(path: str, why: list = None):
+    """tifffile, for a file the Rust parser leaves to it; without tifffile (it becomes a
+    test-only dependency, Workplan MR56 stage 6) the Rust parser's reason is the error.
+    *why*: what ``_tiff_rust.open_file`` noted (None: the Python route)."""
+    try:
+        import tifffile
+        return tifffile
+    except ImportError as exc:
+        reason = why[0] if why else None
+        if isinstance(reason, OSError):
+            raise reason from None
+        if isinstance(reason, ValueError):
+            from . import _rust_error
+            raise _rust_error.error(reason) from None
+        if isinstance(reason, str):
+            raise CorruptFileError(f"{path!r}: {reason} (truncated file?)") from None
+        raise MicroReaderError(
+            "reading TIFF needs tifffile (pip install tifffile), or micro-reader-core with "
+            "MICRO_READER_TIFF=rust") from exc
+
+
 @contextlib.contextmanager
 def _truncation_guard(path: str):
     """Turn what a cut TIFF does to tifffile into ``CorruptFileError``: the warnings it
@@ -1474,7 +1577,6 @@ def _truncation_guard(path: str):
     or ``KeyError`` on a dropped tag, ``TiffFileError`` on a page read later).  The
     end-of-file checks (``_check_complete``, ``_check_extent``) do not need the log, so
     an application that raises tifffile's log level above WARNING keeps most of this."""
-    import tifffile
     log = _TiffLog()
     logger = logging.getLogger("tifffile")
     logger.addHandler(log)
@@ -1488,7 +1590,8 @@ def _truncation_guard(path: str):
             log.tif.close()
         if isinstance(exc, (MicroReaderError, OpenInstead)) or not isinstance(exc, Exception):
             raise
-        if isinstance(exc, tifffile.TiffFileError):
+        tifffile = sys.modules.get("tifffile")      # only raised when tifffile read the file
+        if tifffile is not None and isinstance(exc, tifffile.TiffFileError):
             raise CorruptFileError(f"{path!r}: {exc}") from exc
         found = log.truncated()
         if found:
@@ -1511,18 +1614,24 @@ def _check_complete(tif, path: str) -> None:
                                "truncated file?") from exc
     if n == 0:
         raise CorruptFileError(f"{path!r}: no page can be read (truncated file?)")
-    fmt, at = tif.tiff, tif.pages[-1].offset
-    fh = tif.filehandle
-    try:
-        fh.seek(at)
-        count = struct.unpack(fmt.tagnoformat, fh.read(fmt.tagnosize))[0]   # formats carry the byte order
-        fh.seek(at + fmt.tagnosize + count * fmt.tagsize)
-        raw = fh.read(fmt.offsetsize)
-    except (OSError, struct.error) as exc:
-        raise CorruptFileError(f"{path!r}: the last page's directory ends early (truncated file?)") from exc
-    if len(raw) != fmt.offsetsize:
-        raise CorruptFileError(f"{path!r}: the last page's directory ends early (truncated file?)")
-    following = struct.unpack(fmt.offsetformat, raw)[0]
+    model = getattr(tif, "_model", None)
+    if model is not None and hasattr(model, "last_next"):
+        following = model.last_next()                # the Rust parser reads it (MR56)
+        if following is None:
+            raise CorruptFileError(f"{path!r}: the last page's directory ends early (truncated file?)")
+    else:
+        fmt, at = tif.tiff, tif.pages[-1].offset
+        fh = tif.filehandle
+        try:
+            fh.seek(at)
+            count = struct.unpack(fmt.tagnoformat, fh.read(fmt.tagnosize))[0]   # formats carry the byte order
+            fh.seek(at + fmt.tagnosize + count * fmt.tagsize)
+            raw = fh.read(fmt.offsetsize)
+        except (OSError, struct.error) as exc:
+            raise CorruptFileError(f"{path!r}: the last page's directory ends early (truncated file?)") from exc
+        if len(raw) != fmt.offsetsize:
+            raise CorruptFileError(f"{path!r}: the last page's directory ends early (truncated file?)")
+        following = struct.unpack(fmt.offsetformat, raw)[0]
     if following >= size:
         raise CorruptFileError(f"{path!r}: page {n} is past the end of the file (byte {following} "
                                f"of {size}): truncated file?")
@@ -1537,10 +1646,12 @@ def _check_extent(series, path: str) -> None:
         if page is None:
             continue
         size = page.parent.filehandle.size           # a series may span several files
-        ends = [o + c for o, c in zip(page.dataoffsets, page.databytecounts) if c]
-        if ends and max(ends) > size:
+        end = getattr(page, "data_end", None)        # the Rust model's pages know it
+        if end is None:
+            end = max((o + c for o, c in zip(page.dataoffsets, page.databytecounts) if c), default=0)
+        if end > size:
             raise CorruptFileError(f"{page.parent.filehandle.path!r}: pixel data ends early, at "
-                                   f"byte {size} of {max(ends)} (truncated file?)")
+                                   f"byte {size} of {end} (truncated file?)")
 
 
 def open_pages(path: str) -> _TiffFile:
@@ -1548,13 +1659,15 @@ def open_pages(path: str) -> _TiffFile:
     a file set whose index file says what each page is (an OME companion,
     docs/COMPANION.md). One image per run of same-shaped pages, axes ``zyx``
     (``yx`` for a single page); ``File.pages``: IFD -> (image, page in it)."""
-    try:
-        import tifffile
-    except ImportError as exc:
-        raise MicroReaderError(
-            "reading TIFF needs tifffile, a dependency of micro-reader: pip install tifffile") from exc
     with _truncation_guard(path) as guard:
-        tif = guard.tif = tifffile.TiffFile(path, **PLAIN_PAGES)
+        tif, why = None, None
+        if _routes.rust("TIFF"):
+            from . import _tiff_rust                   # the Rust model (MR25), as in open
+            why = []
+            tif = _tiff_rust.open_file(path, plain=True, why=why)
+        if tif is None:
+            tif = _tifffile_or_refuse(path, why).TiffFile(path, **PLAIN_PAGES)
+        guard.tif = tif
         _check_complete(tif, path)
         return pages_file(tif, path)
 
@@ -1606,6 +1719,16 @@ def plain_pages(tif) -> bool:
 def pages_file(tif, path: str) -> _TiffFile:
     """``open_pages`` of an already open *tif* whose series are plain pages
     (``plain_pages``); *tif* is closed on error."""
+    if type(tif).__name__ == "RustTiffFile":
+        # the images and plans on the Rust model (Workplan MR56 stage 4)
+        from . import _tiff_model
+        try:
+            found = _tiff_model.pages_file(tif, path)
+        except BaseException:
+            tif.close()
+            raise
+        if found is not None:
+            return found
     try:
         series = list(tif.series)
         if not series:
@@ -1636,12 +1759,21 @@ def _ome_plate(tif, path: str):
     if tif.is_micromanager or "<Plate" not in (tif.ome_metadata or ""):
         return None
     from . import companion as ome_set
-    try:
-        core = ome_set.load(path, own_planes=True)
-    except (CorruptFileError, UnsupportedFormatError):
-        return None                     # XML the companion route cannot read
-    if not any(plate["places"] for plate in core.plates()):
-        return None
+    cls = ome_set._rust_companion()
+    if cls is not None:
+        # the Rust companion (Workplan MR56 stage 4): parsed and asked there
+        try:
+            if not cls(path, True, 4, False, ome_set._turbo()).has_places():
+                return None
+        except ValueError:
+            return None                 # XML the companion route cannot read
+    else:
+        try:
+            core = ome_set.load(path, own_planes=True)
+        except (CorruptFileError, UnsupportedFormatError):
+            return None                 # XML the companion route cannot read
+        if not any(plate["places"] for plate in core.plates()):
+            return None
     try:
         found = ome_set._CompanionFile(path, plates=True, own_planes=True)
     except ome_set.NotInItsSet:
@@ -1654,17 +1786,34 @@ def _ome_plate(tif, path: str):
 def open(path: str, tiles: str = "separate", resolutions: str = "base",  # noqa: A001 - backend protocol
          rename: dict = None, companion: bool = True, multifile: bool = True,
          plates: bool = False) -> _TiffFile:
-    try:
-        import tifffile
-    except ImportError as exc:
-        raise MicroReaderError(
-            "reading TIFF needs tifffile, a dependency of micro-reader: pip install tifffile") from exc
     with _truncation_guard(path) as guard:
-        tif = guard.tif = tifffile.TiffFile(path)
+        tif, why = None, None
+        if _routes.rust("TIFF"):
+            # the Rust model (Workplan MR25) when asked for: MICRO_READER_TIFF=rust; tifffile
+            # stays the default until the port matches it on every real-data TIFF
+            from . import _tiff_rust
+            why = []
+            tif = _tiff_rust.open_file(path, why=why)
+        if tif is None:
+            tif = _tifffile_or_refuse(path, why).TiffFile(path)
+        guard.tif = tif
         return _open(tif, path, tiles, resolutions, rename, companion, multifile, plates)
 
 
-def _open(tif, path, tiles, resolutions, rename, companion, multifile, plates=False) -> _TiffFile:
+def open_older(path: str, tiles: str, resolutions: str, rename) -> _TiffFile:
+    """*path* on the route before the Rust image model (tifffile's stand-in and the
+    planning here): a file the model opened, read after the engine was switched off."""
+    from . import _tiff_rust
+    why = []
+    tif = _tiff_rust.open_file(path, why=why)
+    if tif is None:
+        tif = _tifffile_or_refuse(path, why).TiffFile(path)
+    with _truncation_guard(path) as guard:
+        guard.tif = tif
+        return _open(tif, path, tiles, resolutions, rename, False, True, False, model=False)
+
+
+def _open(tif, path, tiles, resolutions, rename, companion, multifile, plates=False, model=True) -> _TiffFile:
     """``open`` of an open *tif*; closes it on error."""
     try:
         _check_complete(tif, path)
@@ -1696,6 +1845,13 @@ def _open(tif, path, tiles, resolutions, rename, companion, multifile, plates=Fa
             target = scanr.old_plate_of(path)
             if target is not None:
                 raise OpenInstead(target)
+        if model and type(tif).__name__ == "RustTiffFile":
+            # the images and read plans on the Rust model (Workplan MR25, MR56); None:
+            # segments the read engine does not decode yet, read as below
+            from . import _tiff_model
+            found = _tiff_model.open(tif, path, tiles, resolutions, rename)
+            if found is not None:
+                return found
         first = tif.pages[0]
         if first.description.startswith("[ImarisDataSet]") and first.subfiletype & 1:
             # Imaris 3 (.ims before the HDF5 format): an RGB thumbnail (a reduced image),

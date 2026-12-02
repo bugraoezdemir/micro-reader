@@ -7,7 +7,8 @@ Shared by every series, so the total number of decoding threads stays fixed
 however many reads run at once.
 
 Size: ``set_decode_threads(n)``, else the ``MICRO_READER_DECODE_THREADS``
-environment variable, else the number of CPUs.  1 decodes on the caller's
+environment variable, else the number of CPUs this process may use (``usable_cpus``: a
+Slurm job's or a container's, not the whole machine's).  1 decodes on the caller's
 thread (no pool).  Callers that already run many reads in parallel (like
 eubi-bridge's writer) can lower it to avoid oversubscribing the CPU.
 """
@@ -25,12 +26,26 @@ _pool: Optional[ThreadPoolExecutor] = None
 _threads: Optional[int] = None
 
 
+def usable_cpus() -> int:
+    """The CPUs this process may run on: a Slurm job or a container limited to some CPUs
+    gets that number, not the whole machine's (``os.cpu_count()``). On a 256-CPU cluster
+    node a 16-CPU job decoded with 256 threads, and its reads were up to 7x slower than
+    with 16 (2026-12-01)."""
+    count = getattr(os, "process_cpu_count", None)          # Python 3.13: the affinity mask
+    if count is not None:
+        return count() or 1
+    try:
+        return len(os.sched_getaffinity(0)) or 1            # Linux
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
 def decode_threads() -> int:
     """The number of decoding threads in use."""
     global _threads
     if _threads is None:
         env = os.environ.get("MICRO_READER_DECODE_THREADS")
-        _threads = max(1, int(env)) if env else (os.cpu_count() or 1)
+        _threads = max(1, int(env)) if env else usable_cpus()
     return _threads
 
 

@@ -17,6 +17,7 @@
 
 mod cdecoders;
 pub mod decode;
+pub mod raster;
 mod jpeg;
 #[cfg(feature = "python")]
 mod python;
