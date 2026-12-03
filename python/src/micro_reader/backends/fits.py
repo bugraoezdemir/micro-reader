@@ -95,6 +95,6 @@ def open(path: str, tiles: str = "separate", resolutions: str = "base") -> _Fits
     except (ValueError, OSError) as exc:
         raise _error(path, exc) from None
     if not model.images():
-        raise UnsupportedFormatError(f"{path!r}: a FITS file without image data (HDUs: "
-                                     f"{', '.join(model.hdus())}): tables are not read")
+        raise UnsupportedFormatError(f"{path!r}: a FITS file without image data micro-reader reads (HDUs: "
+                                     f"{', '.join(model.hdu_labels())})")
     return _FitsFile(path, model)

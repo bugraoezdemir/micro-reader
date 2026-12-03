@@ -195,7 +195,9 @@ impl Reader<'_> {
                     let each: usize = types.iter().map(|&t| Self::size_of(t).unwrap_or(0)).sum();
                     let offset = self.p as u64;
                     self.take(each * count as usize)?;
-                    return Ok(Value::Array { elem: 15, count, offset });
+                    // its length in bytes (a struct element counts as 1 below): complex pixels are
+                    // arrays of (real, imaginary) structs
+                    return Ok(Value::Array { elem: 15, count: count * each as u64, offset });
                 }
                 let count = *info.get(2).ok_or_else(|| corrupt("Gatan DM: an array tag cut short"))?;
                 let size = Self::size_of(elem).ok_or_else(|| corrupt(format!("Gatan DM: an array of type {elem}")))?;
@@ -255,6 +257,8 @@ fn dtype_of(t: i64) -> Option<(&'static str, usize)> {
         10 => ("uint16", 2),
         11 => ("uint32", 4),
         12 => ("float64", 8),
+        3 => ("complex64", 8),
+        13 => ("complex128", 16),
         14 => ("uint8", 1),
         39 => ("int64", 8),
         40 => ("uint64", 8),

@@ -129,12 +129,20 @@ def test_samples_first_pixels(path):
     h, w, bins = int(b["height"]), int(b["width"]), int(b["bins"])
     d = open(path, "rb").read()
     blk = struct.unpack_from("<I", d, 14)[0]
-    data = struct.unpack_from("<I", d, blk + 2)[0] | d[blk] << 32
-    nl, el = struct.unpack_from("<HH", d, data + 26)
-    raw = zlib.decompressobj(-15).decompress(d[data + 30 + nl + el:data + 30 + nl + el + 4_000_000], 8 << 20)
+    data = struct.unpack_from("<I", d, blk + 2)[0]
+    if data + (d[blk] << 32) < len(d):                 # the offset's high bits, where a file has them
+        data += d[blk] << 32
+    if d[data:data + 4] == b"PK\x03\x04":              # a zip entry: its deflate stream
+        nl, el = struct.unpack_from("<HH", d, data + 26)
+        raw = zlib.decompressobj(-15).decompress(d[data + 30 + nl + el:data + 30 + nl + el + 4_000_000], 8 << 20)
+    else:                                              # stored as is
+        raw = d[data:data + 2 * h * w * bins]
     ref = np.frombuffer(raw[:len(raw) // (2 * bins) * 2 * bins], "<u2").reshape(-1, bins)
+    peak = int(np.argmax(ref.sum(0, dtype=np.int64)))
+    b0 = min(max(peak - 32, 0), bins - 64)             # the 64 bins around the decay's peak
     out = np.empty((64, h, w), "<u2")
-    model.read_bins(0, 500, 564, out.reshape(-1).view(np.uint8))
+    model.read_bins(0, b0, b0 + 64, out.reshape(-1).view(np.uint8))
     n = ref.shape[0]
-    np.testing.assert_array_equal(out.reshape(64, -1)[:, :n].T, ref[:, 500:564])
+    assert n > 0 and out.any() == ref.any()            # one Charité file holds no counts at all
+    np.testing.assert_array_equal(out.reshape(64, -1)[:, :n].T, ref[:, b0:b0 + 64])
     assert src.shape == (1, len(f._groups[0]), 1, h, w)

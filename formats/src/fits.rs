@@ -65,6 +65,8 @@ pub struct Fits {
     pub images: Vec<Hdu>,
     /// Every HDU's kind, in order ("PRIMARY", "IMAGE", "BINTABLE", ...), with or without data.
     pub hdus: Vec<String>,
+    /// each HDU as a refusal names it (a tile-compressed image, random groups, no data)
+    pub labels: Vec<String>,
 }
 
 /// A card's value text: up to a `/` outside a quoted string, trimmed; quotes kept.
@@ -106,7 +108,7 @@ pub fn open(path: &Path) -> Result<Fits> {
     let mut f = std::fs::File::open(path).map_err(|e| io(path, e))?;
     let size = f.metadata().map_err(|e| io(path, e))?.len();
     let (mut at, mut number) = (0u64, 0usize);
-    let (mut images, mut hdus) = (Vec::new(), Vec::new());
+    let (mut images, mut hdus, mut labels) = (Vec::new(), Vec::new(), Vec::new());
     let mut block = vec![0u8; BLOCK as usize];
     while at + BLOCK <= size {
         // the header: blocks of 36 cards up to END
@@ -157,6 +159,7 @@ pub fn open(path: &Path) -> Result<Fits> {
         }
         let (pcount, gcount) = (int(&cards, "PCOUNT")?.unwrap_or(0) as u64, int(&cards, "GCOUNT")?.unwrap_or(1) as u64);
         let groups = number == 0 && get(&cards, "GROUPS").is_some_and(|v| v.trim() == "T") && dims.first() == Some(&0);
+        let zimage = get(&cards, "ZIMAGE").is_some_and(|v| v.trim() == "T");
         let count: u64 = if dims.is_empty() { 0 } else if groups { dims[1..].iter().product() } else { dims.iter().product() };
         let bytes = if naxis == 0 { 0 } else { bitpix.unsigned_abs() / 8 * gcount * (pcount + count) };
         let data = pos;
@@ -191,6 +194,16 @@ pub fn open(path: &Path) -> Result<Fits> {
                     "HDU {number}: {count} values from byte {data} need {} bytes, the file has {size}", data + count * itemsize)));
             }
         }
+        // what each HDU is, as a refusal names it
+        labels.push(if kind == "BINTABLE" && zimage {
+            "BINTABLE (a tile-compressed image: not read yet)".to_string()
+        } else if groups {
+            "PRIMARY (random groups: not read)".to_string()
+        } else if (kind == "PRIMARY" || kind == "IMAGE") && count == 0 {
+            format!("{kind} (no data)")
+        } else {
+            kind.clone()
+        });
         hdus.push(kind);
         at = data + bytes.div_ceil(BLOCK) * BLOCK;
         number += 1;
@@ -198,7 +211,7 @@ pub fn open(path: &Path) -> Result<Fits> {
     if hdus.is_empty() {
         return Err(Error::new(ErrorKind::Truncated, format!("{size} bytes: no whole header block")));
     }
-    Ok(Fits { path: path.to_path_buf(), images, hdus })
+    Ok(Fits { path: path.to_path_buf(), images, hdus, labels })
 }
 
 impl Hdu {

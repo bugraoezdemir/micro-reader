@@ -66,3 +66,26 @@ def test_samples_match_ncempy(path):
         im = f.images[0]
         np.testing.assert_array_equal(np.asarray(im[0, 0, 0]), ref["data"])
         assert im.metadata.pixel_sizes["x"].value == pytest.approx(float(ref["pixelSize"][-1]))
+
+
+ALL = sorted(glob.glob(os.path.join(os.environ.get("MICROSCOPY_DATA", os.path.expanduser("~/Desktop/data/microscopy")),
+                                    "formats", "gatan", "**", "*.dm[34]"), recursive=True))
+
+
+@pytest.mark.parametrize("path", ALL or [None], ids=lambda p: os.path.basename(p) if p else "none")
+def test_every_sample_holds_ncempys_values(path):
+    """Every DM file of every source (rosettasciio's set covers each data type, 1-D to 3-D,
+    complex): the values, in stored order, equal ncempy's; files ncempy cannot read are
+    left out."""
+    if path is None:
+        pytest.skip("no Gatan samples")
+    dm = pytest.importorskip("ncempy.io.dm")
+    try:
+        ref = np.asarray(dm.dmReader(path)["data"])
+    except OSError:
+        pytest.skip("ncempy cannot read this data type")
+    with micro_reader.open(path) as f:
+        got = [np.asarray(im[:]) for im in f.images]
+    flat = np.concatenate([g.reshape(-1) for g in got])
+    assert (flat.size == ref.size and np.array_equal(flat, ref.reshape(-1))) or any(
+        g.size == ref.size and np.array_equal(g.reshape(-1), ref.reshape(-1)) for g in got)

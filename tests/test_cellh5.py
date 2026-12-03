@@ -97,6 +97,14 @@ SAMPLES = glob.glob(os.path.join(os.environ.get("MICROSCOPY_DATA", os.path.expan
 def test_samples_read_as_h5py_reads_them(path):
     if path is None:
         pytest.skip("no CellH5 samples")
+    with h5py.File(path, "r") as h:
+        found = []
+        h.visit(lambda n: found.append(n) if isinstance(h.get(n), h5py.Dataset) else None)
+    if not found:
+        # cellh5.org's _all_positions.ch5: external links to position files not downloaded
+        with pytest.raises(micro_reader.UnsupportedFormatError, match="no datasets"):
+            micro_reader.open(path)
+        return
     with micro_reader.open(path) as f, h5py.File(path, "r") as h:
         for im in f.images:
             plate, well, pos = im.name.split(" ")

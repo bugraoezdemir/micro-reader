@@ -23,7 +23,7 @@ impl ZviModel {
         Ok(ZviModel { z })
     }
 
-    /// {"shape" (t, c, z, y, x), "dtype", "valid_bits", "pixel_format", "pixel_sizes" (x, y, z
+    /// {"shape" (t, c, z, y, x), "dtype", "samples" (1 grey, 3 colour as R, G, B), "channel_numbers", "valid_bits", "pixel_format", "pixel_sizes" (x, y, z
     /// in µm or None), "acquired" (OLE date or None), "channels" [{"name", "color",
     /// "excitation", "emission", "exposure_ms"}], "images" [{"tile", "column", "row", "stage",
     /// "planes"}]}.
@@ -32,6 +32,8 @@ impl ZviModel {
         let d = PyDict::new(py);
         d.set_item("shape", (z.sizes[0], z.sizes[1], z.sizes[2], z.height, z.width))?;
         d.set_item("dtype", z.dtype)?;
+        d.set_item("samples", z.samples)?;
+        d.set_item("channel_numbers", z.channel_numbers.clone())?;
         d.set_item("valid_bits", z.valid_bits)?;
         d.set_item("pixel_format", z.pixel_format)?;
         d.set_item("pixel_sizes", z.pixel_sizes.to_vec())?;

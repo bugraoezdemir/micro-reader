@@ -8,7 +8,7 @@ micro-reader-formats, module ``gatan``): the tag tree parsed, the images of
   z for a length, t for a time, else the ``sequence`` index (nothing says what it is).
 - Pixel size: ``Calibrations/Dimension`` scale and units per axis (``µm``, ``nm``, ...);
   reciprocal units (diffraction) and unknown ones are left out.
-- Pixel types: integers, floats and binary; complex and RGB images are refused.
+- Pixel types: integers, floats, complex (3, 13) and binary; RGB and packed complex images are refused.
 - Every tag (numbers and strings) is kept in the main image's original metadata.
 """
 from __future__ import annotations
@@ -120,7 +120,7 @@ class _DmFile(File):
         refused = [i for _, i in main if i["dtype"] is None]
         if refused and len(refused) == len(main):
             raise UnsupportedFormatError(
-                f"{path!r}: Gatan DM pixel type {refused[0]['data_type']} (complex or RGB) is not read yet")
+                f"{path!r}: Gatan DM pixel type {refused[0]['data_type']} (RGB, packed complex or another type) is not read yet")
         images = []
         for k, info in [(k, i) for k, i in enumerate(infos) if i["dtype"] is not None]:
             dims = info["dims"]

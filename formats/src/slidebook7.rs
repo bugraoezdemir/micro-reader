@@ -11,8 +11,15 @@
 //!   `StagePositionData.yaml` (x, y, z per position).
 //! - Pixels: `ImageData_Ch{c}_TP{t:07}.npy`, a NumPy file of uint16 (planes, rows, columns).
 //!   With one plane, a file under TP0000000 may hold every time point (shape (t, rows,
-//!   columns)). Compressed files (`.npyz`, a NumPy minor version above 0) and montages of
-//!   several stage positions are refused (not read yet: no sample).
+//!   columns)).
+//! - Compressed slides (`.sldyz`): `.npyz` files, a NumPy header whose minor version is the
+//!   compression (1 zstd, 2 zlib, 3 lz4, 4 JetRaw, 5 run-length), then per plane a (position,
+//!   length) pair of u64, then the planes' compressed blocks. zstd (uncompressed by the
+//!   caller) and run-length (3i's: a u16 with the top bit set counts the value after it) are
+//!   read; zlib, lz4 and JetRaw are refused (3i's own reader leaves them out too).
+//! - A slide copy with fewer time-point files than its record lists (a trimmed test copy)
+//!   reads the time points present; `listed_timepoints` keeps the record's number.
+//! - Montages of several stage positions are refused (not read yet: no sample).
 //!
 //! An image is one image group: t, c, z, y, x.
 
@@ -175,6 +182,37 @@ pub struct Group {
     pub one_file_per_channel: bool,
     /// Data offset per channel file (time point -> offset); the files' paths are built.
     offsets: Vec<u64>,
+    /// 0 plain `.npy`; else the `.npyz` compression (1 zstd, 5 run-length)
+    pub compression: u8,
+    /// per file (as `offsets`): each plane's compressed block (position, length)
+    blocks: Vec<Vec<(u64, u64)>>,
+    /// the record's time points when fewer files are present
+    pub listed_timepoints: Option<u64>,
+}
+
+/// What uncompresses a zstd block: (compressed bytes, uncompressed length) -> bytes (the
+/// codecs live in micro-reader-codecs).
+pub type Inflate<'a> = &'a dyn Fn(&[u8], usize) -> std::result::Result<Vec<u8>, String>;
+
+/// 3i's run-length coding of uint16 values (little endian): a value with the top bit set is a
+/// count (its low 15 bits) of the value after it; others stand for themselves.
+pub fn unrle(input: &[u8], values: usize) -> Vec<u8> {
+    let v: Vec<u16> = input.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    let mut out: Vec<u16> = Vec::with_capacity(values);
+    let mut j = 0;
+    while j < v.len() && out.len() < values {
+        let (count, value) = if v[j] & 0x8000 != 0 {
+            let r = ((v[j] & 0x7fff) as usize, v.get(j + 1).copied().unwrap_or(0));
+            j += 2;
+            r
+        } else {
+            j += 1;
+            (1, v[j - 1])
+        };
+        let n = count.min(values - out.len());
+        out.extend(std::iter::repeat_n(value, n));
+    }
+    out.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
 /// An opened SlideBook 7 slide.
@@ -242,27 +280,47 @@ fn group(folder: &Path) -> Result<Group> {
             return Err(unsupported(format!("{}: a montage of {distinct} stage positions (not read yet)", folder.display())));
         }
     }
-    if data_file(folder, 0, 0, "npyz").exists() {
-        return Err(unsupported(format!("{}: compressed image data (.npyz, not read yet)", folder.display())));
-    }
-    // the data files: one per channel and time point, or (one plane) one per channel
+    // the data files: one per channel and time point, or (one plane) one per channel; plain
+    // (.npy) or compressed (.npyz)
+    let ext = if data_file(folder, 0, 0, "npyz").exists() { "npyz" } else { "npy" };
     let mut one_file = false;
     let mut offsets = Vec::new();
-    let first = head(&data_file(folder, 0, 0, "npy"), 4096)?;
+    let mut blocks = Vec::new();
+    let mut compression = 0u8;
+    let first = head(&data_file(folder, 0, 0, ext), 4096)?;
     let (_, _, _, _, shape0) = npy_header(&first)?;
-    if planes == 1 && shape0.len() == 3 && shape0[0] > 1 && !data_file(folder, 0, 1, "npy").exists() {
+    if planes == 1 && shape0.len() == 3 && shape0[0] > 1 && !data_file(folder, 0, 1, ext).exists() {
         one_file = true;
         timepoints = shape0[0];
+    }
+    // a copy with fewer time-point files than the record lists reads those present
+    let mut listed_timepoints = None;
+    if !one_file {
+        let present = (0..timepoints).take_while(|&t| data_file(folder, 0, t, ext).exists()).count() as u64;
+        if present > 0 && present < timepoints {
+            listed_timepoints = Some(timepoints);
+            timepoints = present;
+        }
     }
     let files = if one_file { 1 } else { timepoints };
     for c in 0..channels {
         for t in 0..files {
-            let p = data_file(folder, c, t, "npy");
+            let p = data_file(folder, c, t, ext);
             let h = head(&p, 4096)?;
             let (offset, minor, descr, fortran, shape) = npy_header(&h)
                 .map_err(|e| corrupt(format!("{}: {}", p.display(), e.message)))?;
-            if minor > 0 {
-                return Err(unsupported(format!("{}: compressed image data (NumPy minor version {minor})", p.display())));
+            if ext == "npy" && minor > 0 {
+                return Err(unsupported(format!("{}: compressed image data in a .npy (NumPy minor version {minor})", p.display())));
+            }
+            if ext == "npyz" {
+                compression = match minor {
+                    1 | 5 => minor,
+                    0 => return Err(corrupt(format!("{}: a .npyz file without compression (minor version 0)", p.display()))),
+                    2 => return Err(unsupported(format!("{}: zlib-compressed image data (not read yet: no sample)", p.display()))),
+                    3 => return Err(unsupported(format!("{}: lz4-compressed image data (not read yet: no sample)", p.display()))),
+                    4 => return Err(unsupported(format!("{}: JetRaw-compressed image data (not read yet)", p.display()))),
+                    m => return Err(corrupt(format!("{}: compression {m}", p.display()))),
+                };
             }
             if descr != "<u2" || fortran {
                 return Err(unsupported(format!("{}: data type {descr:?}{} (uint16 is read)", p.display(), if fortran { ", Fortran order" } else { "" })));
@@ -273,7 +331,23 @@ fn group(folder: &Path) -> Result<Group> {
                 return Err(corrupt(format!("{}: shape {shape:?}, the record says {want:?}", p.display())));
             }
             let size = std::fs::metadata(&p).map_err(|e| io(&p, e))?.len();
-            if offset + want.iter().product::<u64>() * 2 > size {
+            if ext == "npyz" {
+                // one (position, length) pair per plane after the header
+                use std::io::{Read, Seek, SeekFrom};
+                let n = want[0] as usize;
+                let mut f = std::fs::File::open(&p).map_err(|e| io(&p, e))?;
+                let mut d = vec![0u8; 16 * n];
+                f.seek(SeekFrom::Start(offset)).and_then(|_| f.read_exact(&mut d))
+                    .map_err(|_| Error::new(ErrorKind::Truncated, format!("{}: its block table ends early", p.display())))?;
+                let table: Vec<(u64, u64)> = d.as_chunks::<16>().0.iter()
+                    .map(|e| (u64::from_le_bytes(e[..8].try_into().unwrap()), u64::from_le_bytes(e[8..].try_into().unwrap())))
+                    .collect();
+                let data_start = offset + 16 * n as u64;
+                if let Some((k, (pos, len))) = table.iter().enumerate().find(|(_, (pos, len))| pos + len > size || *pos < data_start) {
+                    return Err(corrupt(format!("{}: block {k} at {pos} + {len} lies outside the file's data", p.display())));
+                }
+                blocks.push(table);
+            } else if offset + want.iter().product::<u64>() * 2 > size {
                 return Err(Error::new(ErrorKind::Truncated, format!("{}: {size} bytes hold fewer values than its shape", p.display())));
             }
             offsets.push(offset);
@@ -293,6 +367,9 @@ fn group(folder: &Path) -> Result<Group> {
         stage_positions,
         one_file_per_channel: one_file,
         offsets,
+        compression,
+        blocks,
+        listed_timepoints,
     })
 }
 
@@ -317,8 +394,9 @@ pub fn open(path: &Path) -> Result<Slide> {
 }
 
 impl Group {
-    /// Planes `z0..z1` of channel `c` at time point `t` into `out` (uint16, native order).
-    pub fn read(&self, c: u64, t: u64, z0: u64, z1: u64, out: &mut [u8]) -> Result<()> {
+    /// Planes `z0..z1` of channel `c` at time point `t` into `out` (uint16, native order);
+    /// `inflate` uncompresses the zstd blocks of a compressed slide.
+    pub fn read(&self, c: u64, t: u64, z0: u64, z1: u64, out: &mut [u8], inflate: Inflate) -> Result<()> {
         use std::io::{Read, Seek, SeekFrom};
         if c >= self.channels || t >= self.timepoints || z0 >= z1 || z1 > self.planes {
             return Err(corrupt(format!("channel {c}, time point {t}, planes {z0}..{z1}")));
@@ -329,6 +407,28 @@ impl Group {
         }
         let (file_t, index) = if self.one_file_per_channel { (0, c as usize) } else { (t, (c * self.timepoints + t) as usize) };
         let first = if self.one_file_per_channel { t } else { z0 };
+        if self.compression != 0 {
+            let p = data_file(&self.folder, c, file_t, "npyz");
+            let mut f = std::fs::File::open(&p).map_err(|e| io(&p, e))?;
+            for (k, dst) in out.chunks_exact_mut(plane as usize).enumerate() {
+                let block = first + k as u64;
+                let (pos, len) = self.blocks[index][block as usize];
+                let mut raw = vec![0u8; len as usize];
+                f.seek(SeekFrom::Start(pos)).and_then(|_| f.read_exact(&mut raw)).map_err(|e| io(&p, e))?;
+                let data = match self.compression {
+                    1 => inflate(&raw, plane as usize).map_err(|e| corrupt(format!("{}: block {block}: {e}", p.display())))?,
+                    _ => unrle(&raw, (plane / 2) as usize),
+                };
+                if data.len() != plane as usize {
+                    return Err(corrupt(format!("{}: block {block} holds {} bytes, a plane {plane}", p.display(), data.len())));
+                }
+                dst.copy_from_slice(&data);
+            }
+            if cfg!(target_endian = "big") {
+                crate::swap::swap_units(out, 2);
+            }
+            return Ok(());
+        }
         let p = data_file(&self.folder, c, file_t, "npy");
         let mut f = std::fs::File::open(&p).map_err(|e| io(&p, e))?;
         f.seek(SeekFrom::Start(self.offsets[index] + first * plane)).map_err(|e| io(&p, e))?;

@@ -20,10 +20,12 @@
 //! - `Image/Scaling/Contents`: version, name, then per axis x, y, z: factor, unit code (76:
 //!   micrometres), empty, two values.
 //!
-//! An image is one tile (z, c, t planes); a file without tiles is one image. Read: 8-bit
-//! (pixel format 3) and 16-bit (pixel format 4) grey; other pixel formats (colour, 32-bit,
-//! floating point) are refused (no sample), as are items of depth > 1 and index tags this
-//! reader does not know varying between items.
+//! An image is one tile (z, c, t planes); a file without tiles is one image. Channels are
+//! ranked by the numbers the items give (they number channels within the experiment's list).
+//! Read: 8-bit (pixel format 3) and 16-bit (4) grey, 8-bit (1) and 16-bit (8) colour stored
+//! B, G, R and read as R, G, B; other pixel formats (32-bit, floating point) are refused (no
+//! sample), as are items of depth > 1 and index tags this reader does not know varying
+//! between items.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -118,6 +120,12 @@ fn variant(b: &[u8], i: &mut usize) -> Option<Value> {
     Some(match vt {
         0 | 1 => Value::Empty,
         2 => Value::Int(i16::from_le_bytes(take(b, i, 2)?.try_into().ok()?) as i64),
+        16 => Value::Int(take(b, i, 1)?[0] as i8 as i64),
+        17 => Value::Int(take(b, i, 1)?[0] as i64),
+        18 => Value::Int(u16::from_le_bytes(take(b, i, 2)?.try_into().ok()?) as i64),
+        10 => Value::Int(i32::from_le_bytes(take(b, i, 4)?.try_into().ok()?) as i64),
+        6 => Value::Float(i64::from_le_bytes(take(b, i, 8)?.try_into().ok()?) as f64 / 10_000.0),
+        21 => Value::Int(u64::from_le_bytes(take(b, i, 8)?.try_into().ok()?) as i64),
         11 => Value::Bool(i16::from_le_bytes(take(b, i, 2)?.try_into().ok()?) != 0),
         3 | 22 => Value::Int(i32::from_le_bytes(take(b, i, 4)?.try_into().ok()?) as i64),
         19 | 23 => Value::Int(u32_(take(b, i, 4)?) as i64),
@@ -181,8 +189,14 @@ pub struct Zvi {
     pub path: PathBuf,
     pub width: u64,
     pub height: u64,
+    /// numpy's name for one sample's type
     pub dtype: &'static str,
+    /// bytes per pixel (all its samples)
     pub itemsize: u64,
+    /// 1 grey, 3 colour (read as R, G, B)
+    pub samples: u64,
+    /// the channel numbers the items give, in order: channel c of the image is `channel_numbers[c]`
+    pub channel_numbers: Vec<u64>,
     pub valid_bits: u32,
     pub pixel_format: u32,
     /// sizes t, c, z (shared by every image)
@@ -299,10 +313,13 @@ pub fn open(path: &Path) -> Result<Zvi> {
         planes.push((s, offset));
     }
     let (pixel_format, itemsize, valid_bits) = format.unwrap();
-    let dtype = match (pixel_format, itemsize) {
-        (3, 1) => "uint8",
-        (4, 2) => "uint16",
-        (f, b) => return Err(unsupported(format!("{at}: pixel format {f} ({b} bytes per pixel) is not read yet (only 8- and 16-bit grey)"))),
+    // pixel formats 3 and 4 grey; 1 and 8 colour stored B, G, R (read as R, G, B)
+    let (dtype, samples) = match (pixel_format, itemsize) {
+        (3, 1) => ("uint8", 1),
+        (4, 2) => ("uint16", 1),
+        (1, 3) => ("uint8", 3),
+        (8, 6) => ("uint16", 3),
+        (f, b) => return Err(unsupported(format!("{at}: pixel format {f} ({b} bytes per pixel) is not read yet (8- and 16-bit grey and colour are)"))),
     };
     let index = |t: &BTreeMap<i64, Value>, id: i64| -> Result<u64> {
         match t.get(&id) {
@@ -316,12 +333,23 @@ pub fn open(path: &Path) -> Result<Zvi> {
             return Err(unsupported(format!("{at}: index tag {id} varies between items ({seen:?}): not read yet")));
         }
     }
+    // channels by rank: the items number them within the experiment's channel list (2 of 4
+    // channels acquired: numbers 1 and 3)
+    let mut channel_numbers: Vec<u64> = Vec::new();
+    for (t, _) in &found {
+        let ci = index(t, TAG_C)?;
+        if !channel_numbers.contains(&ci) {
+            channel_numbers.push(ci);
+        }
+    }
+    channel_numbers.sort_unstable();
     let mut sizes = [1u64; 3];
     let mut by_tile: BTreeMap<i64, ZviImage> = BTreeMap::new();
     let mut channels: BTreeMap<u64, ChannelInfo> = BTreeMap::new();
     let mut acquired: Option<f64> = None;
     for (t, plane) in &found {
-        let (ti, ci, zi) = (index(t, TAG_T)?, index(t, TAG_C)?, index(t, TAG_Z)?);
+        let (ti, zi) = (index(t, TAG_T)?, index(t, TAG_Z)?);
+        let ci = channel_numbers.binary_search(&index(t, TAG_C)?).unwrap() as u64;
         let tile = index(t, TAG_TILE)? as i64;
         sizes = [sizes[0].max(ti + 1), sizes[1].max(ci + 1), sizes[2].max(zi + 1)];
         let im = by_tile.entry(tile).or_insert_with(|| ZviImage {
@@ -360,7 +388,7 @@ pub fn open(path: &Path) -> Result<Zvi> {
         }
     }
     Ok(Zvi {
-        path: path.to_path_buf(), width, height, dtype, itemsize, valid_bits, pixel_format, sizes,
+        path: path.to_path_buf(), width, height, dtype, itemsize, samples, channel_numbers, valid_bits, pixel_format, sizes,
         images: by_tile.into_values().collect(), channels, pixel_sizes, acquired, planes,
     })
 }
@@ -388,6 +416,14 @@ impl Zvi {
                         Some(&p) => {
                             let (s, offset) = &self.planes[p];
                             read_stream(&self.path, s, *offset, dst)?;
+                            if self.samples == 3 {
+                                // B, G, R -> R, G, B
+                                let ss = (self.itemsize / 3) as usize;
+                                for px in dst.chunks_exact_mut(self.itemsize as usize) {
+                                    let (b, rest) = px.split_at_mut(ss);
+                                    b.swap_with_slice(&mut rest[ss..2 * ss]);
+                                }
+                            }
                         }
                         None => dst.fill(0),
                     }

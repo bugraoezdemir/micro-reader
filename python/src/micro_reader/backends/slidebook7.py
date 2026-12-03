@@ -1,4 +1,4 @@
-"""3i SlideBook 7 (``.sldy`` with its ``.dir`` folder), read in Rust (crate
+"""3i SlideBook 7 (``.sldy``, or ``.sldyz`` with compressed data, and its ``.dir`` folder), read in Rust (crate
 micro-reader-formats, module ``slidebook7``).
 
 - One image per image group (capture), in the order of their index: t, c, z, y, x, uint16 as
@@ -7,14 +7,20 @@ micro-reader-formats, module ``slidebook7``).
   exposure's x factor), z from the interplane spacing, channel names from the channel
   definitions, as 3i's own reader computes them. The capture's info text, lens, exposure
   times and stage positions are in the image's ``_extra`` dict.
-- Not read yet (no sample): compressed data (``.npyz``), montages of several stage positions.
+- Compressed data (``.npyz``): zstd and run-length are read; zlib, lz4 and JetRaw are
+  refused (3i's own reader leaves them out too).
+- A slide copy with fewer time-point files than its record lists reads the time points
+  present, with a ``MissingImagesWarning``.
+- Not read yet (no sample): montages of several stage positions.
 """
 from __future__ import annotations
+
+import warnings
 
 import numpy as np
 
 from .._base import File, Image
-from .._errors import CorruptFileError, UnsupportedFormatError
+from .._errors import CorruptFileError, MissingImagesWarning, UnsupportedFormatError
 from .._metadata import Channel, Metadata, quantity
 
 NAME = "slidebook7"
@@ -28,8 +34,8 @@ _CORE = _core is not None and hasattr(_core, "SlideBook7Model")
 
 
 def sniff(head: bytes, path: str) -> bool:
-    """The ``.sldy`` suffix and a ``CSlideRecord70`` record."""
-    return _CORE and path.lower().endswith(".sldy") and _core.sldy_is(head)
+    """The ``.sldy`` (``.sldyz``: compressed data) suffix and a ``CSlideRecord70`` record."""
+    return _CORE and path.lower().endswith((".sldy", ".sldyz")) and _core.sldy_is(head)
 
 
 def _error(path, exc):
@@ -46,7 +52,8 @@ class _SlideBookImage(Image):
         self._file, self._g, self._info = sfile, g, info
         self._closed = False
         self._extra = {k: info[k] for k in ("name", "unique_id", "info", "lens", "magnification",
-                                            "exposure_times", "stage_positions")}
+                                            "exposure_times", "stage_positions", "compression",
+                                            "listed_timepoints")}
 
     def _read_block(self, block):
         if self._closed:
@@ -85,7 +92,13 @@ class _SlideBookFile(File):
 
     def __init__(self, path: str, model):
         self._model = model
-        super().__init__(path, [_SlideBookImage(self, g, info) for g, info in enumerate(model.groups())])
+        groups = model.groups()
+        for info in groups:
+            if info["listed_timepoints"] is not None:
+                warnings.warn(MissingImagesWarning(
+                    f"{path!r}: capture {info['name']!r} lists {info['listed_timepoints']} time points, its folder "
+                    f"holds files for {info['shape'][0]}: reading those"), stacklevel=4)
+        super().__init__(path, [_SlideBookImage(self, g, info) for g, info in enumerate(groups)])
 
     def _mosaic_levels(self, series, images):
         return None

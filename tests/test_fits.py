@@ -124,3 +124,73 @@ def test_nasa_samples_equal_their_datamin_datamax():
         if "IUE" not in os.path.basename(p):                       # tables only
             with micro_reader.open(p) as f:
                 assert all(im.read().size for im in f.images)
+
+
+STORED = {8: ">u1", 16: ">i2", 32: ">i4", 64: ">i8", -32: ">f4", -64: ">f8"}
+UNSIGNED = {16: 32768, 32: 2147483648, 64: 9223372036854775808}
+
+
+def plain_images(path):
+    """The image HDUs as the FITS standard lays them out: 2880-byte blocks of 80-character
+    cards up to END, then NAXISn values of BITPIX, big endian (the unsigned BZERO convention
+    read unsigned); other HDUs stepped over by their size."""
+    d = open(path, "rb").read()
+    at, out = 0, []
+    while at + 2880 <= len(d):
+        cards, done = {}, False
+        while not done:
+            block = d[at:at + 2880]
+            if len(block) < 2880:
+                return out
+            at += 2880
+            for k in range(36):
+                c = block[80 * k:80 * k + 80].decode("ascii", "replace")
+                if c[:8].strip() == "END":
+                    done = True
+                    break
+                if c[8:10] == "= ":
+                    cards.setdefault(c[:8].strip(), c[10:].split("/")[0].strip().strip("'").strip())
+        naxis = int(cards.get("NAXIS", 0))
+        dims = [int(cards[f"NAXIS{k}"]) for k in range(1, naxis + 1)]
+        bitpix = int(cards["BITPIX"])
+        n = int(np.prod(dims, dtype=np.int64)) if dims else 0
+        size = abs(bitpix) // 8 * int(cards.get("GCOUNT", 1)) * (int(cards.get("PCOUNT", 0)) + n)
+        image = (cards.get("SIMPLE") == "T" or cards.get("XTENSION", "").strip() == "IMAGE") and n and cards.get("GROUPS") != "T"
+        if image:
+            a = np.frombuffer(d[at:at + abs(bitpix) // 8 * n], STORED[bitpix]).reshape(dims[::-1])
+            if bitpix in UNSIGNED and float(cards.get("BZERO", 0)) == UNSIGNED[bitpix]:
+                u = a.dtype.str.replace("i", "u")
+                a = a.view(u) ^ np.array(1 << (bitpix - 1), u)
+            out.append(a)
+        at += -(-size // 2880) * 2880
+    return out
+
+
+SOURCES = sorted(glob.glob(os.path.join(os.environ.get("MICROSCOPY_DATA", os.path.expanduser("~/Desktop/data/microscopy")),
+                                        "formats", "fits", "*", "*.fits")))
+
+
+@pytest.mark.parametrize("path", SOURCES or [None], ids=lambda p: os.path.basename(p) if p else "none")
+def test_every_sample_equals_a_plain_reading(path):
+    """Every FITS sample of every source (NASA, astropy, ccdproc, sunpy, reproject ...): its
+    images equal the standard's layout read with numpy; a file without one is refused, naming
+    what it holds (tile-compressed images, random groups, tables)."""
+    if path is None:
+        pytest.skip("no FITS samples")
+    refs = plain_images(path)
+    if not refs:
+        with pytest.raises(UnsupportedFormatError, match="without image data"):
+            micro_reader.open(path)
+        return
+    with micro_reader.open(path) as f:
+        got = [np.asarray(im[:]) for im in f.images]
+    assert len(got) == len(refs)
+    for g, r in zip(got, refs):
+        np.testing.assert_array_equal(g.reshape(-1), r.reshape(-1))
+
+
+@pytest.mark.skipif(not any("m13_rice" in p for p in SOURCES), reason="astropy's FITS test files not present")
+def test_a_tile_compressed_image_is_named():
+    p = next(p for p in SOURCES if "m13_rice" in p)
+    with pytest.raises(UnsupportedFormatError, match="tile-compressed image"):
+        micro_reader.open(p)

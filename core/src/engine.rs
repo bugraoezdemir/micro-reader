@@ -174,7 +174,9 @@ pub struct Scaled {
 
 impl Codec {
     pub fn check(&self) -> Result<(), String> {
-        if ![1, 2, 4, 8].contains(&self.itemsize) || self.samples == 0 {
+        // 16-byte samples (complex128) only stored as they are: no codec or swap defines them
+        let raw16 = self.itemsize == 16 && self.kind == Kind::Raw;
+        if !([1, 2, 4, 8].contains(&self.itemsize) || raw16) || self.samples == 0 {
             return Err(format!("codec {:?}: {} samples of {} bytes", self.kind, self.samples,
                                self.itemsize));
         }

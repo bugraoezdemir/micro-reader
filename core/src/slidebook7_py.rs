@@ -1,6 +1,7 @@
 //! 3i SlideBook 7 (crate micro-reader-formats, module slidebook7) for Python: `SlideBook7Model`,
 //! the slide's image groups and their planes read in Rust (new format: Rust only).
 
+use micro_reader_codecs::decode;
 use micro_reader_formats::slidebook7::{self, Slide};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
@@ -25,7 +26,9 @@ impl SlideBook7Model {
 
     /// The image groups: [{"name", "unique_id", "info", "folder", "shape" (t, c, z, y, x),
     /// "pixel_size" (µm or None), "plane_spacing" (µm or None), "channel_names",
-    /// "exposure_times" (ms), "lens", "magnification", "stage_positions" [(x, y, z)]}].
+    /// "exposure_times" (ms), "lens", "magnification", "stage_positions" [(x, y, z)],
+    /// "compression" (0 plain, 1 zstd, 5 run-length), "listed_timepoints" (the record's number
+    /// when fewer time-point files are present, else None)}].
     fn groups<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let out = PyList::empty(py);
         for g in &self.s.groups {
@@ -42,6 +45,8 @@ impl SlideBook7Model {
             d.set_item("lens", &g.lens)?;
             d.set_item("magnification", g.magnification)?;
             d.set_item("stage_positions", g.stage_positions.iter().map(|p| (p[0], p[1], p[2])).collect::<Vec<_>>())?;
+            d.set_item("compression", g.compression)?;
+            d.set_item("listed_timepoints", g.listed_timepoints)?;
             out.append(d)?;
         }
         Ok(out)
@@ -59,7 +64,12 @@ impl SlideBook7Model {
         let (addr, len) = (buf.buf_ptr() as usize, buf.len_bytes());
         py.detach(|| {
             let out = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) };
-            group.read(c, t, z0, z1, out)
+            group.read(c, t, z0, z1, out, &|data: &[u8], size: usize| {
+                let mut o = vec![0u8; size];
+                let n = decode::zstd(data, &mut o)?;
+                o.truncate(n);
+                Ok(o)
+            })
         }).map_err(to_py_err)
     }
 }

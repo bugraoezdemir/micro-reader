@@ -69,6 +69,8 @@ fn dtype_of(code: i16) -> Option<(&'static str, usize, usize)> {
         1280 => ("uint64", 8, 1),
         128 => ("uint8", 1, 3),
         2304 => ("uint8", 1, 4),
+        32 => ("complex64", 8, 1),
+        1792 => ("complex128", 16, 1),
         _ => return None,
     })
 }
@@ -170,7 +172,7 @@ pub fn open(path: &Path) -> Result<Nifti> {
         intent = if version > 0 { i16_at(68) } else { 0 };
         descrip = String::from_utf8_lossy(&b[148..228]).trim_end_matches('\0').to_string();
     }
-    let (dtype, itemsize, samples) = dtype_of(datatype).ok_or_else(|| unsupported(format!("NIfTI: datatype {datatype} (complex or not a pixel type)")))?;
+    let (dtype, itemsize, samples) = dtype_of(datatype).ok_or_else(|| unsupported(format!("NIfTI: datatype {datatype} (not a pixel type read here: float128, complex256)")))?;
     let ndim = dims[0];
     if !(1..=7).contains(&ndim) {
         return Err(corrupt(format!("NIfTI: dim[0] = {ndim}")));
@@ -257,7 +259,9 @@ impl Nifti {
             f.read_exact(out).map_err(|e| io(&self.data_path, e))?;
         }
         if self.big_endian != cfg!(target_endian = "big") && self.itemsize > 1 {
-            crate::swap::swap_units(out, self.itemsize);
+            // complex values swap per part (real, imaginary)
+            let unit = if self.dtype.starts_with("complex") { self.itemsize / 2 } else { self.itemsize };
+            crate::swap::swap_units(out, unit);
         }
         Ok(())
     }

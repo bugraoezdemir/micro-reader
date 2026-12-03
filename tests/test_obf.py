@@ -201,3 +201,30 @@ def test_samples():
         assert set(x) == set(y)
         for k in x:                                             # chunked v6 = contiguous v4
             np.testing.assert_array_equal(np.asarray(x[k][:]), np.asarray(y[k][:]))
+
+
+STACK_TYPES = {0x01: "u1", 0x02: "i1", 0x04: "<u2", 0x08: "<i2", 0x10: "<u4", 0x20: "<i4", 0x40: "<f4", 0x80: "<f8"}
+OTHER_SOURCES = sorted(glob.glob(os.path.join(ROOT, "zenodo-*", "*.obf")))
+
+
+@pytest.mark.parametrize("path", OTHER_SOURCES or [None], ids=lambda p: os.path.basename(p) if p else "none")
+def test_other_sources_equal_their_stored_stacks(path):
+    """Zenodo OBF files of other labs (STED of embryos and mitochondria, a simulated ISM set):
+    each image equals its stack's stored data, decoded with Python's zlib in the stored type."""
+    if path is None:
+        pytest.skip("no other OBF sources")
+    d = open(path, "rb").read()
+    pos, stacks = struct.unpack_from("<Q", d, 14)[0], []
+    while pos:
+        dtype, comp = struct.unpack_from("<II", d, pos + 324)
+        nl, dl = struct.unpack_from("<II", d, pos + 336)
+        disk, nxt = struct.unpack_from("<QQ", d, pos + 352)
+        data = pos + 368 + nl + dl
+        stored = d[data:data + disk]
+        stacks.append(np.frombuffer(zlib.decompressobj().decompress(stored) if comp == 1 else stored, STACK_TYPES[dtype]))
+        pos = nxt
+    with micro_reader.open(path) as f:
+        got = [np.asarray(im[:]).reshape(-1) for im in f.images]
+    assert len(got) == len(stacks)
+    for g, ref in zip(got, stacks):
+        np.testing.assert_array_equal(g, ref[:g.size])

@@ -126,7 +126,7 @@
   - **Metadata:** pixel sizes from the image's scaling (micrometres; z for a z stack),
     channel names, colours, excitation and emission wavelengths; the tiles' stage
     positions and grid places, exposure times and valid bits in `_extra`.
-  - **Refused** (no sample): colour, 32-bit and floating-point pixel formats, items holding
+  - **Refused** (no sample): 32-bit and floating-point pixel formats, items holding
     several planes, other index tags that vary.
   - **Checked** on OpenSlide's five Zeiss test slides (HER2 FISH z stacks and merged
     images, a 126-tile mosaic): the 24-byte pixel header before every plane matches the
@@ -156,6 +156,39 @@
   Y (and Z) dimensions, in Rust and on the Python reference route alike. The structure (t, c,
   z) was already read. Checked on three such TIFFs (written by Andor iQ, which uses the same
   header) against tifffile; no file written by FluoView itself was found.
+
+### Changed (a second sample hunt, 2026-12-03)
+
+A format now counts as done only when its reader was checked on at least 3 files from at
+least 2 independent sources. A second hunt (the BioImage Archive file by file, GitHub,
+Zenodo, figshare, Harvard Dataverse, EMPIAR, library test data) brought new sources, and
+reading them found and fixed:
+
+- **Zeiss ZVI:** colour images (8-bit, pixel format 1, and 16-bit, pixel format 8; stored B,
+  G, R, read as R, G, B with axes `t c z y x s`), checked against each file's own
+  thumbnail; channels ranked by the numbers the items give (ZVI numbers them within the
+  experiment's channel list: a file holding channels 1 and 3 read four channels, two
+  empty); value types I1, UI1, UI2, UI8, CY and ERROR in the tag streams (a UI2 tag ended
+  the tag stream early). Now 23 files from 12 sources.
+- **3i SlideBook 7:** compressed slides (`.sldyz`, `.npyz`): zstd (3i's own sample) and
+  run-length, after 3i's reader; zlib, lz4 and JetRaw are refused, as 3i's reader leaves
+  them out. A slide copy holding fewer time-point files than its record lists (bioio-sldy's
+  trimmed test slides) reads the time points present, with a `MissingImagesWarning`. Every
+  plane of five slides from four sources equals SlideBook's stored histograms.
+- **Gatan DM:** complex images (types 3 and 13; the pixel data's struct arrays were
+  counted in elements, not bytes); the read engine takes 16-byte raw samples. All 115
+  files of rosettasciio's and openNCEM's test sets that ncempy reads equal ncempy.
+- **NIfTI:** complex data (types 32 and 1792), swapped per part in big-endian files.
+- **FITS:** a file without image HDUs is refused naming what it holds (a tile-compressed
+  image, random groups, no data); `File.hdus` unchanged. 25 files of seven sources equal a
+  plain reading of the standard.
+- **SDT:** the sample check reads stored and zip-compressed data blocks alike; 11 files of
+  five labs equal their stored counts (one Charité file holds no counts at all).
+- New reference checks for SPIDER (EMPIAR micrographs, both byte orders), SIF (AndorSIF.jl's
+  expected values, Andor's exports beside sifreader's files), OBF (STED sets of three
+  other labs), JPEG (Pillow), ScanImage and QPTIFF (tifffile), Leica SCN and Philips TIFF
+  slides (tifffile, OpenSlide) and Bio-Rad PIC (CCDB stacks against their bytes):
+  `tests/test_second_sources.py` and the formats' own tests.
 
 ## 0.6.0 (2026-12-02)
 

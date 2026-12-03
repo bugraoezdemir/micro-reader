@@ -2,13 +2,15 @@
 from a layout worked out from the files themselves (no public specification).
 
 - One image per tile (index ``tile``; a file without tiles is one image, index ``series``),
-  axes ``t c z y x``; 8- and 16-bit grey. A plane the file lacks reads as zeros.
+  axes ``t c z y x``; 8- and 16-bit grey, and 8- and 16-bit colour (axes ``t c z y x s``,
+  R, G, B; stored B, G, R). Channels ranked by the numbers the items give (kept in
+  ``_extra["channel_numbers"]``). A plane the file lacks reads as zeros.
 - Metadata: pixel sizes from the image's scaling (micrometres; z only for a z stack), channel
   names, colours, excitation and emission wavelengths. The tiles' stage positions and grid
   places, the exposure times and the valid bits are in the image's ``_extra`` dict.
 - *tiles* changes nothing yet: the tiles of a mosaic are separate images (where the stored
   stage position sits in a tile is not known).
-- Refused (no sample): colour, 32-bit and floating-point pixel formats, items holding several
+- Refused (no sample): 32-bit and floating-point pixel formats, items holding several
   planes, index tags other than z, channel, time and tile that vary.
 """
 from __future__ import annotations
@@ -47,18 +49,22 @@ class _ZviImage(Image):
     def __init__(self, zfile: "_ZviFile", k: int, info: dict, tiled: bool):
         one = info["images"][k]
         index = {"tile": k} if tiled else {"series": 0}
-        super().__init__(k, "tczyx", tuple(int(v) for v in info["shape"]), np.dtype(info["dtype"]), index=index)
+        shape = tuple(int(v) for v in info["shape"])
+        samples = int(info["samples"])
+        axes, shape = ("tczyx", shape) if samples == 1 else ("tczyxs", shape + (samples,))
+        super().__init__(k, axes, shape, np.dtype(info["dtype"]), index=index)
         self._file, self._k, self._info = zfile, k, info
         self._closed = False
         self._extra = {"tile": one["tile"], "column": one["column"], "row": one["row"], "stage_position_um": one["stage"],
                        "planes": one["planes"], "valid_bits": info["valid_bits"], "pixel_format": info["pixel_format"],
-                       "exposure_ms": [c["exposure_ms"] for c in info["channels"]], "acquired_ole_date": info["acquired"]}
+                       "exposure_ms": [c["exposure_ms"] for c in info["channels"]], "acquired_ole_date": info["acquired"],
+                       "channel_numbers": info["channel_numbers"]}
 
     def _read_block(self, block):
         if self._closed:
             raise ValueError("this ZVI image has been closed: its file was closed "
                              "(File.close() or the end of a with block)")
-        ts, cs, zs, ys, xs = block
+        ts, cs, zs, ys, xs = block[:5]
         planes = np.empty((ts.stop - ts.start, cs.stop - cs.start, zs.stop - zs.start) + self.shape[3:],
                           dtype=self.dtype)
         try:
@@ -66,7 +72,7 @@ class _ZviImage(Image):
                                    planes.reshape(-1).view(np.uint8))
         except (ValueError, OSError) as exc:
             raise _error(self._file.path, exc) from None
-        return planes[..., ys, xs], planes.nbytes
+        return planes[(slice(None),) * 3 + (ys, xs) + tuple(block[5:])], planes.nbytes
 
     def _read_metadata(self):
         sx, sy, sz = self._info["pixel_sizes"]

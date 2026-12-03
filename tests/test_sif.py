@@ -129,3 +129,47 @@ def test_samples_equal_andors_exports():
         np.testing.assert_allclose(_sif(*sif).ravel(), _asc(*asc)[:, 1], rtol=5e-6, atol=0.5)
     csv = np.loadtxt(os.path.join(ROOT, "public_testdata", "cli", "reference", "cli-0.csv"), delimiter=",", skiprows=1)
     np.testing.assert_array_equal(_sif("public_testdata", "cli", "cli-0.sif").ravel(), csv[:, 1])
+
+
+DATA = os.path.join(os.environ.get("MICROSCOPY_DATA", os.path.expanduser("~/Desktop/data/microscopy")), "formats", "sif")
+
+
+@pytest.mark.skipif(not os.path.isdir(os.path.join(DATA, "juliaio-andorsif")), reason="AndorSIF.jl test files not present")
+def test_andorsif_jl_expected_values():
+    """The values AndorSIF.jl's own tests expect (Julia indexes x first, from 1)."""
+    with micro_reader.open(os.path.join(DATA, "juliaio-andorsif", "1d_testfile.sif")) as f:
+        a = f.images[0].read().ravel()
+    assert list(a[:2]) == [789, 783] and list(a[-2:]) == [765, 768] and a.size == 512
+    with micro_reader.open(os.path.join(DATA, "juliaio-andorsif", "test_multiframe.sif")) as f:
+        m = f.images[0].read()[:, 0, 0]                            # t, y, x
+    assert m.shape == (10, 51, 121) and 0 <= m.min() and m.max() < 1024
+    np.testing.assert_array_equal(m[0, :2, :2].T, [[494, 503], [483, 500]])
+    np.testing.assert_array_equal(m[-1, -2:, -2:].T, [[518, 500], [524, 502]])
+
+
+@pytest.mark.skipif(not os.path.isdir(os.path.join(DATA, "lightingghost-sifreader")), reason="sifreader test files not present")
+@pytest.mark.parametrize("name", ["test_image", "test_sequence", "test_spectrum"])
+def test_sifreaders_files_equal_andors_exports(name):
+    """Andor's .asc export: per x, its axis value and the column's values; a sequence's
+    frames follow one another as blocks of lines."""
+    rows = []
+    for line in open(os.path.join(DATA, "lightingghost-sifreader", f"{name}.asc")).read().strip().splitlines():
+        try:
+            rows.append([float(v) for v in line.split()])
+        except ValueError:
+            break
+    t = np.array([r for r in rows if r])[:, 1:]                    # (frames x x) lines of y values
+    with micro_reader.open(os.path.join(DATA, "lightingghost-sifreader", f"{name}.sif")) as f:
+        a = f.images[0].read()[:, 0, 0]                            # t, y, x
+    n, h, w = a.shape
+    assert t.shape == (n * w, h)
+    np.testing.assert_array_equal(t.reshape(n, w, h).transpose(0, 2, 1), a)
+
+
+@pytest.mark.parametrize("path", sorted(glob.glob(os.path.join(DATA, "*", "**", "*.sif"), recursive=True)) or [None],
+                         ids=lambda p: os.path.basename(p) if p else "none")
+def test_every_source_opens(path):
+    if path is None:
+        pytest.skip("no SIF samples")
+    with micro_reader.open(path) as f:
+        assert f.backend == "sif" and np.isfinite(f.images[0].read()).all()

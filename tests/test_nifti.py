@@ -52,6 +52,19 @@ def test_round_trip(tmp_path, kind, name, order):
             assert im.metadata.pixel_sizes["t"] == micro_reader.Quantity(1.5, "second")
 
 
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+@pytest.mark.parametrize("order", ["<", ">"])
+def test_complex_values(tmp_path, dtype, order):
+    rng = np.random.default_rng(2)
+    data = (rng.random((6, 5, 3)) + 1j * rng.random((6, 5, 3))).astype(np.dtype(dtype).newbyteorder(order))
+    path = str(tmp_path / "c.nii")
+    nib.save(nib.Nifti1Image(data, np.eye(4)), path)
+    with micro_reader.open(path) as f:
+        im = f.images[0]
+        assert im.dtype == np.dtype(dtype)
+        np.testing.assert_array_equal(np.asarray(im[:]), _stored(path))
+
+
 def test_rgb_and_components(tmp_path):
     rgb = np.zeros((6, 4, 2), dtype=[("R", "u1"), ("G", "u1"), ("B", "u1")])
     rng = np.random.default_rng(1)

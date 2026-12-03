@@ -28,6 +28,11 @@ impl FitsModel {
         self.f.hdus.clone()
     }
 
+    /// Each HDU as a refusal names it ("BINTABLE (a tile-compressed image: not read yet)" ...).
+    fn hdu_labels(&self) -> Vec<String> {
+        self.f.labels.clone()
+    }
+
     /// The image HDUs: [{"hdu", "name", "dims" (NAXIS1..), "dtype", "bitpix", "unsigned"
     /// (the BZERO convention read), "cards" [(keyword, value text)]}].
     fn images<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
