@@ -313,7 +313,7 @@ micro-reader 0.0.1
   source: https://github.com/bugraoezdemir/micro-reader
   LICENSE: licence text [38]
 
-micro-reader-codecs 0.0.7
+micro-reader-codecs 0.0.8
   licence: MIT
   source: https://github.com/bugraoezdemir/micro-reader
   LICENSE: licence text [38]

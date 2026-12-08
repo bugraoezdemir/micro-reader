@@ -262,7 +262,7 @@ pub(crate) fn gather(src: &[u8], axes: &[(usize, usize)], item: usize, out: &mut
 /// `N` bytes of every pixel of `px` bytes in `src` (from its start), one after another
 /// into `dst`: one sample of interleaved pixels.
 pub(crate) fn pick<const N: usize>(dst: &mut [u8], src: &[u8], px: usize) {
-    for (k, o) in dst.chunks_exact_mut(N).enumerate() {
+    for (k, o) in dst.as_chunks_mut::<N>().0.iter_mut().enumerate() {
         let at = k * px;
         o.copy_from_slice(&src[at..at + N]);
     }
@@ -296,7 +296,7 @@ fn for_each_offset(axes: &[(usize, usize)], mut f: impl FnMut(usize)) {
 /// [`place`]'s item-by-item copy for items of `N` bytes: `buf` is taken in order, and
 /// each item lands `step` bytes after the one before along the innermost axis.
 fn scatter<const N: usize>(buf: &[u8], out: &mut [u8], outer: &[(usize, usize)], inner: usize, step: usize) {
-    let mut items = buf.chunks_exact(N);
+    let mut items = buf.as_chunks::<N>().0.iter();
     for_each_offset(outer, |d| {
         for (k, item) in items.by_ref().take(inner).enumerate() {
             let o = d + k * step;

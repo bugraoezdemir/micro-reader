@@ -298,6 +298,7 @@ fn crop_planes(buf: &[u8], planes: usize, (ny, nx): (u64, u64), px: usize,
 
 /// [`crop_planes`] of pixels of `s` samples of `item` bytes, keeping samples `ss` of each
 /// (one channel of an RGB picture: the block's samples range, `NativeFile::read`).
+#[allow(clippy::too_many_arguments)] // crop_planes' seven and the samples range
 fn crop_planes_samples(buf: &[u8], planes: usize, (ny, nx): (u64, u64), s: usize, item: usize,
                        (ys, xs): ((u64, u64), (u64, u64)), ss: (u64, u64), out: &mut [u8], mut at: usize) -> usize {
     if ss == (0, s as u64) {
@@ -668,7 +669,7 @@ pub(crate) fn ptu(path: &Path) -> Result<NativeFile> {
                         for (ci, ch) in cs.clone().enumerate() {
                             let at = ((((ti * bc + ci) * bz + zi) * bh + yi) * bw) * 2;
                             let row = &mut out[at..at + 2 * bw];
-                            for (o, i) in row.chunks_exact_mut(2).zip((first + ch * n..).step_by(step)) {
+                            for (o, i) in row.as_chunks_mut::<2>().0.iter_mut().zip((first + ch * n..).step_by(step)) {
                                 o.copy_from_slice(&counts[i].to_ne_bytes());
                             }
                         }
