@@ -1,12 +1,12 @@
 # Changelog
 
-## 0.7.0 (unreleased)
+## 0.7.0 (2026-12-08)
 
 Requires micro-reader-core `>=0.2.0,<0.3` (was `>=0.1.0,<0.2`): `File`, `Image`, the data
 classes, the exceptions and the settings functions are micro-reader-core's classes now (see
 Breaking changes). micro-reader-codecs stays `>=0.0.7,<0.1`; its 0.0.8 changes nothing in
-Python (its stream decoder became usable from Rust, for the reader crate). To be released
-with micro-reader-core 0.2.0 and micro-reader-codecs 0.0.8.
+Python (its stream decoder became usable from Rust, for the reader crate). Released with
+micro-reader-core 0.2.0 and micro-reader-codecs 0.0.8.
 
 ### New
 
