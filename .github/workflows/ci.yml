@@ -46,6 +46,19 @@ jobs:
           cargo test --locked
           cargo clippy --all-targets --locked -- -D warnings
 
+  reader:
+    # the read engine and the Rust API (reader/, Rust crate micro-reader, Workplan MR38):
+    # unit tests and clippy; micro-reader-core builds it into the Python module
+    name: reader crate (cargo test, clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: unit tests and clippy
+        working-directory: reader
+        run: |
+          cargo test --locked
+          cargo clippy --all-targets --locked -- -D warnings
+
   licences:
     name: licence notices current
     runs-on: ubuntu-latest

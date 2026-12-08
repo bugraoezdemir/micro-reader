@@ -13,6 +13,7 @@ import pytest
 import micro_reader
 from micro_reader import UnsupportedFormatError
 from micro_reader.backends import oir as oir_backend
+from _route import RUST, separate_reads  # noqa: E402
 
 from _oir_writer import write_oir
 
@@ -97,7 +98,7 @@ def decode_threads(request):
 @pytest.mark.parametrize("name", list(CASES))
 def test_matches_known_data(tmp_path, name, decode_threads, monkeypatch):
     # the exact path: no skipped columns are read (test_row_spans: merged rows)
-    monkeypatch.setattr(oir_backend, "SEPARATE_READ_BYTES", 0)
+    separate_reads(monkeypatch, oir_backend, 0)
     path, expected = _write(tmp_path, name)
     with micro_reader.open(path) as img:
         series = img.images[0]
@@ -128,8 +129,9 @@ def test_row_spans(tmp_path, name, decode_threads, monkeypatch):
         calls.clear()
         series[0, 0, 0, 2:30, 10:20]
         span = (27 * 53 + 10) / (28 * 10)
-        if type(series).__name__ == "RustOirImage":
-            # the engine reads one span per pixel block (MICRO_READER_OIR=rust): spans,
+        if RUST or type(series).__name__ == "RustOirImage":
+            # the engine reads one span per pixel block (MICRO_READER_OIR=rust, and the
+            # Rust route): spans,
             # not rows, and never more than the one span across blocks
             assert 1.0 < series.stats.over_read <= span + 1e-9
         else:

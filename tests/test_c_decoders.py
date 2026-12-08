@@ -15,6 +15,7 @@ import pytest
 
 from micro_reader import _codecs
 from micro_reader._errors import CorruptFileError
+from _route import RUST
 
 imagecodecs = pytest.importorskip("imagecodecs")
 native = _codecs._native
@@ -188,8 +189,10 @@ NDPI = [p for p in [
 #: the Rust route with tifffile blocked for micro-reader (MICRO_READER_TEST_NO_TIFFFILE,
 #: Workplan MR56 stage 6): tests of tifffile's own decoders do not apply
 TIFFFILE_DECODERS = pytest.mark.skipif(
-    os.environ.get("MICRO_READER_TEST_NO_TIFFFILE") == "1" and os.environ.get("MICRO_READER_TIFF", os.environ.get("MICRO_READER_ROUTE", "rust")) == "rust",
-    reason="tifffile's own decoders (tifffile blocked for micro-reader)")
+    RUST or (os.environ.get("MICRO_READER_TEST_NO_TIFFFILE") == "1"
+             and os.environ.get("MICRO_READER_TIFF", os.environ.get("MICRO_READER_ROUTE", "rust")) == "rust"),
+    reason="tifffile's own decoders (tifffile blocked for micro-reader; the Rust route has no tifffile "
+           "path: test_the_rust_route_refuses_what_only_tifffile_decodes)")
 
 
 @needs_turbo

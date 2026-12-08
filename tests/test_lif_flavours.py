@@ -17,6 +17,7 @@ import micro_reader  # noqa: E402
 from micro_reader import CorruptFileError  # noqa: E402
 from micro_reader.backends import lif  # noqa: E402
 
+from _route import RUST  # noqa: E402
 from _lif_writer import image, write_lifext, write_lof, write_xlef, write_xlif  # noqa: E402
 
 
@@ -195,7 +196,13 @@ def test_close_releases_frame_files(tree, decode_threads):
     for series in img.images:
         series[...]
     img.close()
-    assert not img._handles and not img._tiffs
+    # every file can be renamed (Windows refuses while a handle is open)
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            os.rename(p, str(p) + ".moved")
+            os.rename(str(p) + ".moved", p)
+    if not RUST:
+        assert not img._handles and not img._tiffs
 
 
 def test_concurrent_reads_of_frames(tree, decode_threads):

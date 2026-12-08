@@ -557,7 +557,7 @@ class _BdvMosaic(Mosaic):
         self._own_name = None
 
     def _read_metadata(self):
-        from dataclasses import replace
+        from .._types import replace
         md = self._tiles[0][0].metadata
         return replace(md, position={**md.position, **self._corner})
 

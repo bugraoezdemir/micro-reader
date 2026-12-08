@@ -11,6 +11,7 @@ PIL = pytest.importorskip("PIL")
 from PIL import GifImagePlugin, Image                            # noqa: E402
 
 import micro_reader                                              # noqa: E402
+from _route import RUST                                           # noqa: E402
 from micro_reader.backends import raster                         # noqa: E402
 
 pytestmark = pytest.mark.skipif(raster._core() is None, reason="micro-reader-core without raster_pixels")
@@ -33,7 +34,10 @@ def _read(path):
 
 
 def _facts(im):
-    """The raster image's decode facts (through an axes view, its source's)."""
+    """The Python raster reader's decode facts (through an axes view, its source's);
+    None on the Rust route, whose reader keeps them in the crate (the pixels show them)."""
+    if RUST:
+        return None
     return getattr(im, "source", im)._info.extra
 
 
@@ -91,7 +95,7 @@ def test_ascii_pnm(tmp_path):
     assert fmt == "pnm" and got.tolist() == [[1, 0, 1], [0, 0, 1]]
     got, im, _ = _read(tmp_path / "b.pgm")
     assert got.dtype == np.uint16 and got.tolist() == [[0, 999, 1000]]
-    assert _facts(im)["maxval"] == 1000                  # a fact, not applied
+    assert RUST or _facts(im)["maxval"] == 1000          # a fact, not applied (the values show it)
     got, _, _ = _read(tmp_path / "c.ppm")
     assert got.tolist() == [[[1, 2, 3]], [[4, 5, 6]]]
 
@@ -159,7 +163,7 @@ def test_gif_frames_against_pillow(tmp_path, name, frames, kw, palettes):
         assert im.axes.startswith("t") and im.shape[0] == len(ref)
     else:
         got = got[None]
-    if palettes is not None:
+    if palettes is not None and not RUST:
         assert _facts(im)["palettes"] == palettes
     np.testing.assert_array_equal(_as_rgb(got, im), ref)
 

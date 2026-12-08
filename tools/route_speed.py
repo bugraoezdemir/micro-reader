@@ -12,9 +12,16 @@ on). Per run: the open time; the memory the open file takes (RSS after open minu
 after the import); whether the file and its images are freed after close (weak
 references); and region reads up to a budget per file -- full-plane slabs and
 16 x 512 x 512 blocks at the start, middle and end of each image (a small image read
-whole) -- with their time and a checksum of the pixels, compared between the routes.
+whole) -- with their time and a checksum of the pixels, compared between the routes;
+then 16 x 16 and 256 x 256 windows of the first plane, 50 calls each (the per-call cost).
 Two rounds, the routes' order swapped in the second, so each route runs once with the
 file cached by the other; the faster of each route's two counts.
+
+With ``--axis file`` the two routes are instead ``MICRO_READER_FILE=python`` (the Python
+layer: ``_base``, ``_registry`` and the backends, with each format's default parser) and
+``MICRO_READER_FILE=rust`` (File and Image of the reader crate, micro-reader-core only);
+the per-format switches are left at their defaults on both. This is the measurement
+that decides whether the Rust route becomes the default (Workplan MR38).
 
 Results: ``<out>/runs.jsonl`` (one line per run; a run already there is not repeated:
 an interrupted night resumes) and ``<out>/summary.md`` (per family: medians of the
@@ -76,7 +83,25 @@ FAMILIES = [
     ("micromanager", ["formats/tiff/micromanager"], {"name": "metadata.txt"}, 1),
     ("bdv", ["formats/h5/bdv", "formats/h5/luxendo"], {"ext": (".xml",), "head": b"<SpimData"}, 2),
     ("hdf5", ["formats/h5", "formats/ims"], {"ext": (".h5", ".hdf5", ".ims")}, 2),
+    # formats behind the reader crate since 2026-12-04 (no per-format switch: --axis file only)
+    ("nifti", ["formats/nifti"], {"ext": (".nii", ".nii.gz", ".hdr")}, 2),
+    ("nrrd", ["formats/nrrd"], {"ext": (".nrrd", ".nhdr")}, 2),
+    ("ecat", ["formats/ecat"], {"ext": (".v",)}, 2),
+    ("amira", ["formats/amira"], {"ext": (".am",)}, 2),
+    ("obf", ["formats/obf"], {"ext": (".obf", ".msr")}, 2),
+    ("sdt", ["formats/sdt"], {"ext": (".sdt",)}, 2),
+    ("dcimg", ["formats/dcimg"], {"ext": (".dcimg",)}, 2),
+    ("gatan", ["formats/gatan"], {"ext": (".dm3", ".dm4")}, 2),
+    ("ptu", ["formats/ptu-flim"], {"ext": (".ptu",)}, 2),
+    ("mrxs", ["formats/mrxs"], {"ext": (".mrxs",)}, 2),
+    ("vms", ["formats/vms"], {"ext": (".vms",)}, 1),
+    ("dicom", ["formats/dicom"], {"ext": (".dcm",)}, 1),
+    ("cellh5", ["formats/cellh5"], {"ext": (".ch5",)}, 1),
+    ("omp2info", ["formats/oir"], {"ext": (".omp2info",)}, 1),
 ]
+
+#: the families of --axis format: those with a per-format switch
+FORMAT_FAMILIES = {s.lower() for s in SWITCHES}
 
 
 def candidates(family) -> list:
@@ -107,8 +132,17 @@ def candidates(family) -> list:
     return out
 
 
+#: which routes are compared: "format" (every MICRO_READER_<FMT> switch) or "file" (MICRO_READER_FILE)
+AXIS = "format"
+
+
 def environment(route: str) -> dict:
     env = dict(os.environ)
+    if AXIS == "file":
+        for s in SWITCHES:                       # each format's default parser on both routes
+            env.pop(f"MICRO_READER_{s}", None)
+        env["MICRO_READER_FILE"] = route
+        return env
     for s in SWITCHES:
         env[f"MICRO_READER_{s}"] = route
     return env
@@ -116,7 +150,7 @@ def environment(route: str) -> dict:
 
 #: the child: one file on one route
 CHILD = r'''
-import gc, hashlib, json, os, sys, time, warnings, weakref
+import gc, hashlib, json, os, statistics, sys, time, warnings, weakref
 warnings.simplefilter("ignore")
 import numpy as np, psutil
 proc = psutil.Process()
@@ -133,14 +167,18 @@ try:
     out["rss_open_mb"] = (proc.memory_info().rss - rss0) / 2**20
     out["backend"] = f.backend
     out["images"] = len(f.images)
-    sys.path.insert(0, sys.argv[4])
-    try:
-        import tiff_model_parity as tmp
-        tmp.ENV = "MICRO_READER_" + family.upper()
-        out["on_rust"] = bool(tmp.on_rust(f))
-    except Exception:
-        out["on_rust"] = None
+    if sys.argv[5] == "file":
+        out["on_rust"] = micro_reader.FILE_ROUTE == "rust"
+    else:
+        sys.path.insert(0, sys.argv[4])
+        try:
+            import tiff_model_parity as tmp
+            tmp.ENV = "MICRO_READER_" + family.upper()
+            out["on_rust"] = bool(tmp.on_rust(f))
+        except Exception:
+            out["on_rust"] = None
     h = hashlib.sha1()
+    im = None
     left, read_bytes, t_read, regions = budget, 0, 0.0, 0
     for im in f.images:
         if left <= 0:
@@ -188,6 +226,24 @@ try:
             t_read += time.perf_counter() - t
             h.update(a.tobytes()); read_bytes += a.nbytes; left -= a.nbytes; regions += 1
     out.update(read_s=t_read, read_mb=read_bytes / 2**20, regions=regions, digest=h.hexdigest())
+    # small reads, where the per-call cost of the Python layer shows (the large reads above
+    # are dominated by IO and decoding, which both routes share): a 16 x 16 and a 256 x 256
+    # window of the first image's first plane, the median of 50 calls after a warm-up call
+    try:
+        first = f.images[0]
+        shape, ax = tuple(first.shape), first.axes
+        for size in (16, 256):
+            if "y" not in ax or "x" not in ax or shape[ax.index("y")] < size or shape[ax.index("x")] < size:
+                continue
+            key = tuple(slice(0, size) if a in "yx" else (slice(None) if a == "s" else 0) for a in ax)
+            first[key]
+            times = []
+            for _ in range(50):
+                t = time.perf_counter(); first[key]; times.append(time.perf_counter() - t)
+            out[f"small{size}_us"] = statistics.median(times) * 1e6
+    except Exception as exc:
+        out["small_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+    first = None                                # not kept past close (the leak check below)
     out["rss_peak_mb"] = (proc.memory_info().peak_wset if hasattr(proc.memory_info(), "peak_wset") else proc.memory_info().rss) / 2**20
     refs = [weakref.ref(f)] + [weakref.ref(im) for im in f.images]
     f.close(); del f, im
@@ -202,7 +258,7 @@ print("RESULT " + json.dumps(out))
 def run_one(path: str, family: str, route: str, budget: int, timeout: int) -> dict:
     t = time.perf_counter()
     try:
-        p = subprocess.run([sys.executable, "-I", "-c", CHILD, path, str(budget), family, HERE],
+        p = subprocess.run([sys.executable, "-I", "-c", CHILD, path, str(budget), family, HERE, AXIS],
                            env=environment(route), capture_output=True, text=True, timeout=timeout)
         line = next((l for l in p.stdout.splitlines() if l.startswith("RESULT ")), None)
         res = json.loads(line[7:]) if line else {"error": (p.stderr or "no result")[-300:]}
@@ -237,29 +293,51 @@ def summary(rows: list) -> str:
         if not {"python", "rust"} <= set(routes):
             continue
         ok = {k: [x for x in v if "error" not in x] for k, v in routes.items()}
-        entry = fams.setdefault(fam, {"files": 0, "open": [], "read": [], "rss": [], "leak": 0, "digest": 0,
-                                      "errors": 0, "fallback": 0})
+        entry = fams.setdefault(fam, {"files": 0, "import": [], "open": [], "read": [], "small16": [],
+                                      "small256": [], "rss": [], "leak": 0, "digest": 0, "errors": 0, "fallback": 0,
+                                      "one_side": 0})
         entry["files"] += 1
         if not ok["python"] or not ok["rust"]:
-            entry["errors"] += 1
+            # refused by both (the same file outside both routes) or by one only (a difference to look at)
+            entry["errors" if not ok["python"] and not ok["rust"] else "one_side"] += 1
             continue
-        best = {k: (min(x["open_s"] for x in v), min(x["read_s"] for x in v), max(x["rss_open_mb"] for x in v))
+        best = {k: (min(x["open_s"] for x in v), min(x["read_s"] for x in v), max(x["rss_open_mb"] for x in v),
+                    min(x["import_s"] for x in v))
                 for k, v in ok.items()}
         if best["python"][0] > 0:
             entry["open"].append(best["rust"][0] / best["python"][0])
         if best["python"][1] > 0.005:
             entry["read"].append(best["rust"][1] / best["python"][1])
+        if best["python"][3] > 0:
+            entry["import"].append(best["rust"][3] / best["python"][3])
+        for size in (16, 256):
+            k = f"small{size}_us"
+            both = {r: [x[k] for x in v if k in x] for r, v in ok.items()}
+            if both["python"] and both["rust"]:
+                entry[f"small{size}"].append(min(both["rust"]) / min(both["python"]))
         entry["rss"].append(best["rust"][2] - best["python"][2])
         entry["leak"] += any(x.get("alive_after_close") for x in ok["rust"])
         entry["digest"] += ok["python"][0]["digest"] != ok["rust"][0]["digest"]
         entry["fallback"] += ok["rust"][0].get("on_rust") is False
-    lines = ["| family | files | open Rust/Python | read Rust/Python | RSS Rust-Python (MB) | leaks (Rust) | checksum differs | errors | not on Rust |",
-             "|---|---|---|---|---|---|---|---|---|"]
+    lines = ["| family | files | import Rust/Python | open Rust/Python | read Rust/Python | 16x16 read Rust/Python | "
+             "256x256 read Rust/Python | RSS Rust-Python (MB) | leaks (Rust) | checksum differs | refused by both | "
+             "refused by one | not on Rust |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     med = lambda v: f"{statistics.median(v):.2f}" if v else "-"   # noqa: E731
+    every = {"import": [], "open": [], "read": [], "small16": [], "small256": [], "rss": []}
     for fam, e in sorted(fams.items()):
-        lines.append(f"| {fam} | {e['files']} | {med(e['open'])} | {med(e['read'])} | {med(e['rss'])} | {e['leak']} | "
-                     f"{e['digest']} | {e['errors']} | {e['fallback']} |")
-    return "\n".join(lines) + "\n\nRatios below 1: the Rust route is faster. Medians over the family's files.\n"
+        for k in every:
+            every[k].extend(e[k])
+        lines.append(f"| {fam} | {e['files']} | {med(e['import'])} | {med(e['open'])} | {med(e['read'])} | "
+                     f"{med(e['small16'])} | {med(e['small256'])} | {med(e['rss'])} | {e['leak']} | {e['digest']} | {e['errors']} | {e['one_side']} | "
+                     f"{e['fallback']} |")
+    tot = lambda k: sum(e[k] for e in fams.values())   # noqa: E731
+    lines.append(f"| **all** | {tot('files')} | {med(every['import'])} | {med(every['open'])} | "
+                 f"{med(every['read'])} | {med(every['small16'])} | {med(every['small256'])} | {med(every['rss'])} | {tot('leak')} | {tot('digest')} | {tot('errors')} | "
+                 f"{tot('one_side')} | {tot('fallback')} |")
+    return ("\n".join(lines) + "\n\nRatios below 1: the Rust route is faster. Medians over the family's files "
+            "(the faster of each route's two rounds per file). The 16x16 and 256x256 reads: the median of 50 calls "
+            "on a window of the first image's first plane, where the per-call cost shows.\n")
 
 
 def main():
@@ -271,9 +349,17 @@ def main():
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--per-family", type=int, default=PER_FAMILY)
-    ap.add_argument("--out", default=os.path.expanduser(f"~/.eubi-matrix/route_speed_{time.strftime('%Y_%m_%d')}"))
+    ap.add_argument("--axis", choices=("format", "file"), default="format",
+                    help="format: every MICRO_READER_<FMT> switch; file: MICRO_READER_FILE=python against rust")
+    ap.add_argument("--out", default=None)
     a = ap.parse_args()
-    families = [f for f in FAMILIES if not a.only or f[0] in a.only.split(",")]
+    global AXIS
+    AXIS = a.axis
+    if a.out is None:
+        a.out = os.path.expanduser(f"~/.eubi-matrix/{'file_route' if AXIS == 'file' else 'route'}_speed_"
+                                   f"{time.strftime('%Y_%m_%d')}")
+    families = [f for f in FAMILIES if (not a.only or f[0] in a.only.split(","))
+                and (AXIS == "file" or f[0] in FORMAT_FAMILIES)]
     files = plan(families, a.per_family)
     if a.plan:
         per = {}

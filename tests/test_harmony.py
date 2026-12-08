@@ -13,6 +13,7 @@ import pytest
 
 import micro_reader
 from micro_reader import _fileset
+from _route import limit_open_members, open_members  # noqa: E402
 
 tifffile = pytest.importorskip("tifffile")
 RNG = np.random.default_rng(21)
@@ -342,8 +343,8 @@ def test_refused(tmp_path):
             micro_reader.open(index)
 
 
-def test_few_member_files_open_at_once_and_threads_read_safely(tmp_path, monkeypatch):
-    monkeypatch.setattr(_fileset, "OPEN_MEMBERS", 2)
+def test_few_member_files_open_at_once_and_threads_read_safely(tmp_path, monkeypatch, request):
+    limit_open_members(request, monkeypatch, 2, _fileset, "OPEN_MEMBERS", "set_open_members")
     index, data = _write_harmony(str(tmp_path), wells=((1, 1), (1, 2), (2, 1)), fields=3,
                                  channels=3, planes=2)
     with micro_reader.open(index) as f:
@@ -357,7 +358,7 @@ def test_few_member_files_open_at_once_and_threads_read_safely(tmp_path, monkeyp
             return True
         with ThreadPoolExecutor(8) as pool:
             assert all(pool.map(check, f.images * 3))
-        assert len(f._members._open) <= 2
+        assert open_members(f, lambda f: len(f._members._open)) <= 2
 
 
 def test_a_tiff_named_like_a_plane_that_the_index_does_not_list_opens_as_itself(tmp_path):

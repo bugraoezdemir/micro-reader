@@ -27,7 +27,7 @@ import re
 import threading
 from typing import Optional, Union
 
-from ._errors import MicroReaderError
+from ._errors import MemoryLimitError  # noqa: F401 - defined there, for both routes
 
 _lock = threading.Lock()
 _limit: Optional[int] = None
@@ -38,10 +38,6 @@ MINIMUM_LIMIT = 64 << 20
 _UNITS = {"": 1, "b": 1, "k": 1 << 10, "kb": 1 << 10, "kib": 1 << 10, "m": 1 << 20,
           "mb": 1 << 20, "mib": 1 << 20, "g": 1 << 30, "gb": 1 << 30, "gib": 1 << 30,
           "t": 1 << 40, "tb": 1 << 40, "tib": 1 << 40}
-
-
-class MemoryLimitError(MicroReaderError):
-    """A block that must be decoded whole does not fit the memory budget."""
 
 
 def parse_size(value: Union[int, float, str]) -> int:

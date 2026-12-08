@@ -3,6 +3,7 @@ make one image -- composite parts under their main file, an index file's
 members in its group, every other file a plain path that is never read."""
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 
@@ -17,6 +18,7 @@ tifffile = pytest.importorskip("tifffile")
 import test_companion  # noqa: E402
 import test_metaxpress  # noqa: E402
 import test_oir  # noqa: E402
+from _route import RUST  # noqa: E402
 from _ndtiff_writer import write_ndtiff  # noqa: E402
 from _oif_writer import write_oif  # noqa: E402
 from _vsi_writer import image_volume, write_vsi  # noqa: E402
@@ -51,6 +53,25 @@ def mixed(tmp_path):
     tifffile.imwrite(root / "plain.tif", np.zeros((4, 4), np.uint8))
     (root / "notes.txt").write_text("not an image")
     return root
+
+
+@contextlib.contextmanager
+def _heads_read(monkeypatch):
+    """The files whose first bytes are read in the block: the Python route's
+    ``_parts.read_head`` calls, the crate's own record on the Rust route
+    (``micro_reader_core.trace_heads``)."""
+    reads = []
+    if RUST:
+        import micro_reader_core
+        micro_reader_core.trace_heads(True)
+        try:
+            yield reads
+        finally:
+            reads.extend(micro_reader_core.trace_heads(False))
+    else:
+        real = _parts.read_head
+        monkeypatch.setattr(_parts, "read_head", lambda p: reads.append(p) or real(p))
+        yield reads
 
 
 def test_a_folder_groups_into_images(mixed):
@@ -117,22 +138,18 @@ def test_harmony_side_folders_open_the_measurement(tmp_path):
 
 def test_opening_a_plate_folder_reads_only_its_index(tmp_path, monkeypatch):
     htd, _ = test_metaxpress._write(str(tmp_path), wells=[(0, 0), (0, 1)], sites=[[True, True]])
-    reads = []
-    real = _parts.read_head
-    monkeypatch.setattr(_parts, "read_head", lambda p: reads.append(os.path.basename(p)) or real(p))
-    with micro_reader.open(str(tmp_path)) as f:
-        assert os.path.samefile(f.path, htd)
-    assert reads == ["Plate7.HTD"]
+    with _heads_read(monkeypatch) as reads:
+        with micro_reader.open(str(tmp_path)) as f:
+            assert os.path.samefile(f.path, htd)
+    assert [os.path.basename(p) for p in reads] == ["Plate7.HTD"]
 
 
 def test_plain_files_are_never_read(tmp_path, monkeypatch):
     for t in range(3):
         for z in range(20):
             (tmp_path / f"img_t{t}_z{z:03d}.tif").write_bytes(b"")
-    reads = []
-    real = _parts.read_head
-    monkeypatch.setattr(_parts, "read_head", lambda p: reads.append(p) or real(p))
-    g = micro_reader.group_files(str(tmp_path))
+    with _heads_read(monkeypatch) as reads:
+        g = micro_reader.group_files(str(tmp_path))
     assert (len(g.singles), g.groups, reads) == (60, [], [])
 
 

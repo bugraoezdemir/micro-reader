@@ -68,7 +68,7 @@ from __future__ import annotations
 
 import builtins
 import itertools
-from dataclasses import replace
+from .._types import replace
 import os
 import warnings
 import re

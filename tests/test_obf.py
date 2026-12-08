@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import micro_reader                                              # noqa: E402
+from _route import RUST  # noqa: E402
 from micro_reader.backends import obf as obf_backend             # noqa: E402
 
 pytestmark = pytest.mark.skipif(not obf_backend._CORE, reason="micro-reader-core without ObfModel")
@@ -168,7 +169,12 @@ ROOT = os.path.join(os.environ.get("MICROSCOPY_DATA", os.path.expanduser("~/Desk
 
 
 def _by_name(path):
-    return {getattr(im, "source", im)._stack["name"]: im for im in micro_reader.open(path).images}
+    """Each stack's image by the stack's name: on the Rust route the image's name is the
+    stack's (the crate names it so); the Python reader keeps the stack's header."""
+    images = micro_reader.open(path).images
+    if RUST:
+        return {im.name: im for im in images}
+    return {getattr(im, "source", im)._stack["name"]: im for im in images}
 
 
 def _raw_stacks(path):

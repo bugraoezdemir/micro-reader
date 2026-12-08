@@ -154,10 +154,21 @@ pub struct Codec {
     /// pixels (ND2 rows that are no whole number of pixels); 0: rows of whole pixels,
     /// back to back. Raw reads and the codecs giving stored bytes without a predictor.
     pub row_bytes: usize,
-    /// JPEG 2000 segments too large to decode whole: each piece decodes only its own
-    /// rectangle (OpenJPEG decodes the code-blocks covering it), in bands of at most
-    /// this many bytes, never cached (legacy ND2 frames over the memory budget); 0: whole
+    /// image codecs that decode a rectangle alone (JPEG 2000: OpenJPEG decodes the
+    /// code-blocks covering it; JPEG XL: jxl-oxide the groups; JPEG with restart
+    /// markers: cut at them, `jpeg_restarts`): each piece decodes only its own rows and
+    /// columns, in bands of at most this many bytes, never cached -- for every segment
+    /// when `stream` is 0 (legacy ND2 frames over the memory budget), else for the
+    /// segments over `stream` (CZI subblocks); 0: whole. A JPEG that cannot be cut is
+    /// decoded whole.
     pub area: usize,
+    /// segments that decode to more than this many bytes are not decoded whole: an
+    /// image codec with `area` decodes the piece's rectangle; a byte codec without a
+    /// predictor that can be streamed (zlib, LZW, zstd, CZI's zstd without hi-lo
+    /// packing, PackBits) decodes the piece's rows from the segment's start, in bands,
+    /// never cached (ND2 "lossless" frames and CZI subblocks over the memory budget;
+    /// `_stream`); 0: whole
+    pub stream: usize,
 }
 
 /// Stored integer samples given as float32 measured values, as tifffile's MD Gel
@@ -218,8 +229,9 @@ impl Codec {
             return Err(format!("codec {:?}: padded rows ({} bytes) need raw or byte-codec samples \
                                 without predictor, the row a whole number of samples", self.kind, self.row_bytes));
         }
-        if self.area != 0 && (self.kind != Kind::Jpeg2k || self.colour == JpegColour::YCbCr) {
-            return Err(format!("codec {:?}: area decoding is for JPEG 2000", self.kind));
+        if self.area != 0 && !(self.kind == Kind::Jpeg2k && self.colour != JpegColour::YCbCr
+                               || matches!(self.kind, Kind::Jxl | Kind::Jpeg)) {
+            return Err(format!("codec {:?}: area decoding is for JPEG 2000, JPEG XL and JPEG", self.kind));
         }
         if self.bgr && !matches!(self.samples, 3 | 4) {
             return Err(format!("codec {:?}: B, G, R order with {} samples", self.kind,
@@ -368,10 +380,14 @@ impl Plan {
 
 /// A unit of work: an uncompressed piece, or a segment and every piece it feeds.
 enum Job {
-    Raw(usize),
+    /// uncompressed pieces that read the same rows of one file (an ND2 frame's
+    /// samples placed in another order): the rows read once for all of them
+    Raw(Vec<usize>),
     Segment(Vec<usize>),
     /// a piece decoded alone, its rectangle only (`Codec::area`)
     Area(usize),
+    /// a piece decoded alone as a stream, its rows only (`Codec::stream`)
+    Stream(usize),
 }
 
 impl Engine {
@@ -408,13 +424,32 @@ impl Engine {
         // pieces of one segment are one job: decoded once
         let mut jobs: Vec<Job> = Vec::new();
         let mut at: HashMap<(u64, u64), usize> = HashMap::new();
+        // a raw piece: file, offset, codec and its y / x box
+        type RawKey = (u64, u64, usize, usize, usize, usize, usize);
+        let mut raw_at: HashMap<RawKey, usize> = HashMap::new();
         for (i, p) in plan.pieces.iter().enumerate() {
             if plan.codecs[p.codec].kind == Kind::Raw {
-                jobs.push(Job::Raw(i));
+                match raw_at.entry((p.file, p.offset, p.codec, p.y0, p.y1, p.x0, p.x1)) {
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        if let Job::Raw(v) = &mut jobs[*e.get()] {
+                            v.push(i)
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(jobs.len());
+                        jobs.push(Job::Raw(vec![i]));
+                    }
+                }
                 continue;
             }
-            if plan.codecs[p.codec].area != 0 {
+            let c = &plan.codecs[p.codec];
+            let over = c.stream != 0 && p.seg_rows * c.row_len(p.seg_cols) > c.stream;
+            if c.area != 0 && (c.stream == 0 || over) {
                 jobs.push(Job::Area(i));
+                continue;
+            }
+            if over {
+                jobs.push(Job::Stream(i));
                 continue;
             }
             match at.get(&(p.file, p.offset)) {
@@ -431,26 +466,42 @@ impl Engine {
         }
         let run = |job: &Job| -> Result<usize, String> {
             match job {
-                Job::Raw(i) => {
-                    let p = &plan.pieces[*i];
-                    raw(&sources[&p.file], p, &plan.codecs[p.codec])
+                Job::Raw(v) => {
+                    let ps: Vec<&Piece> = v.iter().map(|&i| &plan.pieces[i]).collect();
+                    raw(&sources[&ps[0].file], &ps, &plan.codecs[ps[0].codec])
                 }
                 Job::Segment(v) => self.segment(plan, &sources, v),
+                // a piece that cannot be decoded alone: its segment decoded whole
                 Job::Area(i) => {
                     let p = &plan.pieces[*i];
-                    area(&sources[&p.file], p, &plan.codecs[p.codec])
+                    match area(&sources[&p.file], p, &plan.codecs[p.codec])? {
+                        Some(n) => Ok(n),
+                        None => self.segment(plan, &sources, &[*i]),
+                    }
+                }
+                Job::Stream(i) => {
+                    let p = &plan.pieces[*i];
+                    match streamed(&sources[&p.file], p, &plan.codecs[p.codec])? {
+                        Some(n) => Ok(n),
+                        None => self.segment(plan, &sources, &[*i]),
+                    }
                 }
             }
         };
         let counted = |job: &Job| -> Result<(usize, usize), String> {
             let first = match job {
-                Job::Raw(i) | Job::Area(i) => *i,
-                Job::Segment(v) => v[0],
+                Job::Area(i) | Job::Stream(i) => *i,
+                Job::Raw(v) | Job::Segment(v) => v[0],
             };
             run(job).map(|n| (first, n))
         };
         let work: usize = jobs.iter().map(|job| match job {
-            Job::Raw(i) | Job::Area(i) => {
+            Job::Raw(v) => {
+                let p = &plan.pieces[v[0]];
+                let c = &plan.codecs[p.codec];
+                p.rows() * (p.x1 - p.x0) * c.samples * c.itemsize
+            }
+            Job::Area(i) | Job::Stream(i) => {
                 let p = &plan.pieces[*i];
                 let c = &plan.codecs[p.codec];
                 p.rows() * (p.x1 - p.x0) * c.samples * c.itemsize
@@ -461,6 +512,26 @@ impl Engine {
                 8 * p.seg_rows * p.seg_cols * c.samples * c.itemsize
             }
         }).sum();
+        // the memory budget (`_engine.Batch._run`): at most one decoded segment per
+        // thread at once, plus a raw read buffer each
+        let max_segment = jobs.iter().map(|job| match job {
+            Job::Segment(v) => {
+                let p = &plan.pieces[v[0]];
+                let c = &plan.codecs[p.codec];
+                p.seg_rows * p.seg_cols * c.samples * c.itemsize
+            }
+            _ => 0,
+        }).max().unwrap_or(0);
+        // streamed and area jobs reserve their own bands as they decode them: they are left
+        // out of the batch's hold, and the hold leaves them half the budget at least (a
+        // hold of the whole budget made them wait for room that never came)
+        let whole = jobs.iter().filter(|j| matches!(j, Job::Raw(_) | Job::Segment(_))).count();
+        let own = jobs.len() - whole;
+        let limit = crate::memory::limit();
+        let hold = if whole == 0 { 0 } else {
+            (threads.max(1).min(whole) * (max_segment + (4 << 20))).min(if own > 0 { limit / 2 } else { limit })
+        };
+        let _hold = crate::memory::reserve(hold, "segments decoded by the read engine").map_err(|e| e.message)?;
         if threads <= 1 || jobs.len() < 2 || work < SMALL_WORK {
             return jobs.iter().map(counted).collect();
         }
@@ -482,13 +553,20 @@ impl Engine {
         if let Some(seg) = cached {
             if seg.len() != need {
                 // a cached segment decoded for a plan that saw another shape
-                return Err(format!("read engine: segment at byte {} of {} holds {} bytes,                                     the plan expects {need}", first.offset,
+                return Err(format!("read engine: segment at byte {} of {} holds {} bytes, the plan expects {need}", first.offset,
                                    quoted(&source.path), seg.len()));
             }
             for &i in v {
                 place(&seg, &plan.pieces[i], codec);
             }
             return Ok(0);
+        }
+        // decoded whole: refused when it cannot fit the memory budget (the streamed and
+        // area paths, which need not decode it whole, came first)
+        if !crate::memory::fits(need) {
+            let how = if codec.kind == Kind::Jpeg { " that cannot be cut at restart markers" } else { "" };
+            return Err(crate::memory::too_large(&format!("a segment at byte {} of {}{how}", first.offset,
+                                                         quoted(&source.path)), need).message);
         }
         let table = first.table.map(|t| plan.tables[t].as_slice());
         SCRATCH.with(|scratch| {
@@ -951,13 +1029,13 @@ fn io_error(source: &Source, offset: u64, e: std::io::Error) -> String {
     format!("{}: reading at byte {offset}: {e}", quoted(&source.path))
 }
 
-pub(crate) fn swap_bytes(buf: &mut [u8], item: usize) {
+pub fn swap_bytes(buf: &mut [u8], item: usize) {
     micro_reader_formats::swap::swap_units(buf, item);
 }
 
 /// TIFF predictor 2: each sample is the difference to the one a pixel left of it
 /// (native-order samples, wrapping integer sums).
-pub(crate) fn horizontal_predictor(seg: &mut [u8], rows: usize, cols: usize, ns: usize, item: usize) {
+pub fn horizontal_predictor(seg: &mut [u8], rows: usize, cols: usize, ns: usize, item: usize) {
     macro_rules! run {
         ($t:ty) => {{
             let row_len = cols * ns * item;
@@ -983,7 +1061,7 @@ pub(crate) fn horizontal_predictor(seg: &mut [u8], rows: usize, cols: usize, ns:
 /// TIFF predictor 3 (libtiff `fpAcc`): per row, bytes summed with a stride of one
 /// pixel (`ns` bytes), then the byte planes (most significant first) put back
 /// together as native-order samples.  The file's byte order plays no part.
-pub(crate) fn floating_point_predictor(seg: &mut [u8], rows: usize, cols: usize, ns: usize, item: usize) {
+pub fn floating_point_predictor(seg: &mut [u8], rows: usize, cols: usize, ns: usize, item: usize) {
     let values = cols * ns;
     let row_len = values * item;
     let mut tmp = vec![0u8; row_len];
@@ -1084,14 +1162,20 @@ unsafe fn strided<T: Copy>(src: &[u8], s0: usize, step: usize, d0: usize, dst_st
     }
 }
 
-/// Decode piece `p` of a JPEG 2000 segment alone: its rectangle only, in bands of rows
-/// of at most `codec.area` bytes (`Codec::area`); returns the samples decoded.
-fn area(source: &Source, p: &Piece, codec: &Codec) -> Result<usize, String> {
+/// Piece `p` of a segment decoded alone, its rectangle only (`Codec::area`), in bands
+/// of rows; None for a JPEG that cannot be cut at restart markers (decoded whole).
+fn area(source: &Source, p: &Piece, codec: &Codec) -> Result<Option<usize>, String> {
+    if !matches!(codec.kind, Kind::Jpeg2k | Kind::Jxl | Kind::Jpeg) {
+        return Ok(None);
+    }
     let mut data = vec![0u8; p.count];
     if !source.read_exact_at(&mut data, p.offset).map_err(|e| io_error(source, p.offset, e))? {
         return Err(source.ends_early(p.offset));
     }
     let (ns, item) = (codec.samples, codec.itemsize);
+    if codec.kind == Kind::Jpeg {
+        return jpeg_cut(source, p, codec, &data);
+    }
     let width = p.x1 - p.x0;
     let row_len = width * ns * item;
     let band = (codec.area / row_len.max(1)).max(1);
@@ -1100,12 +1184,22 @@ fn area(source: &Source, p: &Piece, codec: &Codec) -> Result<usize, String> {
     let mut a = p.y0;
     while a < p.y1 {
         let b = p.y1.min(a + band);
+        let _hold = crate::memory::reserve((b - a) * row_len, &format!("{}: rows of a segment", quoted(&source.path)))
+            .map_err(|e| e.message)?;
         buf.clear();
         buf.resize((b - a) * row_len, 0);
-        let (w, h, n, _, _) = decode::jpeg2k_area(&data, &mut buf, p.x0 as u32, a as u32, p.x1 as u32, b as u32)
-            .map_err(|e| format!("{}: segment at byte {}: {e}", quoted(&source.path), p.offset))?;
+        let (x0, y0, x1, y1) = (p.x0 as u32, a as u32, p.x1 as u32, b as u32);
+        let (w, h, n) = if codec.kind == Kind::Jxl {
+            let (w, h, n, _) = decode::jxl_area(&data, &mut buf, x0, y0, x1, y1)
+                .map_err(|e| format!("{}: segment at byte {}: {e}", quoted(&source.path), p.offset))?;
+            (w, h, n)
+        } else {
+            let (w, h, n, _, _) = decode::jpeg2k_area(&data, &mut buf, x0, y0, x1, y1)
+                .map_err(|e| format!("{}: segment at byte {}: {e}", quoted(&source.path), p.offset))?;
+            (w, h, n)
+        };
         if (w, h, n) != (width, b - a, ns) {
-            return Err(format!("{}: JPEG 2000 area at byte {} decodes to {h} x {w} x {n}, expected {} x {width} x {ns}",
+            return Err(format!("{}: area at byte {} decodes to {h} x {w} x {n}, expected {} x {width} x {ns}",
                                quoted(&source.path), p.offset, b - a));
         }
         if item > 1 && cfg!(target_endian = "big") {
@@ -1114,7 +1208,45 @@ fn area(source: &Source, p: &Piece, codec: &Codec) -> Result<usize, String> {
         scatter(&buf, row_len, a - p.y0, b - a, &q, codec, false);
         a = b;
     }
-    Ok(p.rows() * width * ns)
+    Ok(Some(p.rows() * width * ns))
+}
+
+/// Piece `p` of a JPEG segment `data` cut at its restart markers (`_jpeg_restarts`): the
+/// intervals covering a band of rows behind the JPEG's header decode alone; None when
+/// the JPEG cannot be cut within the memory budget.
+fn jpeg_cut(source: &Source, p: &Piece, codec: &Codec, data: &[u8]) -> Result<Option<usize>, String> {
+    if codec.jpeg_header || p.table.is_some() {
+        return Ok(None);
+    }
+    let Some(ix) = micro_reader_formats::jpeg_restarts::RestartIndex::build(data) else { return Ok(None) };
+    let row_len = codec.row_len(p.seg_cols);
+    if !crate::memory::fits(ix.smallest_band(row_len as u64) as usize) || ix.width as usize != p.seg_cols {
+        return Ok(None);
+    }
+    let groups = (codec.area / (ix.group_bytes(row_len as u64) as usize).max(1)).max(1) as u64;
+    let per_group = ix.group * ix.mcu_height;
+    for (g0, g1) in ix.bands(p.y0 as u64, p.y1 as u64, groups) {
+        let (a, b) = ix.byte_range(g0, g1);
+        let (cs, first, stop) = ix.codestream(&data[a as usize..(b as usize).min(data.len())], g0, g1);
+        let band_bytes = (stop - first) as usize * row_len;
+        let _hold = crate::memory::reserve(2 * band_bytes, &format!("{}: rows of a JPEG", quoted(&source.path)))
+            .map_err(|e| e.message)?;
+        let mut band = vec![0u8; band_bytes];
+        let (gw, gh, _, _) = decode::jpeg(&cs, &mut band, codec.colour)
+            .map_err(|e| format!("{}: segment at byte {}: {e}", quoted(&source.path), p.offset))?;
+        if (gh as u64, gw) != (stop - first, p.seg_cols) {
+            return Err(format!("{}: a cut JPEG decodes to {gh} x {gw}, expected {} x {}", quoted(&source.path),
+                               stop - first, p.seg_cols));
+        }
+        // the band's own rows, not the overlap
+        let ra = (p.y0 as u64).max(g0 * per_group);
+        let rb = (p.y1 as u64).min(g1 * per_group).min(ix.height);
+        if ra < rb {
+            let rows = &band[(ra - first) as usize * row_len..(rb - first) as usize * row_len];
+            scatter(rows, row_len, (ra as usize) - p.y0, (rb - ra) as usize, p, codec, false);
+        }
+    }
+    Ok(Some(p.rows() * (p.x1 - p.x0) * codec.samples))
 }
 
 /// Copy piece `p`'s rectangle out of its decoded (native-order) segment.
@@ -1123,9 +1255,174 @@ fn place(seg: &[u8], p: &Piece, codec: &Codec) {
     scatter(&seg[p.y0 * row_len..p.y1 * row_len], row_len, 0, p.rows(), p, codec, false);
 }
 
-/// Read piece `p` of an uncompressed segment (stride `seg_cols` pixels) in place:
+/// Rows of a streamed segment decoded at a time (`raster.STREAM_PIECE_BYTES`, nd2's).
+const STREAM_PIECE_BYTES: usize = 8 << 20;
+
+/// Piece `p` of a segment too large to decode whole (`Codec::stream`): its rows decoded
+/// from the segment's start as a stream (`micro_reader_codecs::stream`), in bands within
+/// the memory budget; rows the stream does not reach stay zero. Returns the samples
+/// decoded. A predictor is undone band by band (it works within a row); LZMA, which
+/// has no resumable stream, is decoded once from its start into a sink that keeps the
+/// piece's rows only.
+fn streamed(source: &Source, p: &Piece, codec: &Codec) -> Result<Option<usize>, String> {
+    if codec.bits != 0 || codec.reverse_bits || codec.scaled.is_some()
+        || (codec.predictor != 1 && codec.row_bytes != 0) {
+        return Ok(None);
+    }
+    let (ns, item) = (codec.samples, codec.itemsize);
+    // the band's rows in native order: the predictor undone as for a whole segment
+    // (`decode_segment`), so the copy out swaps nothing more
+    let finish = |buf: &mut [u8], n: usize| -> bool {
+        match codec.predictor {
+            3 => {
+                floating_point_predictor(buf, n, p.seg_cols, ns, item);
+                false
+            }
+            2 => {
+                if codec.swap() {
+                    swap_bytes(buf, item);
+                }
+                horizontal_predictor(buf, n, p.seg_cols, ns, item);
+                false
+            }
+            _ => codec.swap(),
+        }
+    };
+    if codec.kind == Kind::Lzma {
+        return lzma_streamed(source, p, codec, finish).map(Some);
+    }
+    let (mut offset, mut count) = (p.offset, p.count as u64);
+    let name = match codec.kind {
+        Kind::Zlib => "zlib",
+        Kind::Lzw => "lzw",
+        Kind::Zstd => "zstd",
+        Kind::PackBits => "packbits",
+        Kind::ZstdCzi => {
+            // a header, then a zstd frame; hi-lo packing splits the whole tile into its
+            // low and high bytes: decoded whole (`czi._stream_codec`)
+            let mut head = [0u8; 3];
+            if !source.read_exact_at(&mut head, p.offset).map_err(|e| io_error(source, p.offset, e))? {
+                return Err(source.ends_early(p.offset));
+            }
+            let header = head[0] as u64;
+            let hilo = header >= 3 && head[1] == 1 && head[2] & 1 == 1;
+            if (hilo && codec.itemsize == 2) || header > count {
+                return Ok(None);
+            }
+            offset += header;
+            count -= header;
+            "zstd"
+        }
+        _ => return Ok(None),
+    };
+    let decoder = micro_reader_codecs::stream::StreamDecoder::new(source.path.clone(), offset, count, name, None)
+        .map_err(|e| format!("{}: {e}", quoted(&source.path)))?;
+    let row_len = codec.row_len(p.seg_cols);
+    let band = (STREAM_PIECE_BYTES.min(crate::memory::limit() / 4) / row_len).max(1);
+    let mut y = p.y0;
+    while y < p.y1 {
+        let n = band.min(p.y1 - y);
+        let _hold = crate::memory::reserve(n * row_len, &format!("{}: rows of a segment", quoted(&source.path)))
+            .map_err(|e| e.message)?;
+        let mut buf = vec![0u8; n * row_len];
+        decoder.read_into((y * row_len) as u64, &mut buf).map_err(|e| format!("{}: {name}: {e}", quoted(&source.path)))?;
+        let swap = finish(&mut buf, n);
+        scatter(&buf, row_len, y - p.y0, n, p, codec, swap);
+        y += n;
+    }
+    Ok(Some(p.rows() * (p.x1 - p.x0) * (p.c1 - p.c0)))
+}
+
+/// [`streamed`] for LZMA: the segment decoded once from its start into a sink that
+/// keeps rows `p.y0..p.y1` a band at a time (each finished and copied out when full) and
+/// stops the decoder at the last of them. Rows the data does not reach stay zero.
+fn lzma_streamed(source: &Source, p: &Piece, codec: &Codec, finish: impl Fn(&mut [u8], usize) -> bool)
+    -> Result<usize, String> {
+    let mut data = vec![0u8; p.count];
+    if !source.read_exact_at(&mut data, p.offset).map_err(|e| io_error(source, p.offset, e))? {
+        return Err(source.ends_early(p.offset));
+    }
+    let row_len = codec.row_len(p.seg_cols);
+    let band_rows = (STREAM_PIECE_BYTES.min(crate::memory::limit() / 4) / row_len).max(1).min(p.rows());
+    let _hold = crate::memory::reserve(band_rows * row_len, &format!("{}: rows of a segment", quoted(&source.path)))
+        .map_err(|e| e.message)?;
+
+    struct Rows<'a, F: Fn(&mut [u8], usize) -> bool> {
+        at: usize,
+        end: usize,
+        start: usize,
+        band: Vec<u8>,
+        fill: usize,
+        // the row of the output the band starts at (counted from p.y0)
+        row: usize,
+        row_len: usize,
+        p: &'a Piece,
+        codec: &'a Codec,
+        finish: F,
+        done: bool,
+    }
+    impl<F: Fn(&mut [u8], usize) -> bool> Rows<'_, F> {
+        fn flush(&mut self) {
+            if self.fill == 0 {
+                return;
+            }
+            let n = self.fill / self.row_len;
+            let swap = (self.finish)(&mut self.band[..n * self.row_len], n);
+            scatter(&self.band[..n * self.row_len], self.row_len, self.row, n, self.p, self.codec, swap);
+            self.row += n;
+            self.fill = 0;
+        }
+    }
+    impl<F: Fn(&mut [u8], usize) -> bool> std::io::Write for Rows<'_, F> {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let mut d = data;
+            if self.at < self.start {
+                let skip = (self.start - self.at).min(d.len());
+                d = &d[skip..];
+                self.at += skip;
+            }
+            while !d.is_empty() && self.at < self.end {
+                let take = (self.band.len() - self.fill).min(self.end - self.at).min(d.len());
+                self.band[self.fill..self.fill + take].copy_from_slice(&d[..take]);
+                self.fill += take;
+                self.at += take;
+                d = &d[take..];
+                if self.fill == self.band.len() || self.at == self.end {
+                    self.flush();
+                }
+            }
+            self.at += d.len();
+            if self.at >= self.end {
+                // every row asked for is out: stop the decoder
+                self.done = true;
+                return Err(std::io::Error::other("the rows asked for are decoded"));
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut rows = Rows { at: 0, start: p.y0 * row_len, end: p.y1 * row_len, band: vec![0u8; band_rows * row_len],
+                          fill: 0, row: 0, row_len, p, codec, finish, done: false };
+    let result = micro_reader_codecs::decode::lzma_to_writer(&data, &mut rows);
+    if !rows.done {
+        if let Err(e) = result {
+            return Err(format!("{}: segment at byte {}: corrupt LZMA data: {e}", quoted(&source.path), p.offset));
+        }
+        // the data ended first: what was decoded goes out, whole rows only
+        rows.fill -= rows.fill % row_len;
+        Rows::flush(&mut rows);
+    }
+    Ok(p.rows() * (p.x1 - p.x0) * (p.c1 - p.c0))
+}
+
+/// Read pieces `ps` of an uncompressed segment (stride `seg_cols` pixels; all the same
+/// rows and columns, placed apart) in place: the rows read once,
 /// only its rows and columns; returns the samples read.
-fn raw(source: &Source, p: &Piece, codec: &Codec) -> Result<usize, String> {
+fn raw(source: &Source, ps: &[&Piece], codec: &Codec) -> Result<usize, String> {
+    let p = ps[0];
     let (ns, item, swap) = (codec.samples, codec.itemsize, codec.swap());
     let px = ns * item;
     let row_len = codec.row_len(p.seg_cols);
@@ -1141,7 +1438,8 @@ fn raw(source: &Source, p: &Piece, codec: &Codec) -> Result<usize, String> {
     };
     let whole_pixels = !codec.bgr && p.c0 == 0 && p.c1 == ns && p.dst_sample == item
         && p.dst_col == px;
-    let direct = whole_pixels && !swap;
+    // straight into the destination: one piece only (several share the rows read)
+    let direct = whole_pixels && !swap && ps.len() == 1;
     if direct && codec.row_bytes == 0 && p.x0 == 0 && p.x1 == p.seg_cols && p.dst_row == row_len {
         // the destination has the file's layout: one read straight into it
         // SAFETY: Piece::parse checked the rectangle against the output buffer
@@ -1149,7 +1447,7 @@ fn raw(source: &Source, p: &Piece, codec: &Codec) -> Result<usize, String> {
         read(dst, at(p.y0, 0))?;
         return Ok(rows * p.seg_cols * ns);
     }
-    if rows > 1 && (p.x0, p.x1) != (0, p.seg_cols) && (p.seg_cols - width) * px <= codec.gap {
+    if rows > 1 && (p.x0, p.x1) != (0, p.seg_cols) && (p.seg_cols - width) * px <= codec.gap.min(crate::settings::read_gap()) {
         // a few skipped bytes per row cost less than one more read per row: read
         // from the first row's columns to the last row's, in chunks
         let per_chunk = (CHUNK_BYTES / row_len).max(1).min(rows);
@@ -1159,7 +1457,9 @@ fn raw(source: &Source, p: &Piece, codec: &Codec) -> Result<usize, String> {
                 let n = per_chunk.min(rows - r);
                 let span = (n - 1) * row_len + width * px;
                 read(&mut buf[p.x0 * px..p.x0 * px + span], at(p.y0 + r, p.x0))?;
-                scatter(&buf[..n * row_len], row_len, r, n, p, codec, swap);
+                for p in ps {
+                    scatter(&buf[..n * row_len], row_len, r, n, p, codec, swap);
+                }
                 r += n;
             }
             Ok((rows - 1) * p.seg_cols * ns + width * ns)
@@ -1173,7 +1473,9 @@ fn raw(source: &Source, p: &Piece, codec: &Codec) -> Result<usize, String> {
             while r < rows {
                 let n = per_chunk.min(rows - r);
                 read(&mut buf[..n * row_len], at(p.y0 + r, 0))?;
-                scatter(&buf[..n * row_len], row_len, r, n, p, codec, swap);
+                for p in ps {
+                    scatter(&buf[..n * row_len], row_len, r, n, p, codec, swap);
+                }
                 r += n;
             }
             Ok(rows * p.seg_cols * ns)
@@ -1193,7 +1495,9 @@ fn raw(source: &Source, p: &Piece, codec: &Codec) -> Result<usize, String> {
     raw_buffer(row_len, |buf| {
         for r in 0..rows {
             read(&mut buf[p.x0 * px..p.x1 * px], at(p.y0 + r, p.x0))?;
-            scatter(buf, row_len, r, 1, p, codec, swap);
+            for p in ps {
+                scatter(buf, row_len, r, 1, p, codec, swap);
+            }
         }
         Ok(rows * width * ns)
     })
@@ -1227,7 +1531,7 @@ mod tests {
     fn packed_codec(bits: u32, itemsize: usize, big_endian: bool) -> Codec {
         Codec { kind: Kind::None, itemsize, samples: 1, predictor: 1, big_endian, colour: JpegColour::Auto,
                 jpeg_header: false, eer: (7, 2, 2), gap: 0, bgr: false, hdf5: Vec::new(), hdf5_mask: 0,
-                bits, reverse_bits: false, scaled: None, row_bytes: 0, area: 0 }
+                bits, reverse_bits: false, scaled: None, row_bytes: 0, area: 0, stream: 0 }
     }
 
     #[test]
@@ -1259,6 +1563,57 @@ mod tests {
         // ... and big-endian: one bit stream, most significant first
         decode_packed(&[1, 2, 3], &packed_codec(24, 4, true), 1, 1, &mut seg, &corrupt).unwrap();
         assert_eq!(u32::from_le_bytes(seg[..].try_into().unwrap()), 0x010203);
+    }
+
+    /// `data` as a zlib stream of stored (uncompressed) deflate blocks of `block` bytes.
+    fn zlib_stored(data: &[u8], block: usize) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        let chunks: Vec<&[u8]> = data.chunks(block).collect();
+        for (k, c) in chunks.iter().enumerate() {
+            out.push((k + 1 == chunks.len()) as u8);
+            out.extend((c.len() as u16).to_le_bytes());
+            out.extend((!(c.len() as u16)).to_le_bytes());
+            out.extend_from_slice(c);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in data {
+            a = (a + x as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        out.extend(((b << 16) | a).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn streamed_segments_read_as_whole_ones() {
+        // a zlib segment of 40 rows x 30 pixels x 2 samples of u16, padded rows (row_bytes)
+        let (rows, cols, ns, item, row_bytes) = (40usize, 30usize, 2usize, 2usize, 128usize);
+        let raw: Vec<u8> = (0..rows * row_bytes).map(|i| (i * 7 % 251) as u8).collect();
+        let path = std::env::temp_dir().join(format!("mr-stream-test-{}.bin", std::process::id()));
+        let mut bytes = vec![9u8; 5];
+        bytes.extend(zlib_stored(&raw, 1000));
+        std::fs::write(&path, &bytes).unwrap();
+        let engine = Engine::new(1 << 20, 1 << 18);
+        let id = engine.files.open(path.to_str().unwrap()).unwrap();
+        let read = |stream: usize, (y0, y1): (usize, usize), (x0, x1): (usize, usize), (c0, c1): (usize, usize)| {
+            let codec = Codec { kind: Kind::Zlib, itemsize: item, samples: ns, row_bytes, stream,
+                                ..packed_codec(0, item, false) };
+            let (w, nc) = (x1 - x0, c1 - c0);
+            let mut out = vec![0u8; (y1 - y0) * w * nc * item];
+            let addr = out.as_mut_ptr() as usize;
+            let row: [i64; NCOL] = [id as i64, 5, (bytes.len() - 5) as i64, 0, -1, rows as i64, cols as i64,
+                                    y0 as i64, y1 as i64, x0 as i64, x1 as i64, c0 as i64, c1 as i64,
+                                    addr as i64, (w * nc * item) as i64, (nc * item) as i64, item as i64];
+            let plan = Plan::new(&row, vec![codec], Vec::new(), (addr, out.len())).unwrap();
+            engine.cache.lock().unwrap().forget(id);
+            engine.read_jobs(&plan, 1).unwrap();
+            out
+        };
+        for (ys, xs, cs) in [((0, 40), (0, 30), (0, 2)), ((3, 37), (5, 29), (1, 2)), ((39, 40), (0, 1), (0, 2))] {
+            assert_eq!(read(1, ys, xs, cs), read(0, ys, xs, cs), "rows {ys:?} columns {xs:?} samples {cs:?}");
+        }
+        engine.files.close(id);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

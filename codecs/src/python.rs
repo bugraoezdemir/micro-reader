@@ -6,7 +6,7 @@
 //! that the tests compare with bit for bit (PLAN.md, "Native rule").
 
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyBufferError, PyValueError};
+use pyo3::exceptions::{PyBufferError, PyOSError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::cdecoders;
@@ -216,7 +216,86 @@ fn micro_reader_codecs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // which C decoders this build links (micro-reader picks its routes by these)
     m.add("HAS_LIBJPEG_TURBO", cdecoders::HAS_LIBJPEG_TURBO)?;
     m.add("HAS_JXRLIB", cdecoders::HAS_JXRLIB)?;
-    m.add_class::<stream::StreamDecoder>()?;
-    m.add_class::<stream::BlockIndex>()?;
+    m.add_class::<PyStreamDecoder>()?;
+    m.add_class::<PyBlockIndex>()?;
     Ok(())
+}
+
+/// The shared checkpoints of one deflate / zlib block (``StreamDecoder(...,
+/// index=)``): a checkpoint every *every* decoded bytes, at most *max*.
+#[pyclass(name = "BlockIndex", module = "micro_reader_codecs")]
+pub struct PyBlockIndex(stream::BlockIndex);
+
+#[pymethods]
+impl PyBlockIndex {
+    #[new]
+    #[pyo3(signature = (every, max = 256))]
+    fn new(every: u64, max: usize) -> Self {
+        Self(stream::BlockIndex::new(every, max))
+    }
+
+    /// The checkpoints recorded so far.
+    fn __len__(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// One compressed block of a file, decoded as a stream (``stream::StreamDecoder``).
+#[pyclass(name = "StreamDecoder", module = "micro_reader_codecs")]
+pub struct PyStreamDecoder(stream::StreamDecoder);
+
+#[pymethods]
+impl PyStreamDecoder {
+    /// The block of *length* bytes at *offset* of the file *path*, compressed
+    /// with *codec*: "zlib", "deflate", "lzw", "zstd", "packbits", "none", or
+    /// "png" (a whole PNG file from *offset*: its rows as stored, not
+    /// interlaced).  *index*: the block's shared checkpoints (zlib / deflate).
+    #[new]
+    #[pyo3(signature = (path, offset, length, codec, index = None))]
+    fn new(path: String, offset: u64, length: u64, codec: String,
+           index: Option<PyRef<'_, PyBlockIndex>>) -> PyResult<Self> {
+        stream::StreamDecoder::new(path, offset, length, &codec, index.as_ref().map(|ix| &ix.0))
+            .map(Self).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// The decoded bytes produced so far: where the next read continues.
+    #[getter]
+    fn position(&self) -> u64 {
+        self.0.position()
+    }
+
+    /// How often a read before the cursor started the block again.
+    #[getter]
+    fn restarts(&self) -> u64 {
+        self.0.restarts()
+    }
+
+    /// How often a read resumed from a checkpoint.
+    #[getter]
+    fn resumes(&self) -> u64 {
+        self.0.resumes()
+    }
+
+    /// Decoded bytes from *start* into *out* (C-contiguous, writable); returns
+    /// the bytes written -- fewer than ``len(out)`` where the stream ends.
+    fn read_into(&self, py: Python<'_>, start: u64, out: &Bound<'_, PyAny>) -> PyResult<usize> {
+        let dst: PyBuffer<u8> = PyBuffer::get(out)?;
+        if dst.readonly() {
+            return Err(PyBufferError::new_err("output buffer is read-only"));
+        }
+        if !dst.is_c_contiguous() {
+            return Err(PyBufferError::new_err("buffers must be C-contiguous"));
+        }
+        let (ptr, len) = (dst.buf_ptr() as usize, dst.len_bytes());
+        let result = py.detach(|| {
+            let output = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) };
+            self.0.read_into(start, output)
+        });
+        result.map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput | std::io::ErrorKind::UnexpectedEof => {
+                PyValueError::new_err(format!("{}: {e}", self.0.codec()))
+            }
+            _ => PyOSError::new_err(format!("{}: {e}", self.0.path())),
+        })
+    }
 }

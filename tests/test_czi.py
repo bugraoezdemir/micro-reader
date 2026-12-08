@@ -18,6 +18,7 @@ pyczi = pytest.importorskip("pylibCZIrw.czi")
 import micro_reader  # noqa: E402
 from micro_reader import CorruptFileError, DamagedFileWarning  # noqa: E402
 from micro_reader.backends.czi import _directory  # noqa: E402
+from _route import RUST, python_route_only, separate_reads  # noqa: E402
 
 
 def _native(*args, **kwargs):
@@ -183,6 +184,7 @@ def test_tiles_are_returned_one_by_one(tmp_path):
         assert hidden > 0            # overlaps really covered parts of earlier tiles
 
 
+@python_route_only("the crate decodes zstd itself: test_matches_known_data and test_agrees_with_pylibczirw read these files")
 @pytest.mark.parametrize("name", [n for n in CASES if n.startswith("zstd")])
 def test_compressed_files_via_the_reference_decoder(tmp_path, name, monkeypatch):
     """Without the native module (monkeypatched away) the same files decode
@@ -202,7 +204,8 @@ def test_compressed_tiles_are_decoded_once(tmp_path):
     path, _, _ = _write(tmp_path, "zstd1_mosaic")
     with _native(path, tiles="mosaic") as img:
         series = img.images[0]
-        assert {s.compression for s in img._level0} == {6}
+        if not RUST:                                      # the writer made zstd1 tiles
+            assert {s.compression for s in img._level0} == {6}
         series[0, 0, 0, 0:10, 0:10]
         first = series.stats.pixels_read
         series[0, 0, 0, 5:15, 5:15]                       # same tile again: cached
@@ -220,9 +223,10 @@ def test_a_compressed_tile_is_not_decoded_again_for_every_row_band(tmp_path, mon
     monkeypatch.setattr(czi, "DECODE_CACHE_BYTES", 0)
     path, expected, _ = _write(tmp_path, "zstd1_mosaic")
     with _native(path, tiles="mosaic") as img:
-        assert {s.compression for s in img._level0} == {6}
+        if not RUST:                                      # the writer made zstd1 tiles
+            assert {s.compression for s in img._level0} == {6}
         series = img.images[0]
-        pixels = sum(s.height * s.width for s in img._level0)
+        pixels = sum(t[3].shape[0] * t[3].shape[1] for t in CASES["zstd1_mosaic"]()["tiles"])
         np.testing.assert_array_equal(series[0, 0, 0], expected[0][0, 0, 0])
         assert series.stats.pixels_read <= 2 * pixels
 
@@ -230,7 +234,7 @@ def test_a_compressed_tile_is_not_decoded_again_for_every_row_band(tmp_path, mon
 def test_exact_reads_count_only_what_is_asked(tmp_path, monkeypatch):
     """With separate reads per row forced, only the rectangle is read."""
     from micro_reader.backends import czi
-    monkeypatch.setattr(czi, "SEPARATE_READ_BYTES", 0)
+    separate_reads(monkeypatch, czi, 0)
     path, expected, _ = _write(tmp_path, "stack")
     with _native(path, tiles="mosaic") as img:
         series = img.images[0]
@@ -269,7 +273,7 @@ def _scattered(n=25, seed=3, scenes=1):
 def test_overlapping_tiles_compose_exactly(tmp_path, compression, separate, decode_threads,
                                            monkeypatch):
     from micro_reader.backends import czi as backend
-    monkeypatch.setattr(backend, "SEPARATE_READ_BYTES", separate)
+    separate_reads(monkeypatch, backend, separate)
     path = str(tmp_path / "scattered.czi")
     expected, _ = write_czi(path, _scattered(), compression=compression)
     with _native(path, tiles="mosaic") as img, pyczi.open_czi(path) as czi:
@@ -286,15 +290,15 @@ def test_overlaps_are_read_once(tmp_path, monkeypatch):
     with separate reads forced a region costs exactly its covered pixels,
     however much the tiles overlap."""
     from micro_reader.backends import czi as backend
-    monkeypatch.setattr(backend, "SEPARATE_READ_BYTES", 0)
+    separate_reads(monkeypatch, backend, 0)
     path = str(tmp_path / "scattered.czi")
     expected, _ = write_czi(path, _scattered())
     covered = np.zeros(expected[0].shape[-2:], bool)
     with _native(path, tiles="mosaic") as img:
         series = img.images[0]
         oy, ox = series.origin
-        for s in img._level0:
-            covered[s.y - oy:s.y - oy + s.height, s.x - ox:s.x - ox + s.width] = True
+        for _scene, _plane, (x, y), tile in _scattered():   # the tiles as written
+            covered[y - oy:y - oy + tile.shape[0], x - ox:x - ox + tile.shape[1]] = True
         for key in _keys(covered.shape, n=30, seed=9):
             key = tuple(slice(k, k + 1) if isinstance(k, int) else k for k in key)
             series.stats.reset()
@@ -402,6 +406,7 @@ def test_read_region_in_file_coordinates(tmp_path, name):
                         series.read_region(y=y, x=x, height=h, width=w, t=0, c=0, z=0, s=1), ref[..., 1])
 
 
+@python_route_only("the engine decodes each tile once per read on its threads (the crate's engine tests; test_compressed_tiles_are_decoded_once counts it)")
 def test_small_region_decodes_its_tiles_in_parallel_once(tmp_path, monkeypatch):
     """A region in one row band over several compressed tiles: the tiles are decoded on
     the pool first (each once), then composed; same pixels as a serial read.  The

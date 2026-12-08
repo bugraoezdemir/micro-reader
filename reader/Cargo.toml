@@ -1,0 +1,37 @@
+[package]
+# The reader crate (Workplan MR38, decision MR-11 = c): micro-reader as a Rust library.
+# The name is provisional until the release that publishes it (MR38: "the crate names
+# chosen once"; MR39 for crates.io).
+name = "micro-reader"
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+publish = false
+repository = "https://github.com/bugraoezdemir/micro-reader"
+description = "micro-reader's Rust API: open a microscopy file, list its images, levels and metadata, and read regions with the native read engine, without Python"
+
+[lib]
+name = "micro_reader"
+
+[dependencies]
+# the decoders, linked as a Rust library without their Python module (decision MR-8)
+micro-reader-codecs = { path = "../codecs", default-features = false }
+# the format parsers and image models (decision MR-12 = a), pure Rust
+micro-reader-formats = { path = "../formats" }
+# the engine's threads (MIT / Apache-2.0)
+rayon = "1.10"
+# `json`: what a File gives as JSON values, for programs that hand it on (MIT / Apache-2.0)
+serde_json = { version = "1", optional = true }
+
+[features]
+# the C decoders of micro-reader-codecs (libjpeg-turbo with SIMD, jxrlib), on by
+# default as there; micro-reader-core turns them on through its own features
+default = ["libjpeg-turbo", "jxrlib"]
+libjpeg-turbo = ["micro-reader-codecs/libjpeg-turbo"]
+jxrlib = ["micro-reader-codecs/jxrlib"]
+# `micro_reader::json`: a File's listing, metadata, views and groupings as JSON values
+json = ["dep:serde_json"]
+
+[dev-dependencies]
+# the comparison program's JSON (examples/dump.rs)
+serde_json = "1"

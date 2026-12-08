@@ -29,8 +29,10 @@
 
 pub mod error;
 pub mod model;
+pub mod naming;
 pub mod parts;
 pub mod source;
+pub mod spatial;
 pub mod text;
 pub mod jpeg_restarts;
 pub mod units;

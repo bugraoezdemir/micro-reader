@@ -1,7 +1,11 @@
 """File sets on the Rust plane set (micro_reader_core.PlaneSet, crate micro-reader-formats
 ``tiff::fileset``; Workplan MR56 stage 4) against the Python path: companion sets of one
 plane per file and of multi-page members, missing members, the companion's checks of its
-members (UUIDs, page sizes) with the same errors, regions across members, read_many."""
+members (UUIDs, page sizes) with the same errors, regions across members, read_many.
+
+On the Rust route (``MICRO_READER_FILE=rust``) the "rust" side is the reader crate's
+``File`` (which reads every set on the plane set) and the reference the Python route's
+file sets (``micro_reader._registry.open`` with ``MICRO_READER_TIFF=python``)."""
 from __future__ import annotations
 
 import os
@@ -18,14 +22,27 @@ from micro_reader.backends import _tiff_rust                         # noqa: E40
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_companion import _write                                    # noqa: E402
+from _route import RUST                                              # noqa: E402
 
 pytestmark = pytest.mark.skipif(not _tiff_rust.available() or not hasattr(_tiff_rust._core, "PlaneSet"),
                                 reason="micro-reader-core without PlaneSet")
 
 
+def _opener(route):
+    """``micro_reader.open``; on the Rust route the reference (*route* "python") is the
+    Python route's file sets, in conftest's native axes."""
+    if RUST and route == "python":
+        from micro_reader._registry import open as python_open
+        return lambda path, **kw: python_open(path, **{"axes": "native", **kw})
+    return micro_reader.open
+
+
 @pytest.fixture
 def counted(monkeypatch):
-    """How many plane-image reads ran on the Rust plane set."""
+    """How many plane-image reads ran on the Rust plane set (on the Rust route every read
+    is the crate's: counted once)."""
+    if RUST:
+        return {"rust": 1}
     seen = {"rust": 0}
     read = _fileset.PlaneImage._rust_read
 
@@ -42,7 +59,7 @@ def _both(path, monkeypatch, read):
     out = []
     for route in ("python", "rust"):
         monkeypatch.setenv("MICRO_READER_TIFF", route)
-        with micro_reader.open(path) as f:
+        with _opener(route)(path) as f:
             out.append(read(f))
     return out
 
@@ -80,7 +97,7 @@ def test_the_companions_checks_fail_alike(tmp_path, monkeypatch, kwargs, error, 
     for route in ("python", "rust"):
         monkeypatch.setenv("MICRO_READER_TIFF", route)
         with pytest.raises(error, match=words) as e:
-            micro_reader.open(path)
+            _opener(route)(path)
         found.append((type(e.value), str(e.value)))
     assert found[0] == found[1]
 
@@ -118,7 +135,7 @@ def test_check_members_asks_the_plane_set(tmp_path, monkeypatch, wrong):
     for route in ("python", "rust"):
         monkeypatch.setenv("MICRO_READER_TIFF", route)
         opened["n"] = 0
-        with micro_reader.open(htd) as f:
+        with _opener(route)(htd) as f:
             try:
                 found.append(f.check_members())
             except micro_reader.CorruptFileError as exc:

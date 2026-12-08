@@ -13,6 +13,7 @@ import pytest
 
 import micro_reader
 from micro_reader.backends import companion
+from _route import RUST, python_route_only
 
 
 def _native(*args, **kwargs):
@@ -394,7 +395,8 @@ def test_few_members_stay_open_and_threads_read_safely(tmp_path, monkeypatch):
 
         with ThreadPoolExecutor(8) as pool:
             assert all(pool.map(region, [0, 5, 10, 15] * 3))
-        assert len(f._members._open) <= 2
+        if not RUST:            # the crate's plane set bounds its open members itself
+            assert len(f._members._open) <= 2
 
 
 # -- CO-2, multifile=False: one member file, its metadata from its companion -------
@@ -517,6 +519,8 @@ def test_multifile_false_opens_one_file_of_a_multi_file_ome_tiff(tmp_path):
         assert [ch.name for ch in im.metadata.channels] == ["ch0", "ch1"]
 
 
+@python_route_only("the Micro-Manager flags are faked through tifffile here; the crate reads "
+                   "real Micro-Manager headers (test_micromanager)")
 def test_multifile_false_leaves_micro_manager_stacks_whole(tmp_path, monkeypatch):
     """Micro-Manager splits its files by size, mid-timepoint (61 / 2 planes
     of one timepoint on the OME 4.7 GB sample): a file is no block of the

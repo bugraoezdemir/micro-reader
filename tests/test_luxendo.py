@@ -16,6 +16,7 @@ from micro_reader import (CompositeWarning, CorruptFileError, MissingImagesWarni
                           UnsupportedFormatError)
 from micro_reader.backends import luxendo  # noqa: E402
 from _hdf5_writer import write_ims_luxendo, write_luxendo  # noqa: E402
+from _route import limit_open_members, open_members  # noqa: E402
 
 SHAPE = (3, 20, 24)
 #: (folder channel number, description) of the default experiment, out of order on disk
@@ -224,8 +225,8 @@ def test_resolution_levels(tmp_path):
         assert level.metadata.pixel_sizes["x"] == (0.52, "micrometer")
 
 
-def test_open_files_are_bounded(tmp_path, monkeypatch):
-    monkeypatch.setattr(luxendo, "OPEN_FILES", 2)
+def test_open_files_are_bounded(tmp_path, monkeypatch, request):
+    limit_open_members(request, monkeypatch, 2, luxendo, "OPEN_FILES", "set_open_hdf5_files")
     root = tmp_path / "exp"
     data = experiment(root, n_t=4)[(0, "long")]
     with micro_reader.open(root) as f:
@@ -233,9 +234,9 @@ def test_open_files_are_bounded(tmp_path, monkeypatch):
         for t in range(4):
             for c in range(2):
                 np.testing.assert_array_equal(image.read(t=t, c=c), data[t, c])
-                assert len(f._files._open) <= 2
+                assert open_members(f, lambda f: len(f._files._open)) <= 2
         np.testing.assert_array_equal(image[...], data)           # all 8 at once, then closed
-        assert len(f._files._open) <= 2
+        assert open_members(f, lambda f: len(f._files._open)) <= 2
 
 
 def test_reading_after_close(tmp_path):

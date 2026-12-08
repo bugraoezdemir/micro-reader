@@ -1,5 +1,166 @@
 # Changelog
 
+## 0.7.0 (unreleased)
+
+Requires micro-reader-core `>=0.2.0,<0.3` (was `>=0.1.0,<0.2`): `File`, `Image`, the data
+classes, the exceptions and the settings functions are micro-reader-core's classes now (see
+Breaking changes). micro-reader-codecs stays `>=0.0.7,<0.1`; its 0.0.8 changes nothing in
+Python (its stream decoder became usable from Rust, for the reader crate). To be released
+with micro-reader-core 0.2.0 and micro-reader-codecs 0.0.8.
+
+### New
+
+- **A Rust API, in the new Rust crate `micro-reader` (`reader/`).** Rust programs such
+  as micro-glancer can now read files without Python. The read engine moved from
+  micro-reader-core into this crate, and micro-reader-core now builds the crate into
+  the Python module, so Python and Rust read with the same engine. The Rust API lists
+  images as the Python API does with its defaults: axes `tczyx`, RGB samples folded
+  into the channels, tiles separate or placed as one, and a plate read as one.
+  - **Formats:** CZI; the TIFF family (OME-TIFF and its multi-file sets, ImageJ,
+    LSM, FluoView, the TIFF slides, and OME-TIFF plates whose OME-XML places the
+    images); OME companion files; ND2; Leica (LIF, LOF, LIFEXT, XLEF, XLIF, XLCF);
+    Micro-Manager image-per-file acquisitions; MetaMorph `.nd` sets; Trestle; OIR;
+    OIF and OIB; VSI and ETS; the HDF5 family (Imaris, BigDataViewer with its mosaics,
+    ilastik, Luxendo experiments, Fiji HDF5) and CellH5; DICOM whole-slide images; the
+    plates of Harmony, Columbus, CV7000 / CV8000, InCell, MetaXpress, Flex, ImageXpress
+    HCS.ai (JDCE), Cellomics and scanR; and the single-file and slide formats: MRC,
+    DeltaVision, NIfTI and Analyze, ICS / IDS, NRRD, KLB, ECAT 7, AmiraMesh, OBF / MSR,
+    Becker & Hickl SDT, Hamamatsu DCIMG, Gatan DM3 / DM4, PicoQuant PTU, the raster
+    formats (JPEG, PNG, BMP, GIF, PNM, PCX, TGA), MIRAX, Hamamatsu VMS and NDPIS, and
+    FluoView tiling sets (`.omp2info`, tiles separate or placed). Every format micro-
+    reader's Python API reads is now behind the Rust API.
+  - **Folders:** a Luxendo experiment and a folder of DICOM whole-slide instances open
+    as the Python API opens them; other folders return an error.
+  - **As in Python:** a part of a composite opens its main file; `resolution` is in
+    every index when any image is a pyramid; the bands of a lambda scan are one image,
+    along c, each channel named after its wavelength (decision MR-5); a file that says
+    nothing of its channels has that many unnamed ones; folded RGB channels are named
+    and tinted ("<name> R", "G", "B") as the Python API names them.
+  - **Pixel types:** int8, uint64, int64 and float16 join the types every format
+    can give, so Leica's float16 FLIM images read.
+  - **Checked:** `tools/reader_parity.py` compares the Rust API with the Python API
+    on the sample folders, in image count, index, axes, pixel type, level shapes and
+    the pixels (whole levels up to 64 MB, else 512 x 512 windows). Every file both
+    open is identical:
+    - CZI: 149 files, tiles separate and placed;
+    - TIFF family: 2,996 files, the composites among them read since by their own
+      formats;
+    - OME companion files: 203 files from 7 sources, plates among them; OME-TIFF
+      plates: 5 CQ1 files from 2 sources;
+    - ND2: 518 files;
+    - Leica: 206 files, tiles separate and placed;
+    - Micro-Manager: 189 files from 3 sources;
+    - MetaMorph: 210 files from 3 sources;
+    - Trestle: 1 file from 1 source, against the current Python API (the older
+      reference has no Trestle reader);
+    - OIR: 71 files from 9 sources; OIF and OIB: 97 files from 6 sources; VSI and
+      ETS: 33 files (125 images) from 6 sources;
+    - HDF5, against the Python API reading with h5py alone: 87 files from the
+      BigDataViewer, ilastik, Imaris multi-file, Luxendo and Fiji HDF5 samples, 22
+      Imaris files from 4 sources, 12 BigDataViewer datasets as mosaics; CellH5: 2
+      files from 2 sources;
+    - DICOM whole-slide images: 254 files; on 20 more, both APIs give the same error
+      on one damaged overview frame;
+    - plates: 193 index files of Harmony, Columbus, CV7000 / CV8000, InCell,
+      MetaXpress, Flex and JDCE; 4 Cellomics files from 2 sources; 3 scanR plates from
+      3 sources, the older plates among them;
+    - MRC: 5 files; DeltaVision: 16; NIfTI and Analyze: 29 (one more, of complex
+      values, refused by both); ICS: 4 (one more refused by both); NRRD: 5; KLB: 3;
+      ECAT 7: 4 (two gzipped files refused by both); AmiraMesh: 4; OBF / MSR: 11
+      files, 48 images; SDT: 11; DCIMG: 76 files, up to 20 frames each; Gatan: 97
+      files (37 more, of complex or RGB pixels, refused by both); PTU: 300 files, 3
+      bins each; raster: 215 JPEG, PNG and BMP files (a CMYK JPEG refused by both)
+      and 15 GIF, PNM, PCX, TGA, PNG and BMP files written for the check; MIRAX: 7
+      slides, brightfield and fluorescence; VMS: 1 slide; NDPIS: 1 set; `.omp2info`:
+      1 set, tiles separate and placed. These against the current Python API;
+    - with `--meta`, the metadata too: pixel sizes and channel names agree on every
+      format above that was checked with it.
+  - **Shared with Python:** KLB's block reads (decode, cache, placing) moved from
+    micro-reader-core's binding into the crate (`klb::KlbReader`), and a MIRAX region's
+    read plan into micro-reader-formats (`mrxs::region_plan`); the Python module
+    wraps them, so both APIs read these formats one way.
+  - **Not yet:** the image names are the provisional ones that the Python API
+    finishes (`_naming.py`); the CZI canvas is missing; the metadata gives pixel sizes,
+    positions, channels and index values, but not yet the coordinate systems; a large
+    PNG or JPEG decodes whole (the Python API reads one by rows); the parity check
+    compares pixel sizes and channel names, not positions or wavelengths. VMS, NDPIS,
+    `.omp2info`, Trestle and CellH5 were checked on fewer than three files from two
+    sources.
+- **`tools/reader_parity.py`:** float images that hold NaN compare equal where both
+  APIs give NaN.
+- **`import micro_reader` checks the micro-reader-core beside it.** pip installs the
+  matching core, but an install that skips its dependency check (`--no-deps`, a pinned
+  core in a requirements file, conda and pip mixed) can leave an older or newer one.
+  micro-reader 0.7.0 on micro-reader-core 0.1.0 used to fail with "cannot import name
+  'INDEX_NAMES'"; a core that had every name was used unnoticed. The import now stops
+  with an `ImportError` that names both versions and the fix
+  (`pip install 'micro-reader-core>=0.2.0,<0.3'`), on both routes.
+
+### Breaking changes
+
+micro-reader's classes are now Rust classes, defined in micro-reader-core, on both routes.
+This release therefore takes a new minor version.
+
+- **The data classes are no longer Python dataclasses.** `Metadata`, `Channel`,
+  `Quantity`, `ReadStats`, `FileGroup`, `Grouping`, `Axis`, `CoordinateSystem`,
+  `Transformation`, `Collection`, `Plate`, `Well`, `Field` and `Acquisition` keep their
+  fields, constructors, equality, hashing, `repr` and pickling. A pickled or copied
+  `Plate`, `Well` or `Field` has no `parent`, as one made with its constructor. However,
+  `dataclasses.replace`, `dataclasses.asdict` and `dataclasses.fields` no longer work on
+  them. Use `obj.__replace__(field=value)` instead of `dataclasses.replace` (on Python
+  3.13 and later, `copy.replace(obj, field=value)` works too). They also have no
+  `__dict__` any more, so `vars(obj)` fails; weak references to them still work.
+- **`Quantity` is no longer a tuple.** It still unpacks (`value, unit = q`), indexes
+  (`q[0]`), has a length of 2 and compares equal to `(value, unit)`. However,
+  `isinstance(q, tuple)` is now False, and `json.dumps` no longer accepts a `Quantity`:
+  write `[q.value, q.unit]` instead.
+- **`Image.index` is a plain dict.** The `ImageIndex` class is gone, and so is its
+  check that refused the old index name `"scene"` when it was stored on or read from an
+  index. `File.select(scene=...)` still raises a `KeyError` that names `"series"`.
+- **The exceptions and warnings are Rust classes.** Their names, base classes and
+  messages are unchanged, and `except micro_reader.MicroReaderError` still catches every
+  error of micro-reader.
+- **`File` and `Image` are Rust classes by default.** So are `open`, `group_files`,
+  `read_many` and the settings functions. A program cannot subclass them or replace their
+  methods. The Python wrapper `micro_reader._rust_file` is removed. Setting
+  `MICRO_READER_FILE=python` keeps the Python `File` and `Image` (`micro_reader._base`)
+  for a few releases, for programs that build their own images; please report a file
+  that reads differently, or slower, on the default.
+  - **The route switches of 0.6.0 need `MICRO_READER_FILE=python` now.** The Rust
+    classes read every format in Rust, so `MICRO_READER_ROUTE=python` and
+    `MICRO_READER_<FORMAT>=python` (for example `MICRO_READER_CZI=python`) change
+    nothing on their own. Set `MICRO_READER_FILE=python` as well to read a format with
+    its Python reader.
+  - **Measured:** on 493 files of 40 format families (EL10 cluster node, real data), the
+    Rust classes open files in 0.71 of the Python classes' time (median), read in 0.97,
+    and read small windows in 0.25 (16 x 16) and 0.61 (256 x 256), with identical pixels,
+    no file refused by one route only, and nothing left alive after `close()`. What was
+    still slower: whole raster pictures by 1 to 2 ms, a 256 MB `.omp2info` read by 15%,
+    and the one VMS slide by 25%.
+  - **Faster reads in the crate (the default route and the Rust API):** the shared
+    placing step copies whole runs, reads straight into the output where it can, and no
+    longer zeroes the whole output before every read of the single-file formats; one
+    channel of an RGB image reads only that channel's samples (DICOM, VSI, the raster
+    formats, NIfTI); PTU gathers its counts in the output's order; AmiraMesh, DCIMG, ECAT
+    and NRRD read whole planes or slabs straight into the output. Before these, the
+    crate read AmiraMesh blocks 73 times slower than the Python route, PTU 4.7 times and
+    DCIMG 2.2 times.
+
+### Fixed
+
+- **Members of an OME-TIFF set opened alone no longer hold a copy of the companion's
+  metadata each.** `open(member, multifile=False)` on a `BinaryOnly` stub shares the one
+  parse of its companion, as before, but each open member also summarised the whole
+  companion XML again and kept that summary. The summary is now worked out once per
+  parse and shared. On a set of 4,000 stub TIFFs with a 671 KB companion, as eubi-bridge
+  joins them, an open member held 433 KB and took 27 ms to open; it now holds 19 KB and
+  opening 1,024 of them takes 1.7 s instead of 27 s. A join that keeps 1,024 members open
+  needed about 430 MB more than it planned for. This was in 0.6.0 too, on both routes.
+  A new test, `tests/test_open_member_memory.py`, guards against the kind of bug: for
+  OME-TIFF companion sets, CellVoyager CV7000 and Harmony plates, an open member of a set
+  32 times larger may hold at most twice what one of the small set holds. It measures the
+  process's own memory, so Rust's allocations count; the test extra needs `psutil` for it.
+
 ## 0.6.0 (2026-12-02)
 
 Requires micro-reader-codecs `>=0.0.7,<0.1` (was `>=0.0.6`) and micro-reader-core

@@ -4,7 +4,12 @@ route (tifffile), on files tifffile writes in many layouts: strips and tiles, sa
 interleaved and planar, predictors, compressions, BigTIFF, multi-page stacks, ImageJ
 hyperstacks, OME pyramids, rename, missing planes and segments, read_many. Layouts the
 read engine does not decode yet must fall back to the older route, with the same
-result."""
+result.
+
+On the Rust route (``MICRO_READER_FILE=rust``) the same files are read by the reader
+crate's ``File`` and compared with the Python route's tifffile reader
+(``micro_reader._registry.open`` with ``MICRO_READER_TIFF=python``), the reference here:
+the crate against tifffile."""
 from __future__ import annotations
 
 import warnings
@@ -16,17 +21,35 @@ tifffile = pytest.importorskip("tifffile")
 
 import micro_reader                                                  # noqa: E402
 from micro_reader.backends import _tiff_rust                         # noqa: E402
+from _route import RUST, python_route_only                           # noqa: E402
 
 pytestmark = pytest.mark.skipif(not _tiff_rust.available() or not hasattr(_tiff_rust._core.TiffModel, "images"),
                                 reason="micro-reader-core without TiffModel.images")
 RNG = np.random.default_rng(42)
 
 
+def _opener(route):
+    """``micro_reader.open``; on the Rust route the reference (*route* "python") is the
+    Python route's tifffile reader, *route* "rust" the crate."""
+    if RUST and route == "python":
+        from micro_reader._registry import open as python_open
+
+        def native_open(*args, **kwargs):          # as conftest's micro_reader.open
+            kwargs.setdefault("axes", "native")
+            return python_open(*args, **kwargs)
+        return native_open
+    return micro_reader.open
+
+
+#: the class of a file the crate reads: the Python route's TIFF model, or the Rust route's File
+ON_THE_MODEL = "File" if RUST else "ModelFile"
+
+
 def _open(path, route, monkeypatch, **kw):
     monkeypatch.setenv("MICRO_READER_TIFF", route)
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
-        f = micro_reader.open(str(path), **kw)
+        f = _opener(route)(str(path), **kw)
     return f, [(type(x.message).__name__, str(x.message)) for x in w]
 
 
@@ -40,7 +63,7 @@ def same(path, monkeypatch, model=True, **kw):
     a, wa = _open(path, "python", monkeypatch, **kw)
     b, wb = _open(path, "rust", monkeypatch, **kw)
     with a, b:
-        assert type(b).__name__ == ("ModelFile" if model else "_TiffFile"), type(b).__name__
+        assert type(b).__name__ == (ON_THE_MODEL if model else "_TiffFile"), type(b).__name__
         assert (a.backend, a.format) == (b.backend, b.format)
         assert _describe(a) == _describe(b)
         assert wa == wb
@@ -111,7 +134,7 @@ def test_rename_and_its_refusal(tmp_path, monkeypatch):
     for route in ("python", "rust"):
         monkeypatch.setenv("MICRO_READER_TIFF", route)
         with pytest.raises(micro_reader.UnsupportedFormatError) as e:
-            micro_reader.open(str(path), rename={"sequence": "t"})
+            _opener(route)(str(path), rename={"sequence": "t"})
         assert str(e.value).startswith("rename: ")
         if route == "python":
             first = str(e.value)
@@ -127,7 +150,7 @@ def test_refusals_are_the_same(tmp_path, monkeypatch):
     for route in ("python", "rust"):
         monkeypatch.setenv("MICRO_READER_TIFF", route)
         with pytest.raises(micro_reader.UnsupportedFormatError) as e:
-            micro_reader.open(str(path))
+            _opener(route)(str(path))
         found.append(str(e.value))
     assert found[0] == found[1]
 
@@ -207,7 +230,7 @@ def test_truncated_file_is_corrupt_on_both(tmp_path, monkeypatch):
     for route in ("python", "rust"):
         monkeypatch.setenv("MICRO_READER_TIFF", route)
         with pytest.raises(micro_reader.CorruptFileError):
-            with micro_reader.open(str(path)) as f:
+            with _opener(route)(str(path)) as f:
                 for im in f.images:
                     np.asarray(im[...])
 
@@ -252,13 +275,13 @@ def test_ome_metadata_and_its_warning(tmp_path, monkeypatch, increment):
     found = []
     for route in ("python", "rust"):
         monkeypatch.setenv("MICRO_READER_TIFF", route)
-        with micro_reader.open(str(path)) as f:
+        with _opener(route)(str(path)) as f:
             with warnings.catch_warnings(record=True) as w:
                 warnings.simplefilter("always")
                 m = f.images[0].metadata
             found.append((m, [str(x.message) for x in w], type(f).__name__))
     (a, wa, _), (b, wb, kind) = found
-    assert kind == "ModelFile"
+    assert kind == ON_THE_MODEL
     assert a == b and wa == wb
     assert b.pixel_sizes["t"].value == 2.0 and [c.name for c in b.channels] == ["DAPI", "GFP"]
     assert b.position["x"].value == 100.0 - (20 / 2 - 0.5) * 0.5
@@ -283,17 +306,21 @@ def test_the_rust_route_needs_no_tifffile(tmp_path, monkeypatch):
     monkeypatch.setenv("MICRO_READER_TIFF", "rust")
     monkeypatch.setitem(sys.modules, "tifffile", None)
     with micro_reader.open(str(plain)) as f:
-        assert type(f).__name__ == "ModelFile"
+        assert type(f).__name__ == ON_THE_MODEL
         got = np.stack([np.asarray(im[...]).reshape(data.shape[1:]) for im in f.images])
         np.testing.assert_array_equal(got, data)
     if lerc is not None:
-        with micro_reader.open(str(lerc)) as f:
-            with pytest.raises(micro_reader.UnsupportedFormatError, match="tifffile and imagecodecs"):
+        # the Python model refuses on reading, naming what would decode it; the crate on
+        # opening, naming the compression
+        with pytest.raises(micro_reader.UnsupportedFormatError,
+                           match="34887" if RUST else "tifffile and imagecodecs"):
+            with micro_reader.open(str(lerc)) as f:
                 f.images[0][...]
     with pytest.raises(micro_reader.CorruptFileError):
         micro_reader.open(str(junk))
 
 
+@python_route_only("no per-format switch: the crate reads every format")
 def test_the_default_route_is_one_line(tmp_path, monkeypatch):
     """micro_reader._routes.DEFAULTS decides the route of a switch that is not set
     (Workplan MR56 stage 6, MR47): TIFF moves to Rust there, after the speed session."""

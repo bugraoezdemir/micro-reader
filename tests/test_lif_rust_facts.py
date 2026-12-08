@@ -1,6 +1,10 @@
 """The Leica model in Rust (micro_reader_core.LeicaFiles, Workplan RP3 / MR56) against the
 Python reference (backends/lif.py, _lif_metadata.py) on written files: images, names,
-indices, metadata, coordinate systems, mosaics and pixels."""
+indices, metadata, coordinate systems, mosaics and pixels.
+
+On the Rust route (``MICRO_READER_FILE=rust``) the "rust" side is the reader crate's
+``File`` and the reference the Python route's LIF reader (``micro_reader._registry.open``
+with ``MICRO_READER_LIF=python``)."""
 from __future__ import annotations
 
 import uuid
@@ -12,6 +16,7 @@ import micro_reader
 from micro_reader.backends import _lif_model, lif
 
 from _lif_writer import folder, image, write_lif
+from _route import RUST, python_route_only
 
 pytestmark = pytest.mark.skipif(not _lif_model.available(), reason="micro-reader-core without LeicaFiles")
 
@@ -39,14 +44,23 @@ CASES = {
 }
 
 
+def _opener(mode):
+    """``micro_reader.open``; on the Rust route the reference (*mode* "python") is the
+    Python route's LIF reader, in conftest's native axes."""
+    if RUST and mode == "python":
+        from micro_reader._registry import open as python_open
+        return lambda path, **kw: python_open(path, axes="native", **kw)
+    return micro_reader.open
+
+
 def _route(path, mode, monkeypatch, tiles="separate"):
     monkeypatch.setenv("MICRO_READER_LIF", mode)
-    with micro_reader.open(path, samples="keep", tiles=tiles) as f:
+    with _opener(mode)(path, samples="keep", tiles=tiles) as f:
         cls = type(f).__name__
         out = []
         for im in f.images:
             src = getattr(im, "source", im)
-            parts = [(t[0].index, t[1], t[2]) for t in getattr(src, "_tiles", [])]
+            parts = [(t[0].index, t[1], t[2]) for t in getattr(src, "tiles", [])]
             out.append((im.name, im.axes, im.shape, str(im.dtype), im.index, parts,
                         repr(im.metadata), im[...].tobytes()))
         return cls, out, repr(f.coordinate_systems)
@@ -58,7 +72,7 @@ def test_rust_facts_and_layouts_are_the_python_ones(tmp_path, monkeypatch, name)
     write_lif(path, CASES[name])
     py_cls, python, py_systems = _route(path, "python", monkeypatch)
     rs_cls, rust, rs_systems = _route(path, "rust", monkeypatch)
-    assert (py_cls, rs_cls) == ("_LifFile", "ModelFile")
+    assert (py_cls, rs_cls) == ("_LifFile", "File" if RUST else "ModelFile")
     assert rust == python and rs_systems == py_systems
 
 
@@ -68,6 +82,7 @@ def test_a_tile_scan_composes_the_same_on_both_routes(tmp_path, monkeypatch):
     assert _route(path, "rust", monkeypatch, "mosaic")[1:] == _route(path, "python", monkeypatch, "mosaic")[1:]
 
 
+@python_route_only("no per-format switch: the crate reads every format")
 def test_rust_is_the_default_and_python_the_reference(tmp_path, monkeypatch):
     path = str(tmp_path / "a.lif")
     write_lif(path, CASES["plain"])

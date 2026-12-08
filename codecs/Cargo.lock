@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "micro-reader-codecs"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bzip2",
  "cc",

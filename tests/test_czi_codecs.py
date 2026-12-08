@@ -10,6 +10,7 @@ import pytest
 
 import micro_reader
 from micro_reader import UnsupportedFormatError, _codecs, _engine
+from _route import RUST  # noqa: E402
 
 from _czi_writer import raw_payload, write_czi
 
@@ -136,7 +137,10 @@ def _write(tmp_path, name):
 @pytest.fixture(params=["engine", "native", "reference"])
 def decoders(request, monkeypatch):
     """The read engine (micro-reader-core), the Python path with the native
-    decoders, the Python path with the reference decoders."""
+    decoders, the Python path with the reference decoders (on the Rust route: the crate,
+    the "engine" case, only)."""
+    if RUST and request.param != "engine":
+        pytest.skip("a Python-route internal; on the Rust route: the crate decodes (the engine case)")
     if request.param == "engine":
         if not _engine.enabled():
             pytest.skip("the read engine is not installed or switched off")
@@ -154,7 +158,8 @@ def test_every_compression_decodes(tmp_path, name, decoders):
     path, expected, tol, code = _write(tmp_path, name)
     with _native(path) as img:
         series = img.images[0]
-        assert {s.compression for s in img._level0} == {code}
+        if not RUST:                                      # the writer used the codec meant
+            assert {s.compression for s in img._level0} == {code}
         got = series[0, 0, 0]
         assert got.shape == expected.shape and got.dtype == expected.dtype
         diff = np.abs(got.astype(np.int64) - expected.astype(np.int64))

@@ -515,8 +515,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "micro-reader"
+version = "0.0.1"
+dependencies = [
+ "micro-reader-codecs",
+ "micro-reader-formats",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
 name = "micro-reader-codecs"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bzip2",
  "cc",
@@ -536,12 +546,14 @@ dependencies = [
 
 [[package]]
 name = "micro-reader-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "micro-reader",
  "micro-reader-codecs",
  "micro-reader-formats",
  "pyo3",
  "rayon",
+ "serde_json",
 ]
 
 [[package]]

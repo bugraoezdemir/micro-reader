@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import replace
+from .._types import replace
 
 import numpy as np
 

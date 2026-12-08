@@ -32,7 +32,7 @@ pub struct MemberCheck {
 }
 
 /// Where a plane is in its member.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum At {
     /// the member's first image, one 2-D plane
     First,
@@ -115,6 +115,11 @@ fn py_tuple(v: &[u64]) -> String {
 impl PlaneSet {
     /// `pages`: members are plain pages; `limit`: members open at once; `checks`: a
     /// companion's expectations per member path; `turbo`: the codecs link libjpeg-turbo.
+    /// The members parsed and kept now (at most the set's limit).
+    pub fn open_count(&self) -> usize {
+        self.state.lock().unwrap().open.len()
+    }
+
     pub fn new(pages: bool, limit: usize, checks: HashMap<PathBuf, MemberCheck>, turbo: bool) -> Self {
         PlaneSet { pages, limit: limit.max(1), files: Mutex::new(Vec::new()), checks,
                    images: Mutex::new(Vec::new()), state: Mutex::new(State { open: Vec::new(), checked: Default::default() }),
@@ -128,6 +133,17 @@ impl PlaneSet {
         }
         files.push(path.to_path_buf());
         (files.len() - 1) as u32
+    }
+
+    /// Image `k`'s planes in (t, c, z) order: the plane, its member file and where in it
+    /// (`PlaneImage._planes`, what `File.check_members` checks).
+    pub fn image_planes(&self, k: usize) -> Vec<((i64, i64, i64), PathBuf, At)> {
+        let files = self.files.lock().unwrap().clone();
+        let images = self.images.lock().unwrap();
+        let Some(im) = images.get(k) else { return Vec::new() };
+        let mut out: Vec<_> = im.planes.iter().map(|(key, (f, at))| (*key, files[*f as usize].clone(), *at)).collect();
+        out.sort_by_key(|(key, _, _)| *key);
+        out
     }
 
     /// Every file the plans name so far (rows' FILE indexes into it).
@@ -152,6 +168,13 @@ impl PlaneSet {
         let mut images = self.images.lock().unwrap();
         images.push(SetImage { planes, rows, cols, dtype: dtype.to_string(), samples, name: name.to_string() });
         images.len() - 1
+    }
+
+    /// Name image `k` `name` (what its file lists it as), for the errors that name it.
+    pub fn rename(&self, k: usize, name: &str) {
+        if let Some(im) = self.images.lock().unwrap().get_mut(k) {
+            im.name = name.to_string();
+        }
     }
 
     /// `f` of member `path`'s model (opened as the set opens its members).
@@ -238,7 +261,7 @@ impl PlaneSet {
             if checks[1] == Some(false) {
                 told.push(format!("it points to the companion {}, this one is {}", none(&points_to), none(&c.companion_uuid)));
             }
-            return Err(corrupt(format!("[not in its set] {} is not part of the set {} describes: {}", repr(path),
+            return Err(Error::new(ErrorKind::NotInItsSet, format!("{} is not part of the set {} describes: {}", repr(path),
                                        repr(&c.companion), told.join("; "))));
         }
         for (ifd, y, x, dtype, samples) in &c.pages {
@@ -428,9 +451,10 @@ impl PlaneSet {
         let found = self.member(file).and_then(|m| self.fit(&shown, &m, at, samples, (rows, cols), &dtype, &name).map(|_| ()));
         match found {
             Ok(()) => Ok(None),
-            Err(e) if matches!(e.kind, ErrorKind::Malformed | ErrorKind::Unsupported | ErrorKind::Truncated)
+            Err(e) if matches!(e.kind, ErrorKind::Malformed | ErrorKind::Unsupported | ErrorKind::Truncated
+                                       | ErrorKind::NotInItsSet)
                 && !e.message.contains(OLDER_ROUTE) => {
-                Ok(Some(e.message.replace("[not in its set] ", "")))
+                Ok(Some(e.message))
             }
             Err(e) => Err(e),
         }

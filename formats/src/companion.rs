@@ -124,6 +124,9 @@ pub struct Core {
     pub xml: String,
     /// the encoding used when the declared one does not fit the bytes: (declared, where, used)
     pub fallback: Option<(String, String, String)>,
+    /// whether `fallback` has been warned of: once per parse, as micro-reader's Python
+    /// warns when it parses (the parse is kept per process)
+    pub fallback_told: std::sync::atomic::AtomicBool,
     pub members: Vec<PathBuf>,
     pub member_uuid: Vec<Option<String>>,
     /// member -> [(series, (t, c, z), IFD)]
@@ -134,6 +137,12 @@ pub struct Core {
     pub series: Vec<Series>,
     /// the plates, or the error `Core.plates()` raises
     pub plates: std::result::Result<Vec<Plate>, String>,
+    /// the OME-XML's summary (`tiff::omexml::summary`), worked out the first time a
+    /// `companion_files::Companion` asks and shared by all of them: each member of a set
+    /// opened alone makes its own `Companion` on this parse, and before (2026-12-07) each
+    /// summarised the whole XML again (eubi's join of 4,000 stubs: 27 ms and 0.4 MB
+    /// per open member, 1,024 members open)
+    pub summary: std::sync::OnceLock<Option<std::sync::Arc<crate::tiff::omexml::OmeSummary>>>,
 }
 
 use crate::parts::normpath;
@@ -251,8 +260,9 @@ pub fn open(path: &Path, own_planes: bool) -> Result<Core> {
     let folder = abs.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut core = Core {
         path: path.to_path_buf(), own_planes, uuid: root.attribute("UUID").map(str::to_string), folder: folder.clone(),
-        xml: body.clone(), fallback, members: Vec::new(), member_uuid: Vec::new(), member_pages: Vec::new(),
+        xml: body.clone(), fallback, fallback_told: Default::default(), members: Vec::new(), member_uuid: Vec::new(), member_pages: Vec::new(),
         moved: Vec::new(), member_at: std::collections::HashMap::new(), series: Vec::new(), plates: Ok(Vec::new()),
+        summary: Default::default(),
     };
     for (number, element) in root.children().filter(|n| n.is_element() && local(n) == "Image").enumerate() {
         let s = series(&mut core, number, element, &at)?;

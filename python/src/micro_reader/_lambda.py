@@ -19,7 +19,7 @@ detection sampling.  Reads go band by band through the backends' own reads.
 """
 from __future__ import annotations
 
-from dataclasses import replace
+from ._types import replace
 
 import numpy as np
 

@@ -157,8 +157,8 @@ impl OirModel {
 
     /// The read plan of emission band `lam` over ranges `t`, `c`, `z`, `y`, `x` (index
     /// space), the output's byte strides along t, c, z, y, x: (rows as int64 bytes, rows).
-    /// FILE is the file index (`paths`), CODEC 0 raw of the sample size. A ValueError
-    /// "unsupported: ..." when a block does not end on a whole sample.
+    /// FILE is the file index (`paths`), CODEC 0 raw of the sample size, CODEC 1 raw bytes
+    /// (a sample that a block boundary splits, read as its bytes from each block).
     #[allow(clippy::too_many_arguments)]
     fn plan<'py>(&self, py: Python<'py>, lam: usize, t: (usize, usize), c: (usize, usize), z: (usize, usize),
                  y: (u64, u64), x: (u64, u64), strides: [i64; 5]) -> PyResult<(Bound<'py, PyBytes>, usize)> {

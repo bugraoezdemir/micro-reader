@@ -7,16 +7,17 @@
 //! and places every piece in one call, on its own threads and without Python's
 //! lock (`engine.rs`).  The Python path stays as the reference the tests compare
 //! with bit for bit.
+//!
+//! The engine itself lives in the reader crate (`../reader`, Rust crate
+//! `micro-reader`, Workplan MR38), which Rust programs use without Python; this
+//! crate is the binding over it and over micro-reader-formats.
 
-mod cache;
 mod errors;
 mod dicom_py;
 mod czi_py;
 mod tiff_py;
 mod nd2_py;
 mod lif_py;
-mod leica_frames;
-mod picture;
 mod hdf5_py;
 mod oir_py;
 mod mrxs_py;
@@ -44,12 +45,19 @@ mod metamorph_py;
 mod micromanager_py;
 mod bdv_py;
 mod owners_py;
+mod reader_py;
+mod api_errors;
+mod api_values;
+mod api_spatial;
+mod api_plate;
+mod api_index;
+mod api_file;
 mod jpeg_restarts_py;
 mod model_py;
-mod engine;
-mod hdf5_filters;
-mod files;
 
+// the engine and the modules around it live in the reader crate (Workplan MR38);
+// `crate::engine` and the others stay valid paths for the bindings
+use micro_reader::{engine, files, hdf5_filters, leica_frames, picture};
 use micro_reader_codecs::decode::{self, JpegColour};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyBufferError, PyOSError, PyValueError};
@@ -67,12 +75,12 @@ impl Codec {
     #[pyo3(signature = (kind, itemsize, samples, *, predictor=1, big_endian=false,
                         colour="auto", jpeg_header=false, eer=(7, 2, 2), gap=32768,
                         bgr=false, hdf5=Vec::new(), hdf5_mask=0, bits=0, reverse_bits=false, scaled=None,
-                        row_bytes=0, area=0))]
+                        row_bytes=0, area=0, stream=0))]
     #[allow(clippy::too_many_arguments)]
     fn new(kind: &str, itemsize: usize, samples: usize, predictor: u8, big_endian: bool,
            colour: &str, jpeg_header: bool, eer: (u32, u32, u32), gap: usize, bgr: bool,
            hdf5: Vec<(u16, Vec<u32>)>, hdf5_mask: u32, bits: u32, reverse_bits: bool,
-           scaled: Option<(usize, bool, bool, f64)>, row_bytes: usize, area: usize)
+           scaled: Option<(usize, bool, bool, f64)>, row_bytes: usize, area: usize, stream: usize)
         -> PyResult<Self> {
         let kind = engine::Kind::parse(kind)
             .ok_or_else(|| PyValueError::new_err(format!("unknown codec {kind:?}")))?;
@@ -81,7 +89,7 @@ impl Codec {
         let c = engine::Codec { kind, itemsize, samples, predictor, big_endian, colour,
                                 jpeg_header, eer, gap, bgr, hdf5, hdf5_mask, bits, reverse_bits,
                                 scaled: scaled.map(|(stored, signed, square, scale)| engine::Scaled { stored, signed, square, scale }),
-                                row_bytes, area };
+                                row_bytes, area, stream };
         c.check().map_err(PyValueError::new_err)?;
         Ok(Self(c))
     }
@@ -94,7 +102,7 @@ impl Codec {
 
 /// The read engine: open files, a decoded-segment cache, thread pools.
 #[pyclass(frozen, module = "micro_reader_core")]
-struct Engine(engine::Engine);
+pub(crate) struct Engine(pub(crate) std::sync::Arc<engine::Engine>);
 
 #[pymethods]
 impl Engine {
@@ -103,7 +111,7 @@ impl Engine {
     #[new]
     #[pyo3(signature = (cache_limit=256 << 20, item_limit=16 << 20))]
     fn new(cache_limit: usize, item_limit: usize) -> Self {
-        Self(engine::Engine::new(cache_limit, item_limit))
+        Self(std::sync::Arc::new(engine::Engine::new(cache_limit, item_limit)))
     }
 
     /// Open `path` for reading; returns its file number for read plans.
@@ -270,5 +278,12 @@ fn micro_reader_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     bdv_py::register(m)?;
     owners_py::register(m)?;
     jpeg_restarts_py::register(m)?;
+    reader_py::register(m)?;
+    api_errors::register(m)?;
+    api_values::register(m)?;
+    api_spatial::register(m)?;
+    api_plate::register(m)?;
+    api_index::register(m)?;
+    api_file::register(m)?;
     Ok(())
 }

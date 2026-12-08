@@ -22,7 +22,7 @@ segment (``ZISRAWMETADATA``) and the first subblock's own metadata.
 from __future__ import annotations
 
 import struct
-from dataclasses import replace
+from .._types import replace
 import xml.etree.ElementTree as ET
 
 from .._metadata import Channel, Metadata, Quantity, color_hex, quantity, unit_name

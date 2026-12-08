@@ -18,6 +18,7 @@ import micro_reader
 from micro_reader._outline import outline_lines
 
 from _czi_writer import raw_payload, write_czi
+from _route import RUST
 from _lif_writer import image, write_lif
 
 RNG = np.random.default_rng(28)
@@ -25,9 +26,15 @@ HINT = 'tiles="mosaic"'
 DATA = os.environ.get("MICROSCOPY_DATA", os.path.expanduser("~/Desktop/data/microscopy"))
 
 
+def _lines(f):
+    """The outline's lines: the Python route's ``outline_lines``, the crate's outline on
+    the Rust route."""
+    return f.outline().splitlines() if RUST else outline_lines(f)
+
+
 def _series_lines(path, **kwargs):
     with micro_reader.open(path, **kwargs) as f:
-        return [line for line in outline_lines(f) if line.startswith("series")], repr(f)
+        return [line.strip() for line in _lines(f) if line.strip().startswith("series")], repr(f)
 
 
 def _czi_tiles(levels: bool):

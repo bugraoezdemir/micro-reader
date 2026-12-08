@@ -5,8 +5,9 @@
 #      unless it passes;
 #   2. the tag must equal micro-reader's version (python/pyproject.toml); if
 #      codecs/ changed since the previous release its version (codecs/Cargo.toml)
-#      must have been bumped, and if core/ or codecs/ changed (core links the
-#      codecs crate) core's version (core/Cargo.toml) too;
+#      must have been bumped, and if core/, reader/ or codecs/ changed (core
+#      links the reader crate, the read engine, and the codecs crate) core's
+#      version (core/Cargo.toml) too;
 #   3. micro-reader-codecs and micro-reader-core are published -- each skipped
 #      when its version is already on PyPI (unchanged);
 #   4. then micro-reader, which depends on both.
@@ -50,16 +51,16 @@ jobs:
           before=$(git show "$previous:codecs/Cargo.toml" | python3 -c "import sys, tomllib; print(tomllib.loads(sys.stdin.read())['package']['version'])")
           test "$now" != "$before" \
             || { echo "::error::codecs/ changed since $previous but its version is still $now: bump codecs/Cargo.toml"; exit 1; }
-      - name: core version bumped if core or codecs changed since the previous release
+      - name: core version bumped if core, reader or codecs changed since the previous release
         run: |
           previous=$(git tag --list 'v*' --sort=-v:refname | grep -vx "${{ github.event.release.tag_name }}" | head -n1)
           if [ -z "$previous" ]; then echo "first release: nothing to compare"; exit 0; fi
           if ! git cat-file -e "$previous:core/Cargo.toml" 2>/dev/null; then echo "core is new since $previous"; exit 0; fi
-          if git diff --quiet "$previous" HEAD -- core/ codecs/; then echo "core and codecs unchanged since $previous"; exit 0; fi
+          if git diff --quiet "$previous" HEAD -- core/ reader/ codecs/; then echo "core, reader and codecs unchanged since $previous"; exit 0; fi
           now=$(python3 -c "import tomllib; print(tomllib.load(open('core/Cargo.toml', 'rb'))['package']['version'])")
           before=$(git show "$previous:core/Cargo.toml" | python3 -c "import sys, tomllib; print(tomllib.loads(sys.stdin.read())['package']['version'])")
           test "$now" != "$before" \
-            || { echo "::error::core/ or codecs/ changed since $previous but core's version is still $now: bump core/Cargo.toml"; exit 1; }
+            || { echo "::error::core/, reader/ or codecs/ changed since $previous but core's version is still $now: bump core/Cargo.toml"; exit 1; }
 
   ci:
     needs: checks

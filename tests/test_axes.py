@@ -8,13 +8,21 @@ import numpy as np
 import pytest
 
 import micro_reader
-from micro_reader import Image
+# the Python route's Image: an image over an array is its extension point (the Rust
+# route's Image is a Rust class)
+from micro_reader._base import Image
+from _route import RUST
 
 
 class ArrayImage(Image):
     """A series over an in-memory array, counting what it reads."""
 
     def __init__(self, data, axes, unit=None):
+        if RUST:
+            # an Image subclass over an array is the Python route's extension point; the
+            # Rust route presents images in the crate (present.rs tests; the axes parity
+            # run over every sample file)
+            pytest.skip("a Python-route internal: an Image over an in-memory array")
         self.data = np.asarray(data)
         super().__init__(0, axes, self.data.shape, self.data.dtype, name="array",
                          read_unit=unit)
@@ -404,7 +412,7 @@ def test_open_canonical_squeezed(tmp_path):
 # -- image keys -----------------------------------------------------------------------
 
 def test_indices_select_and_range():
-    from micro_reader import File
+    from micro_reader._base import File            # the Python route's, over ArrayImage
     keys = [{"series": 0, "tile": 0}, {"series": 0, "tile": 1}, {"series": 1, "tile": 0}]
     images = []
     for i, key in enumerate(keys):
@@ -445,7 +453,7 @@ def test_every_format_opens_as_a_file_with_backend_and_format(tmp_path, make, ba
 def test_resolution_index_follows_the_file_not_the_image():
     """A file with one pyramidal and one flat image: both have a resolution
     in their index (the file has that dimension), the flat one 0."""
-    from micro_reader import File
+    from micro_reader._base import File            # the Python route's, over ArrayImage
     pyramidal, level1, flat = (ArrayImage(np.zeros((4, 4)), "yx") for _ in range(3))
     pyramidal.index, level1.index = {"series": 0}, {"series": 0, "resolution": 1}
     pyramidal._resolutions = level1._resolutions = [pyramidal, level1]
@@ -460,7 +468,7 @@ def test_resolution_index_follows_the_file_not_the_image():
 
 def test_open_gives_tczyx_by_default_and_the_files_order_with_native(tmp_path):
     # the session's micro_reader.open defaults to native (conftest); the real one:
-    from micro_reader._registry import open as real_open
+    from _route import default_open as real_open   # the route's own open
     tifffile = pytest.importorskip("tifffile")
     flat, stack = tmp_path / "flat.tif", tmp_path / "stack.tif"
     tifffile.imwrite(flat, np.zeros((6, 8), np.uint8))
@@ -480,7 +488,7 @@ def test_open_gives_tczyx_by_default_and_the_files_order_with_native(tmp_path):
 
 def test_an_image_already_tczyx_is_not_wrapped(tmp_path):
     # no wrapper (no cost, the backend's own attributes) when the order is the asked one
-    from micro_reader._registry import open as real_open
+    from _route import default_open as real_open   # the route's own open
     tifffile = pytest.importorskip("tifffile")
     path = tmp_path / "five.tif"
     tifffile.imwrite(path, np.zeros((2, 1, 3, 6, 8), np.uint8), metadata={"axes": "TCZYX"})

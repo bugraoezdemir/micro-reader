@@ -12,6 +12,7 @@ dist/
 codecs/target/
 core/target/
 formats/target/
+reader/target/
 
 # editors and OS
 .vscode/

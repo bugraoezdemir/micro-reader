@@ -4,6 +4,7 @@ reopened its ETS files on a thread that had not read yet; file sets reopened
 their members; TIFF levels left out by ``resolutions="base"`` kept their handles)."""
 from __future__ import annotations
 
+import os
 import threading
 
 import numpy as np
@@ -14,6 +15,7 @@ tifffile = pytest.importorskip("tifffile")
 import micro_reader  # noqa: E402
 
 import test_cv7000  # noqa: E402
+from _route import RUST  # noqa: E402
 from test_vsi import _levels, _simple  # noqa: E402
 
 
@@ -63,9 +65,13 @@ def test_tiff_releases_the_handles_of_levels_it_does_not_list(tmp_path):
     with micro_reader.open(path, resolutions="base") as f:
         level = f.images[0].resolutions[1]
         np.asarray(level[...])
-        handles = level._handles
-        # the level opened its own file handle (or the read engine's)
-        assert handles._all or handles._engine
-    assert not handles._all and handles._engine is None  # closing the file closed it
+        if not RUST:
+            handles = level._handles
+            # the level opened its own file handle (or the read engine's)
+            assert handles._all or handles._engine
+    if not RUST:
+        assert not handles._all and handles._engine is None  # closing the file closed it
+    os.rename(path, path + ".moved")         # Windows refuses while a handle is open
+    os.rename(path + ".moved", path)
     with pytest.raises(ValueError, match="closed"):
         level[...]

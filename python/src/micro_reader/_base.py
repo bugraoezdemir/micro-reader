@@ -6,19 +6,13 @@ from __future__ import annotations
 
 import os
 
-import threading
 import warnings
-from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
 import numpy as np
 
 from ._index import normalise_index
 
-#: the old name of the index ``series`` (micro-reader < 0.1.0).  Never reused:
-#: an index holding it, and every read of it, raises (``ImageIndex``).
-_OLD_SERIES = "scene"
-_RENAMED = "the image index 'scene' is now called 'series' (micro-reader 0.1.0); use 'series'"
 #: a stepped read (``image[::4, ::4]``) whose span is larger than this many bytes is read a
 #: piece at a time, only the selected planes and rows (``Image._read_stepped``); before
 #: 0.4.0 the whole span was read and then thinned (``image[::16]`` of a 6.8 GB MRC held
@@ -31,122 +25,10 @@ STEPPED_READ_BYTES = 64 << 20
 SKIP_READ_MIN_STEP = 4
 
 
-class ImageIndex(dict):
-    """An image's index (``Image.index``): a dict that refuses the old name
-    of the index series (``_OLD_SERIES``, renamed in micro-reader 0.1.0).
-    Storing that key raises ``KeyError``, and so do reading or deleting it with ``[]``,
-    ``.get``, ``in``, ``.pop`` and ``del``, each naming "series" -- where a plain
-    dict would say nothing (``.get``, ``in``).  ``copy()``, ``|`` and
-    pickling keep the type.  Copies made with ``dict(index)`` or
-    ``{**index}`` are plain dicts and are not guarded.  Kept until no
-    supported eubi-bridge release needs it and three micro-reader minor
-    releases have passed (CHANGELOG.md, 0.1.0)."""
-
-    __slots__ = ()
-
-    def __init__(self, *args, **kwargs):
-        dict.__init__(self, *args, **kwargs)
-        if dict.__contains__(self, _OLD_SERIES):
-            raise KeyError(_RENAMED)
-
-    @classmethod
-    def fromkeys(cls, keys, value=None):
-        return cls(dict.fromkeys(keys, value))
-
-    def __setitem__(self, key, value):
-        if key == _OLD_SERIES:
-            raise KeyError(_RENAMED)
-        dict.__setitem__(self, key, value)
-
-    def update(self, *args, **kwargs):
-        other = dict(*args, **kwargs)
-        if _OLD_SERIES in other:
-            raise KeyError(_RENAMED)
-        dict.update(self, other)
-
-    def __ior__(self, other):
-        self.update(other)
-        return self
-
-    def setdefault(self, key, default=None):
-        if key == _OLD_SERIES:
-            raise KeyError(_RENAMED)
-        return dict.setdefault(self, key, default)
-
-    def __getitem__(self, key):
-        if key == _OLD_SERIES:
-            raise KeyError(_RENAMED)
-        return dict.__getitem__(self, key)
-
-    def get(self, key, default=None):
-        if key == _OLD_SERIES:
-            raise KeyError(_RENAMED)
-        return dict.get(self, key, default)
-
-    def __contains__(self, key):
-        if key == _OLD_SERIES:
-            raise KeyError(_RENAMED)
-        return dict.__contains__(self, key)
-
-    def pop(self, key, *default):
-        if key == _OLD_SERIES:
-            raise KeyError(_RENAMED)
-        return dict.pop(self, key, *default)
-
-    def __delitem__(self, key):
-        if key == _OLD_SERIES:
-            raise KeyError(_RENAMED)
-        dict.__delitem__(self, key)
-
-    def copy(self) -> "ImageIndex":
-        return ImageIndex(self)
-
-    def __or__(self, other):
-        if not isinstance(other, dict):
-            return NotImplemented
-        out = ImageIndex(self)
-        out.update(other)
-        return out
-
-    def __ror__(self, other):
-        if not isinstance(other, dict):
-            return NotImplemented
-        out = ImageIndex(other)
-        out.update(self)
-        return out
-
-    def __reduce__(self):               # pickle / deepcopy keep the type
-        return ImageIndex, (dict(self),)
-
-
-@dataclass
-class ReadStats:
-    """What an image has read so far; the over-read check of the test harness.
-
-    ``pixels_returned`` counts the contiguous spans requested (before any step
-    subsampling); ``pixels_read`` what the backend actually had to read or
-    decode.  A backend that reads exact rectangles keeps them equal.
-    """
-    reads: int = 0
-    pixels_returned: int = 0
-    pixels_read: int = 0
-    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False,
-                                  compare=False)
-
-    @property
-    def over_read(self) -> float:
-        return (self.pixels_read / self.pixels_returned
-                if self.pixels_returned else 1.0)
-
-    def add(self, returned: int, read: int) -> None:
-        with self._lock:
-            self.reads += 1
-            self.pixels_returned += returned
-            self.pixels_read += read
-
-    def reset(self) -> None:
-        with self._lock:
-            self.reads = self.pixels_returned = self.pixels_read = 0
+from ._types import ReadStats  # noqa: E402,F401 - kept here too
+#: the old name of the index ``series`` (micro-reader < 0.1.0): ``select`` names the new one
+_OLD_SERIES = "scene"
+_RENAMED = "the image index 'scene' is now called 'series' (micro-reader 0.1.0); use 'series'"
 
 
 class Image:
@@ -177,7 +59,7 @@ class Image:
         #: which image of the file: {"series": .., "tile": .., "rotation": ..,
         #: "view": .., "resolution": ..} -- only the indices the file has
         #: (plates: "well", "field", ... instead of "series"; see INDEX_NAMES)
-        self.index = ImageIndex(index if index is not None else {"series": self._position})
+        self.index = index if index is not None else {"series": self._position}
         self._resolutions: Optional[list] = None
         #: a ragged image's rectangular parts / a part's whole (see ``parts``)
         self._parts: Optional[list] = None
@@ -191,15 +73,14 @@ class Image:
         self.stats = ReadStats()
 
     @property
-    def index(self) -> ImageIndex:
-        """Which image of the file this is (an ``ImageIndex``).  Assigning a
-        plain mapping stores a copy as an ``ImageIndex``; an ``ImageIndex`` is
-        kept as it is."""
+    def index(self) -> dict:
+        """Which image of the file this is (a dict).  Assigning a mapping stores a
+        copy."""
         return self._index
 
     @index.setter
     def index(self, value) -> None:
-        self._index = value if isinstance(value, ImageIndex) else ImageIndex(value)
+        self._index = dict(value)
 
     @property
     def ndim(self) -> int:
@@ -443,24 +324,7 @@ class Image:
                 f"shape={self.shape} dtype={self.dtype} ({unit})>")
 
 
-#: the indices that say which image of a file an image is, outermost first.
-#: Arrays have only t c z y x (+ s); every other dimension is an index:
-#: plate, acquisition (imaging run), well and field for plates (docs/HCS.md;
-#: on a plate, well and field take the place of series), illumination
-#: (light-sheet sides), phase, block (CZI), emission / excitation (spectral
-#: scans; the wavelength in the image's metadata), lifetime (FLIM bins) and
-#: sequence (a dimension the file does not name; open(...,
-#: rename={"sequence": "z"}) makes it an axis)
-INDEX_NAMES = ("plate", "acquisition", "well", "field",
-               "series", "tile", "rotation", "view", "illumination", "phase", "block",
-               "emission", "excitation", "lifetime", "sequence", "part", "resolution")
-#: the indices of plates (docs/HCS.md), on every image of a plate;
-#: ``plate`` and ``acquisition`` are 0 when a file holds one of each
-PLATE_INDICES = ("plate", "acquisition", "well", "field")
-#: the indices that are not frames of the image but dimensions sampled at the
-#: same points (what other readers keep as array axes)
-SAMPLED_INDICES = ("illumination", "phase", "block", "emission", "excitation", "lifetime",
-                   "sequence")
+from ._names import INDEX_NAMES, PLATE_INDICES, SAMPLED_INDICES  # noqa: E402,F401 - kept here too
 
 
 def _counted(result, bad: list) -> int:
@@ -519,7 +383,7 @@ class File:
             from ._plate import navigate
             self.plates = navigate(self.plates, self.images)
             for plate in self.plates:
-                object.__setattr__(plate, "parent", self)
+                plate._set_parent(self)
 
     def _index_resolutions(self) -> None:
         """``resolution`` is in every index when the file stores a pyramid of
@@ -555,7 +419,7 @@ class File:
         may skip numbers), so for series it is the number of distinct
         values.  A well index is a place in ``plates[p].wells``."""
         # one pass over the indices, through dict's own methods: the
-        # ImageIndex checks would cost more than the loop (100,000 images)
+        # per-key checks would cost more than the loop (100,000 images)
         seen: dict = {}
         items = dict.items
         for image in self.images:
@@ -606,7 +470,7 @@ class File:
         check_place_names(conditions, plates)
         get, out = dict.get, []
         items = tuple(wanted.items())
-        for image in self.images:              # dict.get: not ImageIndex's checks
+        for image in self.images:              # dict.get, as fast as it gets
             key = image.index
             if conditions:
                 place = places_of(plates, key)
@@ -799,3 +663,8 @@ class File:
         if len(lines) > len(shown):
             shown.append(f"... {len(lines) - len(shown)} more lines: .outline()")
         return "\n".join([self._header()] + ["  " + line for line in shown])
+
+
+# a collection may hold this route's images (``_spatial.Collection``)
+from ._spatial import IMAGE_TYPES as _IMAGE_TYPES  # noqa: E402
+_IMAGE_TYPES.append(Image)

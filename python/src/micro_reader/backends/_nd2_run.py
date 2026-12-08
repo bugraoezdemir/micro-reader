@@ -186,8 +186,8 @@ class _RunField(Image):
         channels = []
         for part, name in zip(self._files, self._names):
             own = list(part.metadata.channels) or [Channel()] * part.shape[1]
-            channels += [ch if ch.name else dataclasses.replace(ch, name=name) for ch in own]
-        return dataclasses.replace(self._files[0].metadata, channels=tuple(channels))
+            channels += [ch if ch.name else ch.__replace__(name=name) for ch in own]
+        return self._files[0].metadata.__replace__(channels=tuple(channels))
 
     def _member_paths(self) -> set:
         return {os.path.normcase(os.path.abspath(p._f.path)) for p in self._files}
