@@ -264,7 +264,7 @@ class AxesImage(Image):
         does not have are left out (``squeeze`` dropped them: a ``yx`` view listed the
         file's z size; Bugra, 2026-11-04); an axis it has keeps what the file gives,
         a size-1 one too, and none is made up for an axis the view adds."""
-        from dataclasses import replace
+        from ._types import replace
         meta = self.source.metadata
         sizes = dict(meta.pixel_sizes or {})
         if any(axis not in self.axes for axis in sizes):

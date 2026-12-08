@@ -41,7 +41,8 @@ import os
 import struct
 import sys
 import warnings
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from .._types import replace
 from typing import Optional
 
 import numpy as np
@@ -223,9 +224,7 @@ def _ranges(values) -> str:
     return ", ".join(out)
 
 
-class DamagedFileWarning(UserWarning):
-    """The file is damaged; micro-reader recovered what it could.  Check or
-    re-copy the file: other readers will fail or return wrong pixels."""
+from .._errors import DamagedFileWarning  # noqa: E402,F401  (defined there; kept importable here)
 
 
 def _recover(fh, path: str, entries: list) -> dict:

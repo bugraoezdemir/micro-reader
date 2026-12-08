@@ -23,15 +23,26 @@ pub enum DType {
     I32,
     F32,
     F64,
+    I8,
+    U64,
+    I64,
+    F16,
+    /// one byte per value, 0 or 1 (numpy's bool: 1-bit pictures, EER frames kept as bool)
+    Bool,
+    /// two float32, real then imaginary (MRC mode 4)
+    C64,
+    /// two float64
+    C128,
 }
 
 impl DType {
     pub fn itemsize(self) -> usize {
         match self {
-            DType::U8 => 1,
-            DType::U16 | DType::I16 => 2,
+            DType::U8 | DType::I8 | DType::Bool => 1,
+            DType::U16 | DType::I16 | DType::F16 => 2,
             DType::U32 | DType::I32 | DType::F32 => 4,
-            DType::F64 => 8,
+            DType::F64 | DType::U64 | DType::I64 | DType::C64 => 8,
+            DType::C128 => 16,
         }
     }
 
@@ -45,6 +56,13 @@ impl DType {
             DType::I32 => "int32",
             DType::F32 => "float32",
             DType::F64 => "float64",
+            DType::I8 => "int8",
+            DType::U64 => "uint64",
+            DType::I64 => "int64",
+            DType::F16 => "float16",
+            DType::Bool => "bool",
+            DType::C64 => "complex64",
+            DType::C128 => "complex128",
         }
     }
 }
@@ -76,6 +94,85 @@ pub struct Channel {
     pub extra: Vec<(String, Value)>,
 }
 
+/// What a warning is about: micro-reader's Python warning classes (`_errors.py`), all
+/// `UserWarning`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Category {
+    /// none of the others (Python `UserWarning`)
+    #[default]
+    User,
+    /// images or planes the file names are missing (`MissingImagesWarning`)
+    MissingImages,
+    /// a file of a multi-file image is missing, unused or disagrees (`CompositeWarning`)
+    Composite,
+    /// an OME companion set's metadata is followed with a correction (`CompanionWarning`)
+    Companion,
+    /// the grid axes are not perpendicular (`SkewedGridWarning`)
+    SkewedGrid,
+    /// the pixels are stored as other values than they mean (`StoredValuesWarning`)
+    StoredValues,
+    /// a plate's layout does not hold its wells (`PlateLayoutWarning`)
+    PlateLayout,
+    /// a CZI file's directory does not match its subblocks (`DamagedFileWarning`)
+    DamagedFile,
+}
+
+impl Category {
+    /// The Python warning class of this category.
+    pub fn python_name(self) -> &'static str {
+        match self {
+            Category::User => "UserWarning",
+            Category::MissingImages => "MissingImagesWarning",
+            Category::Composite => "CompositeWarning",
+            Category::Companion => "CompanionWarning",
+            Category::SkewedGrid => "SkewedGridWarning",
+            Category::StoredValues => "StoredValuesWarning",
+            Category::PlateLayout => "PlateLayoutWarning",
+            Category::DamagedFile => "DamagedFileWarning",
+        }
+    }
+
+    /// The category of a kind word the format modules tag their warnings with
+    /// ("missing", "composite", "layout", "companion", "stored", "skewed", "damaged";
+    /// any other, such as "user", is [`Category::User`]).
+    pub fn of_kind(kind: &str) -> Category {
+        match kind {
+            "missing" => Category::MissingImages,
+            "composite" => Category::Composite,
+            "layout" => Category::PlateLayout,
+            "companion" => Category::Companion,
+            "stored" => Category::StoredValues,
+            "skewed" => Category::SkewedGrid,
+            "damaged" => Category::DamagedFile,
+            _ => Category::User,
+        }
+    }
+}
+
+/// A warning: what it is about and its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warning {
+    pub category: Category,
+    pub text: String,
+}
+
+impl Warning {
+    pub fn new(category: Category, text: impl Into<String>) -> Self {
+        Self { category, text: text.into() }
+    }
+
+    /// A warning a format module tagged with a kind word ([`Category::of_kind`]).
+    pub fn of_kind(kind: &str, text: impl Into<String>) -> Self {
+        Self::new(Category::of_kind(kind), text)
+    }
+}
+
+impl std::fmt::Display for Warning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
 /// One image's metadata (docs/METADATA.md): what the file does not say is absent.
 #[derive(Debug, Clone, Default)]
 pub struct Metadata {
@@ -89,7 +186,15 @@ pub struct Metadata {
     pub coordinate_system: Option<usize>,
     /// coordinates the file records whose convention is not verified
     pub stage_position: Vec<(char, Quantity)>,
+    /// the values of the image's indices the file records ("emission": a lambda
+    /// scan band's wavelength)
+    pub index_values: Vec<(&'static str, Quantity)>,
     pub extra: Vec<(String, Value)>,
+    /// what reading this metadata warned about (Python warns when it reads an image's
+    /// metadata: a softWoRx log's channel names, a member file's own metadata ...).
+    /// Said once, as Python says it: the first read of an image's metadata carries
+    /// them, a later read of the same metadata none.
+    pub warnings: Vec<Warning>,
 }
 
 /// An affine from the image's own coordinates (pixel index times pixel size along

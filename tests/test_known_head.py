@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 
 import micro_reader
-from micro_reader import _parts
+from _route import RUST
+from micro_reader import _parts, _registry
 
 core = pytest.importorskip("micro_reader_core")
 
@@ -44,8 +45,16 @@ def test_a_model_from_the_head_equals_one_from_the_file(tmp_path, cls, n):
 @pytest.mark.parametrize("fmt, cls", [("MRC", "MrcModel"), ("DV", "DvModel"), ("KLB", "KlbModel")])
 def test_open_hands_the_head_to_the_model(tmp_path, monkeypatch, fmt, cls):
     """``micro_reader.open`` passes the head it read and the file's size; pixels as on the
-    Python route."""
+    Python route. On the Rust route the crate's ``open`` reads the head once and hands it to
+    the format (``read_kept_head``): no Python model is made, so only the pixels are checked."""
     path = _files(tmp_path)[cls]
+    if RUST:
+        with micro_reader.open(path) as f:
+            rust = np.asarray(f.images[0][...])
+        monkeypatch.setenv(f"MICRO_READER_{fmt}", "python")
+        with _registry.open(path, axes="native") as f:
+            np.testing.assert_array_equal(rust, np.asarray(f.images[0][...]))
+        return
     real = getattr(core, cls)
     calls = []
 

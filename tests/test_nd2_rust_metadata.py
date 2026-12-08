@@ -2,7 +2,11 @@
 Python reference (backends/nd2.py, _nd2_metadata.py), on written files: images, labels,
 pixel sizes, channels, positions, warnings, the stored RGB order and the frame interval
 must be the same. Where the Python code fails on a value of an unexpected type (a TypeError),
-the model refuses the file's metadata by name (CorruptFileError)."""
+the model refuses the file's metadata by name (CorruptFileError).
+
+On the Rust route (``MICRO_READER_FILE=rust``) the "rust" side is the reader crate's
+``File`` and the reference the Python route's ND2 reader (``micro_reader._registry.open``
+with ``MICRO_READER_ND2=python``)."""
 from __future__ import annotations
 
 import warnings
@@ -14,6 +18,7 @@ import micro_reader
 from micro_reader.backends import _nd2_model, nd2
 
 from _nd2_writer import write_nd2
+from _route import RUST, python_route_only
 
 pytestmark = pytest.mark.skipif(not _nd2_model.available(), reason="micro-reader-core without Nd2Files")
 
@@ -83,15 +88,33 @@ def _write(tmp_path, name, monkeypatch):
     return path
 
 
+#: the class of a file the Rust model reads: the Python route's, or the Rust route's File
+ON_THE_MODEL = "File" if RUST else "ModelFile"
+
+
+def _opener(route):
+    """``micro_reader.open``; on the Rust route the reference (*route* "python") is the
+    Python route's ND2 reader, in conftest's native axes."""
+    if RUST and route == "python":
+        from micro_reader._registry import open as python_open
+        return lambda path: python_open(path, axes="native")
+    return micro_reader.open
+
+
+def _label(image):
+    """The image's label (naming's ``_label``; the crate's image info on the Rust route)."""
+    return getattr(image, "_label", None)
+
+
 def _side(route, path, monkeypatch):
     monkeypatch.setenv("MICRO_READER_ND2", route)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        with micro_reader.open(path) as f:
+        with _opener(route)(path) as f:
             out = {"type": type(f).__name__, "systems": [s.id for s in f.coordinate_systems],
                    "images": []}
             for image in f.images:
-                entry = [image.name, image.axes, image.shape, str(image.dtype), getattr(image, "_label", None),
+                entry = [image.name, image.axes, image.shape, str(image.dtype), _label(image),
                          image.sample_order, image.read_unit]
                 try:
                     entry.append(repr(image.metadata))
@@ -107,7 +130,7 @@ def test_rust_model_is_the_python_reader(tmp_path, name, monkeypatch):
     path = _write(tmp_path, name, monkeypatch)
     python = _side("python", path, monkeypatch)
     rust = _side("rust", path, monkeypatch)
-    assert python.pop("type") != rust.pop("type") == "ModelFile"
+    assert python.pop("type") != rust.pop("type") == ON_THE_MODEL
     if name == "z_step_text":
         assert [im[-1] for im in python["images"]] == ["TypeError"]
         assert [im[-1] for im in rust["images"]] == ["CorruptFileError"]
@@ -132,6 +155,7 @@ def test_the_model_refuses_a_z_step_python_fails_on(tmp_path, monkeypatch):
     assert [im["label"] for im in model.info()["images"]] == ["A01_0000", "A01_0001", "B02_0000"]
 
 
+@python_route_only("no per-format switch: the crate reads every format")
 def test_rust_is_the_default_and_python_the_reference(tmp_path, monkeypatch):
     path = _write(tmp_path, "one_frame", monkeypatch)
     monkeypatch.delenv("MICRO_READER_ND2", raising=False)

@@ -12,6 +12,7 @@ tifffile = pytest.importorskip("tifffile")
 import micro_reader  # noqa: E402
 from micro_reader import UnsupportedFormatError  # noqa: E402
 from micro_reader.backends import tiff as tiff_backend  # noqa: E402
+from _route import separate_reads  # noqa: E402
 
 
 def _native(*args, **kwargs):
@@ -136,7 +137,7 @@ def test_matches_tifffile(files, name, decode_threads):
 def test_uncompressed_strips_read_exactly(files, name, monkeypatch):
     """No over-read, however the rows are split into strips."""
     # the exact path: no skipped columns are read (see test_*_spans for merged rows)
-    monkeypatch.setattr(tiff_backend, "SEPARATE_READ_BYTES", 0)
+    separate_reads(monkeypatch, tiff_backend, 0)
     ref, _ = _reference(files[name])
     with _native(files[name]) as img:
         series = img.images[0]
@@ -149,7 +150,7 @@ def test_uncompressed_strips_read_exactly(files, name, monkeypatch):
 def test_uncompressed_single_strip_reads_only_the_rectangle(tmp_path, monkeypatch):
     """The case aszarr handles worst: one strip per plane."""
     # the exact path: no skipped columns are read (see test_*_spans for merged rows)
-    monkeypatch.setattr(tiff_backend, "SEPARATE_READ_BYTES", 0)
+    separate_reads(monkeypatch, tiff_backend, 0)
     data = _data((2000, 3000))
     path = str(tmp_path / "a.tif")
     tifffile.imwrite(path, data)
@@ -168,7 +169,7 @@ def test_uncompressed_runs_split_into_pool_tasks(files, name, decode_threads, mo
     rows, on direct (native) and buffered (big endian, sample subset) reads."""
     from micro_reader.backends import tiff
     monkeypatch.setattr(tiff, "RAW_TASK_BYTES", 3000)
-    monkeypatch.setattr(tiff, "SEPARATE_READ_BYTES", 0)   # the exact path
+    separate_reads(monkeypatch, tiff, 0)   # the exact path
     ref, _ = _reference(files[name])
     with _native(files[name]) as img:
         series = img.images[0]

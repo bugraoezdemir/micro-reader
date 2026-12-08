@@ -581,6 +581,49 @@ pub fn plan(slide: &Slide, level: usize, y: (i64, i64), x: (i64, i64), channels:
     rows
 }
 
+/// The plan rows of a region of image `image` (0: the scan, then the associated images)
+/// at level `level`: `region` (start, stop) along c, z, y, x and samples, `strides` the
+/// output's byte strides along the same five (a fluorescence scan has no samples: its
+/// last stride is the item size). FILE indexes `Slide::files`, CODEC 0 (`codec`), DST a
+/// byte offset into the output; parts no tile covers are left as they are. Err: no such
+/// image or level.
+pub fn region_plan(slide: &Slide, image: usize, level: usize, region: [(i64, i64); 5], strides: [i64; 5])
+    -> std::result::Result<Vec<[i64; PLAN_COLUMNS]>, &'static str> {
+    let mut rows: Vec<[i64; PLAN_COLUMNS]> = Vec::new();
+    if region[1].0 > 0 || region[1].1 <= 0 {
+        return Ok(rows);
+    }
+    if image == 0 {
+        if level >= slide.levels.len() {
+            return Err("no such level");
+        }
+        let channels: Vec<((usize, usize), i64)> = if !slide.filters.is_empty() {
+            (region[0].0..region[0].1).map(|c| {
+                let k = 2 - slide.filters[c as usize].storing;     // B, G, R as stored
+                ((k, k + 1), (c - region[0].0) * strides[0])
+            }).collect()
+        } else {
+            vec![((region[4].0 as usize, region[4].1 as usize), 0)]
+        };
+        rows = plan(slide, level, region[2], region[3], &channels, [strides[2], strides[3], strides[4]]);
+    } else {
+        let a = slide.associated.get(image - 1).ok_or("no such image")?;
+        let (y, x) = (region[2], region[3]);
+        let (y0, y1, x0, x1) = (y.0.max(0), y.1.min(a.rows), x.0.max(0), x.1.min(a.cols));
+        if y0 < y1 && x0 < x1 {
+            rows.push([a.stored.file as i64, a.stored.offset as i64, a.stored.length as i64, 0, -1,
+                       a.rows, a.cols, y0, y1, x0, x1, region[4].0, region[4].1,
+                       (y0 - y.0) * strides[2] + (x0 - x.0) * strides[3], strides[2], strides[3], strides[4]]);
+        }
+    }
+    Ok(rows)
+}
+
+/// The codec of image `image`'s level `level`: "jpeg" or "png".
+pub fn codec(slide: &Slide, image: usize, level: usize) -> &'static str {
+    if image == 0 { slide.levels.get(level).map(|l| l.codec).unwrap_or("jpeg") } else { "jpeg" }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

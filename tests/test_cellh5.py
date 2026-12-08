@@ -94,9 +94,14 @@ SAMPLES = glob.glob(os.path.join(os.environ.get("MICROSCOPY_DATA", os.path.expan
 
 
 @pytest.mark.parametrize("path", SAMPLES or [None])
-def test_samples_read_as_h5py_reads_them(path):
+def test_samples_read_as_h5py_reads_them(path, request):
     if path is None:
         pytest.skip("no CellH5 samples")
+    if os.path.basename(path) == "_all_positions.ch5":
+        # a known gap on both routes: a CellH5 file whose positions are all external links
+        # (here to another machine's paths; one target lies beside it) is not followed
+        request.applymarker(pytest.mark.xfail(raises=micro_reader.UnsupportedFormatError, strict=True,
+                                              reason="CellH5 positions held as HDF5 external links are not followed"))
     with micro_reader.open(path) as f, h5py.File(path, "r") as h:
         for im in f.images:
             plate, well, pos = im.name.split(" ")

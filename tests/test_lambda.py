@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import micro_reader
-from micro_reader._registry import open as real_open
+from _route import default_open as real_open    # the route's own open, real defaults
 
 tifffile = pytest.importorskip("tifffile")
 

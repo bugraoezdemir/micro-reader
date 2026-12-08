@@ -112,7 +112,9 @@ class RustOirImage(oir._OirImage):
         rows = np.frombuffer(data, dtype=np.int64).reshape(n, _core.PLAN_COLUMNS).copy()
         rows[:, 0] = self._engine_files(eng)[rows[:, 0]]
         rows[:, 13] += out.__array_interface__["data"][0]
-        codecs = [_engine.codec("raw", self._file_dtype.itemsize, 1, gap=oir.SEPARATE_READ_BYTES)]
+        # codec 1: the bytes of a sample a block boundary splits (``Oir::plan``)
+        codecs = [_engine.codec("raw", self._file_dtype.itemsize, 1, gap=oir.SEPARATE_READ_BYTES),
+                  _engine.codec("raw", 1, 1, gap=oir.SEPARATE_READ_BYTES)]
         try:
             read = eng.read(rows, codecs, [], out, _pool.decode_threads())
         except (ValueError, OSError) as exc:           # the engine names the file and offset

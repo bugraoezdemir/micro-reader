@@ -49,6 +49,11 @@ const ALIASES: &[(&str, &str)] = &[
 /// Lengths in units larger than this many metres are given in micrometres.
 pub const LARGEST_KEPT_LENGTH: f64 = 1e-3;
 
+/// The size of a unit in metres (lengths) or seconds (times); `None` for other names.
+pub fn factor_of(name: &str) -> Option<f64> {
+    factor(name)
+}
+
 fn factor(name: &str) -> Option<f64> {
     SPACE_UNITS.iter().chain(TIME_UNITS).find(|(n, _)| *n == name).map(|(_, f)| *f)
 }

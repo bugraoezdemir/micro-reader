@@ -110,35 +110,8 @@ impl MrxsModel {
     /// no tile covers are left as they are (the caller fills them first).
     fn plan<'py>(&self, py: Python<'py>, image: usize, level: usize, region: [(i64, i64); 5],
                  strides: [i64; 5]) -> PyResult<(Bound<'py, PyBytes>, usize)> {
-        let mut rows: Vec<[i64; PLAN_COLUMNS]> = Vec::new();
-        if region[1].0 > 0 || region[1].1 <= 0 {
-            return Ok((PyBytes::new(py, &[]), 0));
-        }
-        if image == 0 {
-            if level >= self.s.levels.len() {
-                return Err(PyIndexError::new_err("no such level"));
-            }
-            let channels: Vec<((usize, usize), i64)> = if self.fluorescence() {
-                (region[0].0..region[0].1).map(|c| {
-                    let k = 2 - self.s.filters[c as usize].storing;     // B, G, R as stored
-                    ((k, k + 1), (c - region[0].0) * strides[0])
-                }).collect()
-            } else {
-                vec![((region[4].0 as usize, region[4].1 as usize), 0)]
-            };
-            let s = &self.s;
-            rows = py.detach(|| mrxs::plan(s, level, region[2], region[3], &channels,
-                                           [strides[2], strides[3], strides[4]]));
-        } else {
-            let a = self.s.associated.get(image - 1).ok_or_else(|| PyIndexError::new_err("no such image"))?;
-            let (y, x) = (region[2], region[3]);
-            let (y0, y1, x0, x1) = (y.0.max(0), y.1.min(a.rows), x.0.max(0), x.1.min(a.cols));
-            if y0 < y1 && x0 < x1 {
-                rows.push([a.stored.file as i64, a.stored.offset as i64, a.stored.length as i64, 0, -1,
-                           a.rows, a.cols, y0, y1, x0, x1, region[4].0, region[4].1,
-                           (y0 - y.0) * strides[2] + (x0 - x.0) * strides[3], strides[2], strides[3], strides[4]]);
-            }
-        }
+        let s = &self.s;
+        let rows = py.detach(|| mrxs::region_plan(s, image, level, region, strides)).map_err(PyIndexError::new_err)?;
         let mut bytes = Vec::with_capacity(rows.len() * PLAN_COLUMNS * 8);
         for row in &rows {
             for v in row {
@@ -150,7 +123,7 @@ impl MrxsModel {
 
     /// The codec of image `image`'s level `level`: "jpeg" or "png".
     fn codec(&self, image: usize, level: usize) -> &'static str {
-        if image == 0 { self.s.levels.get(level).map(|l| l.codec).unwrap_or("jpeg") } else { "jpeg" }
+        mrxs::codec(&self.s, image, level)
     }
 }
 

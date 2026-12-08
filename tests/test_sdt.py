@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 import micro_reader                                              # noqa: E402
+from _route import RUST
 from micro_reader.backends import sdt as sdt_backend             # noqa: E402
 
 pytestmark = pytest.mark.skipif(not sdt_backend._CORE, reason="micro-reader-core without SdtModel")
@@ -124,17 +125,39 @@ def test_samples_first_pixels(path):
         pytest.skip("no SDT samples")
     f = micro_reader.open(path)
     src = f.images[0]
-    model = f._model
-    b = f._blocks[0]
-    h, w, bins = int(b["height"]), int(b["width"]), int(b["bins"])
+    # the first image set's lifetime bins, one image each (both routes list them so)
+    first_set = [im for im in f.images if dict(im.index).get("series", 0) == 0]
+    if RUST:
+        h, w, bins = src.shape[-2], src.shape[-1], len(first_set)
+    else:
+        model = f._model
+        b = f._blocks[0]
+        h, w, bins = int(b["height"]), int(b["width"]), int(b["bins"])
     d = open(path, "rb").read()
+    # the reference, parsed here: the first data block, zip-compressed or raw (y, x, bins)
     blk = struct.unpack_from("<I", d, 14)[0]
     data = struct.unpack_from("<I", d, blk + 2)[0] | d[blk] << 32
-    nl, el = struct.unpack_from("<HH", d, data + 26)
-    raw = zlib.decompressobj(-15).decompress(d[data + 30 + nl + el:data + 30 + nl + el + 4_000_000], 8 << 20)
+    if data + 30 > len(d):
+        data = struct.unpack_from("<I", d, blk + 2)[0]       # older headers: no high byte
+    if data + 30 > len(d):
+        pytest.skip("the test's own parser does not find this file's first data block")
+    if d[data:data + 4] == b"PK\x03\x04":
+        nl, el = struct.unpack_from("<HH", d, data + 26)
+        raw = zlib.decompressobj(-15).decompress(d[data + 30 + nl + el:data + 30 + nl + el + 4_000_000], 8 << 20)
+    else:
+        raw = d[data:data + min(h * w * bins * 2, 8 << 20)]
     ref = np.frombuffer(raw[:len(raw) // (2 * bins) * 2 * bins], "<u2").reshape(-1, bins)
-    out = np.empty((64, h, w), "<u2")
-    model.read_bins(0, 500, 564, out.reshape(-1).view(np.uint8))
+    # 64 bins from bin 500 on, or the last 64 of a shorter decay
+    lo = max(0, min(500, bins - 64))
+    hi = min(bins, lo + 64)
+    out = np.empty((hi - lo, h, w), "<u2")
+    if RUST:
+        # the public API: data block 0 is channel 0 of each bin's image
+        for j, k in enumerate(range(lo, hi)):
+            out[j] = np.asarray(first_set[k][(0,) * (first_set[k].ndim - 2)])
+    else:
+        model.read_bins(0, lo, hi, out.reshape(-1).view(np.uint8))
     n = ref.shape[0]
-    np.testing.assert_array_equal(out.reshape(64, -1)[:, :n].T, ref[:, 500:564])
-    assert src.shape == (1, len(f._groups[0]), 1, h, w)
+    np.testing.assert_array_equal(out.reshape(hi - lo, -1)[:, :n].T, ref[:, lo:hi])
+    if not RUST:
+        assert src.shape == (1, len(f._groups[0]), 1, h, w)

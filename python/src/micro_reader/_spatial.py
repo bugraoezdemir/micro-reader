@@ -11,13 +11,17 @@ position is not empty (I3).  Edges other than positions are
 registrations, 9.16),
 and the tree of what contains what is ``File.collection`` (3.17).
 
-Frozen dataclasses.  ozp defines its own and reads these by their fields, as
+Immutable classes, in Rust (micro-reader-core).  ozp defines its own and reads these by their fields, as
 it reads ``image.index``; it never imports them."""
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
 from typing import Optional, Sequence
+
+# the classes are Rust's (micro-reader-core, api_spatial.rs), one set for both routes.
+# IMAGE_TYPES: the image classes a collection may hold; each route's ``Image`` adds
+# itself when imported (the list is the core's, which Collection checks against)
+from micro_reader_core import IMAGE_TYPES, Axis, Collection, CoordinateSystem, Transformation  # noqa: F401
 
 from ._errors import InvariantError
 
@@ -40,121 +44,6 @@ _RESOLUTION = "resolution"
 
 # -- value classes (3.16, 3.1) --------------------------------------------------
 
-@dataclass(frozen=True)
-class Axis:
-    """One axis of a coordinate system, with every field NGFF 0.6 gives an
-    axis.  *type* is "space", "time", "channel" or another 0.6 type; left
-    None, it is inferred from the name for ``t``, ``c``, ``x``, ``y`` and
-    ``z``, and any other name raises.  *unit*: a UDUNITS-2 name
-    (``_metadata.SPACE_UNITS`` / ``TIME_UNITS``) or None; *discrete* and
-    *long_name* as 0.6 allows; *extra*: the other keys of an axis read from a
-    file, as read."""
-    name: str
-    type: Optional[str] = None
-    unit: Optional[str] = None
-    discrete: Optional[bool] = None
-    long_name: Optional[str] = None
-    extra: dict = field(default_factory=dict, hash=False)
-
-    def __post_init__(self):
-        if not isinstance(self.name, str) or not self.name:
-            raise ValueError(f"Axis: the name must be a non-empty string, not {self.name!r}")
-        if self.type is None:
-            inferred = AXIS_TYPES.get(self.name)
-            if inferred is None:
-                raise ValueError(
-                    f"Axis {self.name!r}: no type can be inferred from the name (only "
-                    f"{', '.join(AXIS_TYPES)} have one): give type=, e.g. "
-                    f"Axis({self.name!r}, 'channel')")
-            object.__setattr__(self, "type", inferred)
-        elif not isinstance(self.type, str) or not self.type:
-            raise ValueError(f"Axis {self.name!r}: type must be a non-empty string or None "
-                             f"(inferred), not {self.type!r}")
-        if self.unit is not None and not isinstance(self.unit, str):
-            raise ValueError(f"Axis {self.name!r}: unit must be a UDUNITS-2 name or None, "
-                             f"not {self.unit!r}")
-        object.__setattr__(self, "extra", dict(self.extra))
-
-
-@dataclass(frozen=True)
-class CoordinateSystem:
-    """A shared coordinate system of an opened file (1.4): a pattern-safe
-    *id* (3.23; ``system_id`` makes one), a readable *name* (the id when
-    none is given), *axes* as a tuple of ``Axis`` -- or None for a system a
-    backend declares: the writer fills them from the images in it (3.12) --
-    and *estimated*: False for a nominal system (the only kind a position
-    goes into, 3.7), True for one a registration estimated.  *extra*: the
-    other keys of a system read from a file, as read."""
-    id: str
-    name: Optional[str] = None
-    axes: Optional[tuple] = None
-    estimated: bool = False
-    extra: dict = field(default_factory=dict, hash=False)
-
-    def __post_init__(self):
-        if not isinstance(self.id, str) or not PATTERN_SAFE.fullmatch(self.id):
-            raise ValueError(f"CoordinateSystem: id {self.id!r} is not pattern-safe "
-                             f"(plan 3.23: {PATTERN_SAFE.pattern}); system_id() makes an id "
-                             "from any text")
-        if self.name is None:
-            object.__setattr__(self, "name", self.id)
-        elif not isinstance(self.name, str):
-            raise ValueError(f"CoordinateSystem {self.id!r}: name must be a string or None, "
-                             f"not {self.name!r}")
-        if self.axes is not None:
-            axes = tuple(self.axes)
-            bad = [a for a in axes if not isinstance(a, Axis)]
-            if bad:
-                raise TypeError(f"CoordinateSystem {self.id!r}: axes must be Axis objects, "
-                                f"not {bad[0]!r}")
-            names = [a.name for a in axes]
-            if len(set(names)) != len(names):
-                raise ValueError(f"CoordinateSystem {self.id!r}: axis names repeat: {names}")
-            object.__setattr__(self, "axes", axes)
-        if not isinstance(self.estimated, bool):       # "no" or 0 would read as a choice
-            raise TypeError(f"CoordinateSystem {self.id!r}: estimated must be True or False, "
-                            f"not {self.estimated!r} (pass bool(...) of what the file says)")
-        object.__setattr__(self, "extra", dict(self.extra))
-
-
-def _check_endpoint(value, what: str, where: str):
-    """*value* as an edge endpoint (I5): a system id, an image key (a tuple
-    of (name, value) pairs, 1.14) or None (only inside a sequence)."""
-    if value is None or (isinstance(value, str) and PATTERN_SAFE.fullmatch(value)):
-        return value
-    if isinstance(value, tuple) and all(isinstance(p, tuple) and len(p) == 2
-                                        and isinstance(p[0], str) for p in value):
-        return value
-    raise TypeError(f"Transformation {where}: {what} must be a coordinate system id, an "
-                    f"image key (a tuple of (index name, value) pairs; image_key() makes "
-                    f"one) or None, not {value!r}")
-
-
-@dataclass(frozen=True)
-class Transformation:
-    """An edge of the transformation graph (1.5, 3.9): *type* (one of
-    ``MODELLED_TYPES``, or any other 0.6 type carried as read), *input* and
-    *output* -- a shared system id, an image key (1.14: the image's own
-    system; ``image_key``), or None inside a sequence; nothing else --
-    *params*: the transformation's other JSON fields as read (``"affine"``,
-    ``"translation"``, ``"transformations"`` of a sequence, ...), and an
-    optional *name*, as 0.6 allows."""
-    type: str
-    input: object
-    output: object
-    params: dict = field(default_factory=dict, hash=False)
-    name: Optional[str] = None
-
-    def __post_init__(self):
-        if not isinstance(self.type, str) or not self.type:
-            raise ValueError(f"Transformation: type must be a non-empty string "
-                             f"(e.g. one of {MODELLED_TYPES}), not {self.type!r}")
-        where = f"{self.type!r}" + (f" {self.name!r}" if self.name else "")
-        _check_endpoint(self.input, "input", where)
-        _check_endpoint(self.output, "output", where)
-        object.__setattr__(self, "params", dict(self.params))
-
-
 #: the indices a collection of each kind holds, with its ancestors' (3.17):
 #: plate > well > field nest inside a plate, a series sits under the root
 _HELD = {None: (), "plate": ("plate",), "well": ("plate", "well"),
@@ -162,59 +51,6 @@ _HELD = {None: (), "plate": ("plate",), "well": ("plate", "well"),
 #: the kinds of collection that collapse into their image when they hold only
 #: one; a plate and a well never collapse (3.17)
 _COLLAPSING = ("field", "series")
-
-
-@dataclass(frozen=True)
-class Collection:
-    """A group in a file's tree (1.2, 3.1, 3.17): what contains what.  *kind*
-    says what it is in micro-reader's words ("plate", "well", "field",
-    "series"; None for the root), *index* its value of that index (None for
-    the root), *children* the collections and level-0 images in it, in
-    ``File.images`` order.  ``images`` lists the leaves, depth first;
-    ``names`` the children's names in the tree (an image's is not its
-    ``Image.name``).  ``File.collection`` builds one (``file_collection``)."""
-    name: str
-    kind: Optional[str] = None
-    index: Optional[object] = None
-    children: tuple = ()
-
-    def __post_init__(self):
-        from ._base import Image
-        if not isinstance(self.name, str):
-            raise ValueError(f"Collection: name must be a string, not {self.name!r}")
-        children = tuple(self.children)
-        bad = [c for c in children if not isinstance(c, (Collection, Image))]
-        if bad:
-            raise TypeError(f"Collection {self.name!r}: children must be Collections or "
-                            f"Images, not {bad[0]!r}")
-        object.__setattr__(self, "children", children)
-
-    @property
-    def images(self) -> list:
-        """Every image under this collection, depth first (the leaves)."""
-        out = []
-        for child in self.children:
-            if isinstance(child, Collection):
-                out.extend(child.images)
-            else:
-                out.append(child)
-        return out
-
-    @property
-    def names(self) -> tuple:
-        """Each child's name in the tree, in ``children`` order (3.17): a
-        collection's own ``name``; for an image, its index values that no
-        ancestor holds, as ``tile3`` or ``view1_illumination0`` (in the
-        index's own order, without ``resolution``), or ``image`` when every
-        value is held.  What the ancestors hold follows from this
-        collection's kind (plate > well > field, or series)."""
-        held = _HELD.get(self.kind, (self.kind,))
-        return tuple(child.name if isinstance(child, Collection) else image_name(child, held)
-                     for child in self.children)
-
-    def __repr__(self) -> str:
-        kind = f" {self.kind} {self.index}" if self.kind is not None else ""
-        return f"<micro_reader.Collection {self.name!r}{kind}: {len(self.children)} children>"
 
 
 # -- the tree (3.17, 3.8) ---------------------------------------------------------
@@ -267,7 +103,7 @@ def file_collection(file) -> Collection:
     Every collection's (kind, index) pair is in the index of each image
     under it (3.8).  A plate image whose index names no plate, or a plate or
     well that ``File.plates`` does not hold, raises ``InvariantError``."""
-    contains, get = dict.__contains__, dict.get    # not ImageIndex's checks (100,000 images)
+    contains, get = dict.__contains__, dict.get    # the plain dict's, fast (100,000 images)
     plates = file.plates
     # a node: [kind, value, members (nodes and images, in images order), {(kind, value): node}]
     top = [None, None, [], {}]

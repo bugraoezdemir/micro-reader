@@ -19,6 +19,10 @@ import pytest
 
 import micro_reader
 from micro_reader import MemoryLimitError, _memory, _stream
+from _route import RUST, decoded_by_micro_reader
+
+if RUST:
+    import micro_reader_core as _core
 
 
 def _native(*args, **kwargs):
@@ -32,12 +36,45 @@ RNG = np.random.default_rng(12)
 
 @pytest.fixture
 def small_budget(monkeypatch):
-    """Blocks above 4 MB are streamed; at most 4 MB decoded whole at once."""
+    """Blocks above 4 MB are streamed; at most 4 MB decoded whole at once (on the Rust
+    route the crate's budget, ``micro_reader::memory``, takes the same sizes)."""
     monkeypatch.setattr(_memory, "STREAM_THRESHOLD", 4 << 20)
     monkeypatch.setattr(_memory, "MINIMUM_LIMIT", 1 << 20)
+    if RUST:
+        _core.set_memory_tuning(minimum_limit=1 << 20, stream_threshold=4 << 20)
     micro_reader.set_memory_limit("4MB")
     yield _memory.STREAM_THRESHOLD
     micro_reader.set_memory_limit(None)
+    if RUST:
+        _core.reset_memory_tuning()
+
+
+@pytest.fixture(autouse=True)
+def _default_tuning():
+    """The crate's budget sizes back to their defaults after every test."""
+    yield
+    if RUST:
+        _core.reset_memory_tuning()
+
+
+def _keep_small_pictures(monkeypatch):
+    """From now on decoded pictures above 64 kB are not kept: read by rows where they
+    can be (the Python reader's ``raster.CACHE_BYTES``, the crate's picture size)."""
+    from micro_reader.backends import raster
+    monkeypatch.setattr(raster, "CACHE_BYTES", 1 << 16)
+    if RUST:
+        _core.set_memory_tuning(picture_keep_bytes=1 << 16)
+
+
+def _first_read_decodes_part(path, key, block_samples):
+    """Rust route: a first read of *key* (a fresh file, the engine's cache empty) decodes
+    fewer samples than the whole block's *block_samples* (the crate's ``ReadStats``
+    count every sample decoded, a block decoded whole included)."""
+    _core.process_engine().clear_cache()
+    with _native(path) as f:
+        image = f.images[0]
+        image[key]
+        return 0 < image.stats.pixels_read < block_samples
 
 
 def test_sizes_and_the_budget(monkeypatch):
@@ -133,10 +170,13 @@ def test_regions_read_top_to_bottom_continue_the_stream(tmp_path, small_budget):
         image = f.images[0]
         for y in range(0, 1200, 200):
             np.testing.assert_array_equal(image[y:y + 200, :], data[y:y + 200])
-        decoders = [d for key, ds in _stream._idle.items() if key[0] == path for d in ds]
-        assert decoders and all(d.restarts == 0 for d in decoders)
-        del decoders
+        if not RUST:                                         # the Python route's stream decoders
+            decoders = [d for key, ds in _stream._idle.items() if key[0] == path for d in ds]
+            assert decoders and all(d.restarts == 0 for d in decoders)
+            del decoders
         image[0:10, :]                                       # back to the top: a fresh start
+    if RUST:
+        assert _first_read_decodes_part(path, (slice(0, 200), slice(None)), data.size)
     # the file is released on close (Windows cannot delete an open file)
     os.remove(path)
 
@@ -197,6 +237,9 @@ def test_blocks_in_flight_never_exceed_the_limit(tmp_path, monkeypatch):
     and seven copies of a 763 MB strip were in memory at once)."""
     import threading
     monkeypatch.setattr(_memory, "MINIMUM_LIMIT", 1 << 20)
+    if RUST:
+        _core.set_memory_tuning(minimum_limit=1 << 20)
+    peak_reserved = _core.peak_reserved if RUST else _memory.peak_reserved
     micro_reader.set_memory_limit("4MB")
     try:
         paths = []
@@ -205,7 +248,7 @@ def test_blocks_in_flight_never_exceed_the_limit(tmp_path, monkeypatch):
             path = str(tmp_path / f"strip{k}.tif")
             tifffile.imwrite(path, data, compression="zlib", rowsperstrip=600)
             paths.append((path, data))
-        _memory.peak_reserved(reset=True)
+        peak_reserved(reset=True)
         errors = []
 
         def work(path, data):
@@ -219,9 +262,11 @@ def test_blocks_in_flight_never_exceed_the_limit(tmp_path, monkeypatch):
         for th in threads:
             th.join()
         assert not errors
-        assert 0 < _memory.peak_reserved() <= 4 << 20
+        assert 0 < peak_reserved() <= 4 << 20
     finally:
         micro_reader.set_memory_limit(None)
+        if RUST:
+            _core.reset_memory_tuning()
 
 
 def test_jumps_back_resume_from_checkpoints(tmp_path, small_budget, monkeypatch):
@@ -238,10 +283,11 @@ def test_jumps_back_resume_from_checkpoints(tmp_path, small_budget, monkeypatch)
         for _ in range(12):
             y, x = (int(v) for v in rng.integers(0, 2300, 2))
             np.testing.assert_array_equal(image[y:y + 100, x:x + 100], data[y:y + 100, x:x + 100])
-        decoders = [d for key, ds in _stream._idle.items() if key[0] == path for d in ds]
-        assert sum(d.resumes for d in decoders) > 0
-        assert sum(d.restarts for d in decoders) == 0
-        del decoders
+        if not RUST:                                         # the Python route's stream decoders
+            decoders = [d for key, ds in _stream._idle.items() if key[0] == path for d in ds]
+            assert sum(d.resumes for d in decoders) > 0
+            assert sum(d.restarts for d in decoders) == 0
+            del decoders
 
 
 @pytest.mark.parametrize("kind", ["zstd0", "zstd1", "zstd1_hilo"])
@@ -268,9 +314,12 @@ def test_large_czi_subblocks_are_streamed(tmp_path, small_budget, kind):
         image = f.images[0]
         np.testing.assert_array_equal(image[0, 0, 0, 500:600, 700:800], data[500:600, 700:800])
         np.testing.assert_array_equal(image[0, 0, 0], data)
-        decoders = [d for key, ds in _stream._idle.items() if key[0] == path for d in ds]
-        assert bool(decoders) == (kind != "zstd1_hilo")
-        del decoders
+        if not RUST:                                         # the Python route's stream decoders
+            decoders = [d for key, ds in _stream._idle.items() if key[0] == path for d in ds]
+            assert bool(decoders) == (kind != "zstd1_hilo")
+            del decoders
+    if RUST and kind != "zstd1_hilo":
+        assert _first_read_decodes_part(path, (0, 0, 0, slice(500, 600), slice(700, 800)), data.size)
 
 
 @pytest.mark.parametrize("mode", ["L", "I;16", "RGB", "P_grey", "P_colour", "1"])
@@ -281,7 +330,6 @@ def test_large_pngs_are_streamed_by_rows(tmp_path, monkeypatch, mode):
     PIL = pytest.importorskip("PIL.Image")
     if not _stream.streamable("png"):
         pytest.skip("PNG rows stream with the native codecs only")
-    from micro_reader.backends import raster
     path = str(tmp_path / "big.png")
     h, w = 900, 1300
     if mode == "I;16":
@@ -299,12 +347,15 @@ def test_large_pngs_are_streamed_by_rows(tmp_path, monkeypatch, mode):
         PIL.fromarray(RNG.integers(0, 255, (h, w)).astype("u1")).save(path)
     with _native(path) as f:                    # whole decode: the reference
         whole = f.images[0][...]
-    monkeypatch.setattr(raster, "CACHE_BYTES", 1 << 16)   # now too large to keep: streamed
+    _keep_small_pictures(monkeypatch)           # now too large to keep: streamed
     with _native(path) as f:
         image = f.images[0]
         np.testing.assert_array_equal(image[300:420, 100:900], whole[300:420, 100:900])
         np.testing.assert_array_equal(image[...], whole)
-        assert image._cached is None and image._streams()
+        if not RUST:                            # the Python reader's own state
+            assert image._cached is None and image._streams()
+    if RUST:
+        assert _first_read_decodes_part(path, (slice(300, 420), slice(100, 900)), whole.size)
 
 
 def test_large_jpeg2000_segments_decode_only_the_region(tmp_path, small_budget, monkeypatch):
@@ -328,6 +379,8 @@ def test_large_jpeg2000_segments_decode_only_the_region(tmp_path, small_budget, 
         np.testing.assert_array_equal(image[1100:1200, :], data[1100:1200])
         np.testing.assert_array_equal(image[:, :], data)      # in bands within the budget
     assert not whole                                          # the whole segment never decoded
+    if RUST:                                                  # (the patch above is the Python route's)
+        assert _first_read_decodes_part(path, (slice(500, 600), slice(700, 800)), data.size)
 
 
 def test_large_legacy_nd2_frames_decode_only_the_region(tmp_path, small_budget):
@@ -338,8 +391,11 @@ def test_large_legacy_nd2_frames_decode_only_the_region(tmp_path, small_budget):
     frames = (RNG.integers(0, 40, (1, 2, 1200, 2400)) + np.arange(2400)).astype("u2")
     path = str(tmp_path / "big.nd2")
     write_legacy_nd2(path, frames, [])
-    from micro_reader import _engine
-    eng = _engine.engine()
+    if RUST:
+        eng = _core.process_engine()
+    else:
+        from micro_reader import _engine
+        eng = _engine.engine()
     if eng is not None:
         eng.clear_cache()
     with _native(path) as f:
@@ -396,8 +452,11 @@ def test_large_jpeg_segments_are_cut_at_restart_markers(tmp_path, small_budget, 
         np.testing.assert_array_equal(image[500:600, 700:800], whole[500:600, 700:800])
         np.testing.assert_array_equal(image[1100:1200, :], whole[1100:1200])
         np.testing.assert_array_equal(image[...], whole)       # in bands within the budget
-        assert list(image._restarts.values())[0] is not None
-        assert not image.decode_cache.get((0, 0))              # never decoded whole
+        if not RUST:                                           # the Python reader's own state
+            assert list(image._restarts.values())[0] is not None
+            assert not image.decode_cache.get((0, 0))          # never decoded whole
+    if RUST:
+        assert _first_read_decodes_part(path, (slice(500, 600), slice(700, 800)), pixels.size)
 
 
 def test_large_jpegs_without_restart_markers_are_refused_clearly(tmp_path, small_budget):
@@ -415,7 +474,6 @@ def test_large_jpegs_without_restart_markers_are_refused_clearly(tmp_path, small
 def test_large_jpeg_pictures_are_cut_at_restart_markers(tmp_path, monkeypatch):
     """A .jpg too large to keep decoded, with restart markers: read by bands
     of rows; without them, decoded whole as before."""
-    from micro_reader.backends import raster
     pixels = _colour(900, 1300)
     path, plain = str(tmp_path / "big.jpg"), str(tmp_path / "plain.jpg")
     data = _jpeg(pixels, restart_marker_rows=2, subsampling=2)
@@ -424,15 +482,20 @@ def test_large_jpeg_pictures_are_cut_at_restart_markers(tmp_path, monkeypatch):
     with open(plain, "wb") as fh:
         fh.write(_jpeg(pixels, subsampling=2))
     whole = _jpeg_pixels(data, pixels.shape)
-    monkeypatch.setattr(raster, "CACHE_BYTES", 1 << 16)   # too large to keep: cut
+    _keep_small_pictures(monkeypatch)                     # too large to keep: cut
     with _native(path) as f:
         image = f.images[0]
         np.testing.assert_array_equal(image[300:420, 100:900], whole[300:420, 100:900])
         np.testing.assert_array_equal(image[...], whole)
-        assert image._cached is None and image._streams()
+        if not RUST:                                      # the Python reader's own state
+            assert image._cached is None and image._streams()
     with _native(plain) as f:
-        assert not f.images[0]._streams()
+        if not RUST:
+            assert not f.images[0]._streams()
         assert f.images[0][...].shape == pixels.shape
+    if RUST:                                              # cut: a band; whole: the picture
+        assert _first_read_decodes_part(path, (slice(300, 420), slice(100, 900)), pixels.size)
+        assert not _first_read_decodes_part(plain, (slice(300, 420), slice(100, 900)), pixels.size)
 
 
 @pytest.mark.parametrize("kind", ["jpeg", "jxl"])
@@ -461,13 +524,14 @@ def test_large_czi_image_codec_subblocks_decode_only_the_piece(tmp_path, small_b
         image = f.images[0]
         np.testing.assert_array_equal(image[0, 0, 0, 500:600, 700:800], expected[500:600, 700:800])
         np.testing.assert_array_equal(image[0, 0, 0], expected)
+    if RUST:                                              # (the patch above is the Python route's)
+        assert _first_read_decodes_part(path, (0, 0, 0, slice(500, 600), slice(700, 800)), pixels.size)
 
 
 def test_large_jpegxl_segments_decode_only_the_region(tmp_path, small_budget, monkeypatch):
     """A JPEG XL TIFF segment too large to cache: only the groups covering
     the region are rendered (jxl-oxide), never the segment."""
     pytest.importorskip("imagecodecs")
-    from micro_reader import _codecs
     from micro_reader.backends import tiff
     data = _plane(1200, 2400)
     path = str(tmp_path / "jxl.tif")
@@ -478,9 +542,11 @@ def test_large_jpegxl_segments_decode_only_the_region(tmp_path, small_budget, mo
                         lambda *a, **k: pytest.fail("the segment was decoded whole"))
     with _native(path) as f:
         image = f.images[0]
-        assert image._codec == "jxl"
+        assert decoded_by_micro_reader(image, "jxl")
         np.testing.assert_array_equal(image[500:600, 700:800], data[500:600, 700:800])
         np.testing.assert_array_equal(image[:, :], data)
+    if RUST:                                              # (the patch above is the Python route's)
+        assert _first_read_decodes_part(path, (slice(500, 600), slice(700, 800)), data.size)
 
 
 def test_jpegs_whose_intervals_seldom_meet_a_row_are_decoded_whole(tmp_path, small_budget):

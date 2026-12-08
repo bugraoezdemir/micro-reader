@@ -416,8 +416,9 @@ impl Oir {
 
     /// The engine's rows for plane (`lam`, `t`, `c`, `z`) (indices), rows `y`, columns `x`;
     /// `dst` the plane's byte offset in the output, `strides` its y and x strides. FILE is
-    /// the file index; CODEC 0 (raw, the sample size). Err when a block does not end on a
-    /// whole sample (the Python reader reads those).
+    /// the file index; CODEC 0 is raw of the sample size, CODEC 1 raw bytes: a sample that
+    /// a block boundary splits (a block that does not end on a whole sample) is read as
+    /// its bytes from each block, as the Python reader joins the blocks' bytes.
     pub fn plan(&self, key: (usize, usize, usize, usize), y: (u64, u64), x: (u64, u64), dst: i64, strides: [i64; 2],
                 rows: &mut Vec<[i64; PLAN_COLUMNS]>) -> Result<()> {
         let Some(blocks) = self.planes.get(&key) else { return Ok(()) };
@@ -435,11 +436,39 @@ impl Oir {
                        dst + (ya - y.0) as i64 * strides[0] + (xa - x.0) as i64 * strides[1],
                        strides[0], strides[1], item as i64]);
         };
-        for &(file, offset, len, start) in blocks {
-            if start % item != 0 || len % item != 0 {
-                return Err(unsupported("OIR pixel blocks that do not end on whole samples"));
+        // bytes p..q of the plane, within one sample: that sample's bytes from this block
+        let bytes = |rows: &mut Vec<[i64; PLAN_COLUMNS]>, file: usize, offset: u64, p: u64, q: u64| {
+            let s = p / item;
+            let (r, col) = (s * item / row, (s * item % row) / item);
+            if r < y.0 || r >= y.1 || col < x.0 || col >= x.1 {
+                return;
             }
+            let n = (q - p) as i64;
+            rows.push([file as i64, offset as i64, 0, 1, -1, 1, n, 0, 1, 0, n, 0, 1,
+                       dst + (r - y.0) as i64 * strides[0] + (col - x.0) as i64 * strides[1] + (p - s * item) as i64,
+                       strides[0], 1, 1]);
+        };
+        for &(file, offset, len, start) in blocks {
             let end = (start + len).min(self.height * row);
+            if start >= end {
+                continue;
+            }
+            // a sample split at either end of the block: its bytes here
+            let (first, last) = (start.div_ceil(item) * item, end / item * item);
+            if first > last {
+                // the block lies inside one sample
+                bytes(rows, file, offset, start, end);
+                continue;
+            }
+            if start < first {
+                bytes(rows, file, offset, start, first);
+            }
+            if last < end {
+                bytes(rows, file, offset + (last - start), last, end);
+            }
+            let (base, end) = (offset + (first - start), last);
+            let start = first;
+            let offset = base;
             let mut p = start;
             while p < end {
                 let r = p / row;

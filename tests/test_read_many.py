@@ -10,6 +10,7 @@ tifffile = pytest.importorskip("tifffile")
 
 import micro_reader  # noqa: E402
 from micro_reader import _engine  # noqa: E402
+from _route import RUST  # noqa: E402
 
 from test_tiff import HAVE_CODECS, _data  # noqa: E402
 
@@ -44,6 +45,8 @@ def stacks(tmp_path_factory):
 
 @pytest.fixture(params=["engine", "python"])
 def path_kind(request):
+    if RUST and request.param == "python":
+        pytest.skip("the Rust route has one path: the crate's engine")
     if request.param == "engine" and not _engine.enabled():
         pytest.skip("micro-reader-core is not installed")
     _engine.set_engine(request.param == "engine")
@@ -51,15 +54,37 @@ def path_kind(request):
     _engine.set_engine(None)
 
 
+class _JointReads(dict):
+    """``["calls"]``: the crate's joint reads (``micro_reader_core._joint_reads``) since it
+    was last set (``["calls"] = 0``)."""
+
+    def __init__(self, core):
+        super().__init__()
+        self._core = core
+        self._start = core._joint_reads()
+
+    def __setitem__(self, key, value):
+        self._start = self._core._joint_reads() - value
+
+    def __getitem__(self, key):
+        return self._core._joint_reads() - self._start
+
+
 @pytest.fixture
 def engine_calls(monkeypatch):
+    """Calls into the read engine: the Python route's ``run_plans``; on the Rust route the
+    crate's joint read (``reader_read_many``), the regions of every file in one call."""
+    if RUST:
+        import micro_reader_core
+        return _JointReads(micro_reader_core)
     seen = {"calls": 0}
-    run = _engine.run_plans
+    target, name = _engine, "run_plans"
+    run = getattr(target, name)
 
-    def counting(plans, out, counts=None):
+    def counting(*args, **kwargs):
         seen["calls"] += 1
-        return run(plans, out, counts)
-    monkeypatch.setattr(_engine, "run_plans", counting)
+        return run(*args, **kwargs)
+    monkeypatch.setattr(target, name, counting)
     return seen
 
 

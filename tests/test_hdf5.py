@@ -14,6 +14,7 @@ import micro_reader  # noqa: E402
 from micro_reader import (CompositeWarning, CorruptFileError, MissingImagesWarning,  # noqa: E402
                           UnsupportedFormatError)
 from _hdf5_writer import axistags, write_bdv, write_fiji, write_ilastik, write_luxendo  # noqa: E402
+from _route import separate_reads  # noqa: E402
 
 
 @pytest.fixture(autouse=True, params=["native", "h5py"])
@@ -81,7 +82,7 @@ def test_ilastik_matches_h5py(tmp_path, layout, decode_threads, chunk_path):
 
 def test_contiguous_far_rows_read_one_by_one(tmp_path, monkeypatch):
     from micro_reader.backends import _hdf5
-    monkeypatch.setattr(_hdf5.ChunkReader, "CONTIGUOUS_GAP", 0)
+    separate_reads(monkeypatch, _hdf5.ChunkReader, 0, name="CONTIGUOUS_GAP")
     data = np.random.default_rng(2).random((5, 60, 70)).astype(">f4")    # big-endian too
     path = tmp_path / "be.h5"
     write_ilastik(path, data, "zyx")

@@ -78,7 +78,7 @@ pub struct CFile {
 pub struct Companion {
     pub core: Arc<Core>,
     pub set: Arc<PlaneSet>,
-    summary: Option<crate::tiff::omexml::OmeSummary>,
+    summary: Option<Arc<crate::tiff::omexml::OmeSummary>>,
     meta: Mutex<HashMap<usize, ImageMeta>>,
     sizes: Mutex<HashMap<(PathBuf, String), MemberSizes>>,
     turbo: bool,
@@ -150,7 +150,8 @@ impl Companion {
     /// file; not a member opened alone).
     pub fn new(core: Arc<Core>, limit: usize, check: bool, turbo: bool) -> Self {
         let checks = if check { checks(&core) } else { HashMap::new() };
-        let summary = crate::tiff::omexml::summary(&core.xml).ok();
+        // one summary per parse, shared (`Core.summary`)
+        let summary = core.summary.get_or_init(|| crate::tiff::omexml::summary(&core.xml).ok().map(Arc::new)).clone();
         Companion { set: Arc::new(PlaneSet::new(true, limit, checks, turbo)), core, summary, meta: Mutex::new(HashMap::new()),
                     sizes: Mutex::new(HashMap::new()), turbo }
     }
@@ -600,5 +601,26 @@ mod tests {
         let x = r#"<OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06" UUID="urn:a"><BinaryOnly MetadataFile="s.companion.ome" UUID="urn:c"/></OME>"#;
         assert_eq!(stub(x), Some((Some("urn:a".into()), "s.companion.ome".into(), Some("urn:c".into()))));
         assert_eq!(stub("<OME/>"), None);
+    }
+
+    /// Members of one set opened alone each make a Companion on the one parse; the XML's
+    /// summary is worked out once and shared (eubi's join keeps 1,024 members open:
+    /// before 2026-12-07 each held a summary of the whole companion of its own).
+    #[test]
+    fn members_share_one_summary() {
+        let dir = std::env::temp_dir().join(format!("mr-companion-summary-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.companion.ome");
+        let ns = "http://www.openmicroscopy.org/Schemas/OME/2016-06";
+        let data: String = (0..3).map(|z| format!(
+            r#"<TiffData FirstC="0" FirstZ="{z}" FirstT="0" IFD="0" PlaneCount="1"><UUID FileName="p{z}.tif">urn:p{z}</UUID></TiffData>"#)).collect();
+        std::fs::write(&path, format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><OME xmlns="{ns}" UUID="urn:c"><Image ID="Image:0"><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint16" SizeX="8" SizeY="8" SizeZ="3" SizeC="1" SizeT="1"><Channel ID="Channel:0:0" SamplesPerPixel="1"/>{data}</Pixels></Image></OME>"#)).unwrap();
+        let core = parsed(&path, false).unwrap();
+        let a = Companion::new(core.clone(), 4, false, false);
+        let b = Companion::new(core, 4, false, false);
+        let (sa, sb) = (a.summary.as_ref().expect("a summary"), b.summary.as_ref().expect("a summary"));
+        assert!(Arc::ptr_eq(sa, sb), "each Companion summarised the XML again");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

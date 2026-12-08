@@ -16,8 +16,9 @@ from __future__ import annotations
 import functools
 import numbers
 import re
-from dataclasses import dataclass, field as _field, replace
-from typing import Any, ClassVar, Tuple
+
+# the classes are Rust's (micro-reader-core, api_plate.rs), one set for both routes
+from micro_reader_core import Acquisition, Field, Plate, PlateAxis as Axis, Well  # noqa: F401
 
 #: indices that nest (docs/AXES.md); every other index is orthogonal
 CONTAINMENT = ("plate", "well", "field", "series", "tile", "part", "resolution")
@@ -112,236 +113,6 @@ def well_systems(plates) -> tuple:
     return tuple(CoordinateSystem(well_system(plates, p, w),
                                   f"{f'plate {p} ' if several else ''}well {well.name}")
                  for p, plate in enumerate(plates) for w, well in enumerate(plate.wells))
-
-
-@dataclass(frozen=True, eq=False)
-class Field:
-    """One field of a well: its field index and its images (full resolution,
-    in ``File.images`` order).  ``tiles`` and ``image`` reach them; when an
-    orthogonal index (view, illumination, acquisition, ...) also varies in
-    the field, ``select`` picks one first:
-    ``field.select(view=1).tiles[7]``.  ``parent`` is its well."""
-    index: int
-    images: Tuple = ()
-    parent: Any = _field(default=None, compare=False, repr=False)
-    kind: ClassVar[str] = "field"
-
-    def _orthogonal(self) -> list:
-        """The orthogonal indices that take several values in this field."""
-        names = {name for image in self.images for name in image.index
-                 if name not in CONTAINMENT}
-        return sorted(name for name in names
-                      if len({image.index.get(name) for image in self.images}) > 1)
-
-    @property
-    def tiles(self) -> list:
-        """The field's images in tile order (one image when it is not tiled,
-        or placed as one mosaic).  ``tiles[k]`` is the k-th tile present; ``.index["tile"]``
-        is its tile index."""
-        varying = self._orthogonal()
-        if varying:
-            raise ValueError(
-                f"field {self.index} also has several {', '.join(varying)}: pick one with "
-                f"select({varying[0]}=...) first, or use .images")
-        return sorted(self.images, key=lambda image: image.index.get("tile", 0))
-
-    @property
-    def image(self):
-        """The field's one image (a field that is not tiled, or placed as one mosaic)."""
-        if len(self.images) != 1:
-            raise ValueError(f"field {self.index} has {len(self.images)} images: use .tiles "
-                             "(or .select(...)) to pick one")
-        return self.images[0]
-
-    def select(self, **index) -> "Field":
-        """This field with only the images whose index matches, e.g.
-        ``select(view=1)`` or ``select(view=[0, 1])``.  A field sits in one
-        well: ``row`` / ``column`` are ``File.select``'s."""
-        from ._base import INDEX_NAMES
-        unknown = set(index) - set(INDEX_NAMES)
-        if unknown:
-            raise KeyError(f"unknown indices {sorted(unknown)}; the indices are {INDEX_NAMES}")
-        wanted = {name: index_values(name, value, "Field.select")
-                  for name, value in index.items()}
-        return replace(self, images=tuple(
-            image for image in self.images
-            if all(image.index.get(name) in allowed for name, allowed in wanted.items())))
-
-    def __getattr__(self, name):
-        return _wrong_level(self, name)
-
-    def __repr__(self) -> str:
-        return f"<micro_reader.Field {self.index}: {len(self.images)} images>"
-
-
-@dataclass(frozen=True)
-class Well:
-    """A well that holds images: its 0-based row and column, its name (e.g.
-    "B2": row 1, column 1) and its fields (``fields[j]`` is the j-th field
-    present; ``.index`` is its field index).  ``parent`` is its plate."""
-    row: int
-    column: int
-    name: str
-    fields: Tuple[Field, ...] = _field(default=(), compare=False, repr=False)
-    parent: Any = _field(default=None, compare=False, repr=False)
-    kind: ClassVar[str] = "well"
-
-    def __getattr__(self, name):
-        return _wrong_level(self, name)
-
-
-@dataclass(frozen=True)
-class Acquisition:
-    """One imaging run of a plate."""
-    id: int
-    name: str = ""
-
-
-@dataclass(frozen=True)
-class Plate:
-    """A plate: its name (``""`` when the file has none), the row and column
-    names of its layout (``row_names[i]`` is the name of row ``i``), the wells
-    that hold images (index ``"well": i`` is ``wells[i]``) and its imaging
-    runs (``acquisitions``; empty when the file does not record them).
-    ``parent`` is its file.
-
-    ``rows`` and ``columns`` slice it (decision C-19): an index, a slice, a
-    name or a list of them gives the part of the plate in those rows (or
-    columns), still a plate - ``plate.rows[2:5].columns[3:7]``, as
-    ``File.select(row=slice(2, 5), column=slice(3, 7))``.  Positions are the
-    whole layout's, so a part's ``rows[3]`` is still row D; rows and columns
-    are a well's address, not levels of containment."""
-    name: str
-    row_names: Tuple[str, ...]
-    column_names: Tuple[str, ...]
-    wells: Tuple[Well, ...]
-    acquisitions: Tuple[Acquisition, ...] = ()
-    parent: Any = _field(default=None, compare=False, repr=False)
-    #: the whole plate's wells, for a part of it (``rows`` / ``columns``):
-    #: ``well_index`` answers with the index the images carry
-    whole: Tuple[Well, ...] = _field(default=(), compare=False, repr=False)
-    kind: ClassVar[str] = "plate"
-
-    @property
-    def rows(self) -> "Axis":
-        """The plate's rows as a slicer: ``rows[2:5]``, ``rows["B"]``,
-        ``rows[["B", "D"]]`` give the part of the plate in those rows."""
-        return Axis(self, "row")
-
-    @property
-    def columns(self) -> "Axis":
-        """The plate's columns as a slicer (see ``rows``)."""
-        return Axis(self, "column")
-
-    @property
-    def is_part(self) -> bool:
-        """Whether this is a part of its plate (``rows`` / ``columns``)."""
-        return bool(self.whole) and len(self.wells) != len(self.whole)
-
-    def _cut(self, axis: str, keep) -> "Plate":
-        keep = set(keep)
-        wells = tuple(w for w in self.wells if getattr(w, axis) in keep)
-        return replace(self, wells=wells, whole=self.whole or self.wells)
-
-    def well_index(self, name: str) -> int:
-        """The index of the well called *name* (e.g. ``"B2"``), for
-        ``File.select(well=...)``: its place in the whole plate's wells (the
-        index its images carry), also for a part of the plate."""
-        for i, well in enumerate(self.whole or self.wells):
-            if name_key("well", well.name) == name_key("well", name):
-                return i
-        raise KeyError(f"no well {name!r} with images in plate {self.name!r}; "
-                       f"wells: {[w.name for w in self.whole or self.wells]}")
-
-    def __getattr__(self, name):
-        return _wrong_level(self, name)
-
-    def __repr__(self) -> str:
-        n = len(self.wells)
-        part = " (part)" if self.is_part else ""
-        return (f"<micro_reader.Plate {self.name!r}{part} {len(self.row_names)} x "
-                f"{len(self.column_names)}, {n} well{'' if n == 1 else 's'} with images>")
-
-
-class Axis:
-    """A plate's rows or columns as a slicer (``Plate.rows``, ``Plate.columns``;
-    decision C-19): ``axis[i]``, ``axis[a:b]``, ``axis["C"]`` and
-    ``axis[["B", "D"]]`` give the part of the plate in those rows or columns.
-    Positions count from 0 in the whole layout; a slice's negative bounds count
-    from its end.  A slice of names includes both ends (``rows["B":"D"]`` is
-    rows B, C and D); names compare as ``select`` does (``columns["03"]``).  ``len`` is the layout's row (column) count; the names are
-    ``plate.row_names`` (``column_names``)."""
-
-    def __init__(self, plate: Plate, axis: str):
-        self.plate, self.axis = plate, axis
-        self.names = plate.row_names if axis == "row" else plate.column_names
-
-    def __len__(self) -> int:
-        return len(self.names)
-
-    def __iter__(self):
-        raise TypeError(f"plate.{self.axis}s is a slicer, not a sequence: its names are "
-                        f"plate.{self.axis}_names; plate.{self.axis}s[...] gives a part of "
-                        f"the plate")
-
-    def _position_of(self, name: str) -> int:
-        keys = [name_key(self.axis, n) for n in self.names]
-        key = name_key(self.axis, name)
-        if key not in keys:
-            raise KeyError(f"plate {self.plate.name!r} has no {self.axis} {name!r}; its "
-                           f"{self.axis}s are {list(self.names)}")
-        return keys.index(key)
-
-    def _positions(self, value) -> list:
-        n = len(self.names)
-        if isinstance(value, slice) and (isinstance(value.start, str)
-                                         or isinstance(value.stop, str)):
-            # names: both ends included, as names are read ('B':'D' is B, C, D)
-            if value.step is not None or not all(isinstance(b, (str, type(None)))
-                                                 for b in (value.start, value.stop)):
-                raise TypeError(f"plate.{self.axis}s[{value.start!r}:{value.stop!r}]: a "
-                                f"slice of names takes names at both ends and no step")
-            lo = 0 if value.start is None else self._position_of(value.start)
-            hi = n - 1 if value.stop is None else self._position_of(value.stop)
-            return list(range(lo, hi + 1))
-        if isinstance(value, slice):
-            return list(range(*value.indices(n)))
-        if isinstance(value, str):
-            return [self._position_of(value)]
-        if isinstance(value, _SEQUENCES):
-            return [p for v in value for p in self._positions(v)]
-        if isinstance(value, numbers.Integral) and not isinstance(value, bool):
-            i = int(value) + n if value < 0 else int(value)
-            if not 0 <= i < n:
-                raise IndexError(f"{self.axis} {value} of a plate with {n} {self.axis}s")
-            return [i]
-        raise TypeError(f"plate.{self.axis}s[...]: a position, slice, name or a list of "
-                        f"them, not {value!r}")
-
-    def __getitem__(self, value) -> Plate:
-        return self.plate._cut(self.axis, self._positions(value))
-
-    def __repr__(self) -> str:
-        shown = ", ".join(self.names[:4]) + (", ..." if len(self.names) > 4 else "")
-        return f"<{self.axis}s of plate {self.plate.name!r}: {shown} ({len(self.names)})>"
-
-
-#: what each level holds (decision C-19): accessors go down only
-_BELOW = {"file": ("plates",), "plate": ("wells", "rows", "columns"), "well": ("fields",),
-          "field": ("images", "tiles", "image")}
-_ABOVE = {"wells": "plate", "fields": "well", "images": "field", "tiles": "field",
-          "plates": "file", "rows": "plate", "columns": "plate"}
-
-
-def _wrong_level(obj, name: str):
-    """``AttributeError`` for an accessor of another level (``well.plates``),
-    naming the way: what the object holds, and its ``parent`` going up."""
-    if name.startswith("__") or name not in _ABOVE:
-        raise AttributeError(f"{type(obj).__name__!r} object has no attribute {name!r}")
-    holds = ", ".join(f".{a}" for a in _BELOW.get(obj.kind, ()))
-    raise AttributeError(
-        f"a {obj.kind} holds no {name} ({name} sit in a {_ABOVE[name]}); a {obj.kind} "
-        f"holds {holds or 'images'}, and .parent is what holds it")
 
 
 #: ``select``'s other address of a plate's wells (0-based numbers or names);
@@ -548,11 +319,11 @@ def navigate(plates, images) -> list:
         for w, well in enumerate(plate.wells):
             numbers = sorted(f for (pp, ww, f) in groups if pp == p and ww == w)
             fields = tuple(Field(f, tuple(groups[(p, w, f)])) for f in numbers)
-            wells.append(replace(well, fields=fields))
-        new = replace(plate, wells=tuple(wells))
+            wells.append(well.__replace__(fields=fields))
+        new = plate.__replace__(wells=tuple(wells))
         for well in new.wells:                 # each level knows what holds it
-            object.__setattr__(well, "parent", new)
+            well._set_parent(new)
             for f in well.fields:
-                object.__setattr__(f, "parent", well)
+                f._set_parent(well)
         out.append(new)
     return out

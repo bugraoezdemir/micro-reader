@@ -15,6 +15,7 @@ import micro_reader
 from micro_reader import (Axis, Collection, CoordinateSystem, InvariantError, Metadata,
                           Quantity, Transformation)
 from micro_reader._base import File, Image
+from _route import python_route_only  # noqa: E402
 from micro_reader._spatial import (MADE_ID, PATTERN_SAFE, check_declared_systems, check_edges,
                                    check_invariants, check_placement, clean_id_part,
                                    image_key, system_id)
@@ -336,6 +337,8 @@ def test_check_invariants_over_a_file():
 
 # -- through micro_reader.open: the session check of conftest.py -------------------
 
+@python_route_only("no Python backend plugs into the crate; the same session check (conftest) "
+                   "runs on every file the Rust route opens")
 def test_a_placed_toy_file_passes_the_session_check(tmp_path, monkeypatch):
     """Opened through ``micro_reader.open``, so the conftest fixture declares
     the systems at open (no metadata read) and checks I2 / I3 on each

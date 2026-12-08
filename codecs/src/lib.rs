@@ -21,5 +21,4 @@ pub mod raster;
 mod jpeg;
 #[cfg(feature = "python")]
 mod python;
-#[cfg(feature = "python")]
-mod stream;
+pub mod stream;

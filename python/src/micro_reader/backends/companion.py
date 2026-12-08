@@ -58,7 +58,7 @@ import threading
 import warnings
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
-from dataclasses import replace
+from .._types import replace
 
 import numpy as np
 
@@ -551,9 +551,7 @@ def load(path: str, own_planes: bool = False) -> Core:
 _MEMBER_SIZES: dict = {}
 
 
-class NotInItsSet(CorruptFileError):
-    """A file's UUID is not the one its set lists: CQ1's MIP index and its files.  As a
-    plate such a set cannot be read; by its series it can."""
+from .._errors import NotInItsSet  # noqa: E402,F401 - the class lives in _errors (the Rust route raises it too)
 
 
 # -- the Rust route (Workplan MR56 stage 4) --------------------------------------

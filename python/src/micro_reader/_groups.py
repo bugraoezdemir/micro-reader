@@ -23,45 +23,14 @@ from __future__ import annotations
 
 import os
 import warnings
-from dataclasses import dataclass, field
-from typing import Iterable, Optional, Union
+from typing import Iterable, Union
 
 from . import _parts
 
 INDEX, COMPOSITE = "index", "composite"
 
 
-@dataclass(frozen=True)
-class FileGroup:
-    """Files that make one image (``group_files``).
-
-    *kind*: ``"composite"`` -- a main file and its parts, found by the
-    format's rules -- or ``"index"`` -- an index file and the files its
-    images are read from.  *main*: the file to open; None when a
-    composite's main file is missing (``open()`` of a part that is an image
-    on its own still reads that part alone, with a warning).  *expected*:
-    where the main file is, or should be.  *format*: the backend that reads
-    the group.  *parts*: the given files that belong to *main* (not *main*
-    itself); for an index, other index files of the same images (CellVoyager
-    ``.wpi`` / ``.mrf`` / ``.mlf``) and its side files (CellVoyager correction
-    images; they still open alone).  *members* (index): every file its
-    images are read from.  *notes* (index): what opening it said -- missing
-    files, or why it could not be read."""
-    kind: str
-    main: Optional[str]
-    expected: str
-    format: Optional[str] = None
-    parts: tuple = ()
-    members: frozenset = field(default_factory=frozenset)
-    notes: tuple = ()
-
-
-@dataclass(frozen=True)
-class Grouping:
-    """``group_files``' result: *groups* (``FileGroup``), *singles* (paths of
-    every other file, as given)."""
-    groups: list
-    singles: list
+from ._types import FileGroup, Grouping  # noqa: E402,F401 - both routes return them
 
 
 def _key(path: str) -> str:

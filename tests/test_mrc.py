@@ -11,6 +11,7 @@ import pytest
 import micro_reader
 from micro_reader import CorruptFileError, UnsupportedFormatError
 from micro_reader.backends import mrc as mrc_backend
+from _route import separate_reads  # noqa: E402
 
 MODE_OF = {"i1": 0, "i2": 1, "f4": 2, "c8": 4, "u2": 6, "f2": 12}
 
@@ -88,7 +89,7 @@ def test_every_mode_and_byte_order_reads_back(tmp_path, dtype, order):
 ])
 def test_exact_rectangles_and_no_over_read(tmp_path, key, monkeypatch):
     # the exact path: no skipped columns are read (see test_*_spans for merged rows)
-    monkeypatch.setattr(mrc_backend, "SEPARATE_READ_BYTES", 0)
+    separate_reads(monkeypatch, mrc_backend, 0)
     data = _data("u2")
     with micro_reader.open(write_mrc(tmp_path / "a.mrc", data)) as img:
         series = img.images[0]
@@ -199,7 +200,7 @@ def test_every_axis_order_reads_with_true_axes(tmp_path, monkeypatch, axis_order
     wherever it is stored; as_axes gives z, y, x back.  All three read paths:
     one read per row, merged row spans, full rows in small chunks."""
     if paths == "exact":
-        monkeypatch.setattr(mrc_backend, "SEPARATE_READ_BYTES", 0)
+        separate_reads(monkeypatch, mrc_backend, 0)
     if paths == "chunks":
         monkeypatch.setattr(mrc_backend, "CHUNK_BYTES", 3 * 64 * 2)
     data = _data("u2", shape=(5, 13, 17))
@@ -282,7 +283,7 @@ def test_results_are_copies_not_views(tmp_path):
 
 def test_concurrent_reads(tmp_path, monkeypatch):
     # the exact path: no skipped columns are read (see test_*_spans for merged rows)
-    monkeypatch.setattr(mrc_backend, "SEPARATE_READ_BYTES", 0)
+    separate_reads(monkeypatch, mrc_backend, 0)
     data = _data("u2", shape=(8, 256, 300))
     with micro_reader.open(write_mrc(tmp_path / "a.mrc", data)) as img:
         series, errors = img.images[0], []

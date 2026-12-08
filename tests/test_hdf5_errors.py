@@ -17,6 +17,7 @@ h5py = pytest.importorskip("h5py")
 import micro_reader  # noqa: E402
 from micro_reader import CorruptFileError, UnsupportedFormatError  # noqa: E402
 from micro_reader.backends import _hdf5  # noqa: E402
+from _route import RUST  # noqa: E402
 from _hdf5_writer import axistags  # noqa: E402
 
 
@@ -345,6 +346,16 @@ def test_reservation_covers_decoding(tmp_path, monkeypatch, options, dtype):
     monkeypatch.setattr(_hdf5, "NATIVE_MIN_CHUNK_LZF", 0)
     data = np.random.default_rng(0).integers(0, 3000, (1, 256, 256)).astype(dtype)
     _ilastik(tmp_path / "f.h5", data, chunks=(1, 256, 256), **options)
+    if RUST:
+        # the crate's reservations (Rust allocations are not tracemalloc's): the read
+        # reserved at least the decoded chunk before decoding it
+        import micro_reader_core
+        micro_reader_core.peak_reserved(True)
+        with micro_reader.open(tmp_path / "f.h5") as f:
+            out = f.images[0][...]
+        np.testing.assert_array_equal(out, data)
+        assert micro_reader_core.peak_reserved() >= data.nbytes
+        return
     reserved = []
     real = _hdf5._memory.reserve
 

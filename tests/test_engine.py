@@ -17,6 +17,14 @@ from micro_reader import _engine  # noqa: E402
 from micro_reader._errors import CorruptFileError  # noqa: E402
 
 from test_tiff import HAVE_CODECS, LAYOUTS, _data, _keys, _native, _reference, _retag  # noqa: E402
+from _route import python_route_only  # noqa: E402
+
+#: the Python route's engine switched on and off; the Rust route has no Python path to
+#: compare with (its reads are the crate's): test_tiff, test_tiff_codecs and test_czi check
+#: its pixels against tifffile / the files' known data, the API parity run against the
+#: Python route, file by file
+pytestmark = python_route_only("the crate's pixels against tifffile (test_tiff, test_tiff_codecs, "
+                               "test_czi) and against the Python route (API parity run)")
 
 if not _engine.enabled():
     pytest.skip("the engine is switched off (MICRO_READER_ENGINE=0)", allow_module_level=True)

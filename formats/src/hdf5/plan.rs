@@ -216,7 +216,7 @@ fn chunked(tree: &Tree, n: &Node, info: &DatasetInfo, shape: &[u64], region: &[(
     if !missing.is_empty() {
         let mut w = where_text(tree, n);
         w.push_str(&format!(", [{}]", region.iter().map(|(a, b)| format!("{a}:{b}")).collect::<Vec<_>>().join(", ")));
-        return Err(unsupported(format!("{w}: HDF5 filter {} is not built into micro-reader; h5py applies it with the                                         hdf5plugin package (pip install hdf5plugin)", missing.join(", "))));
+        return Err(unsupported(format!("{w}: HDF5 filter {} is not built into micro-reader; h5py applies it with the hdf5plugin package (pip install hdf5plugin)", missing.join(", "))));
     }
     let map = tree.chunk_map(n)?;
     // the chunks' origins the region covers, in C order

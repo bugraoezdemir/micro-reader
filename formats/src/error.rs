@@ -7,6 +7,8 @@ use std::fmt;
 pub enum ErrorKind {
     /// The file could not be opened or read.
     Io,
+    /// The file is not there (Python's `FileNotFoundError`, an `OSError`).
+    NotFound,
     /// The bytes are not a file of the format: the phrase says which ("not a DICOM file").
     NotFormat(&'static str),
     /// The file ends inside an element, an item or the pixel data.
@@ -16,6 +18,24 @@ pub enum ErrorKind {
     Malformed,
     /// Valid DICOM that this parser does not handle yet, named.
     Unsupported,
+    /// A block that must be decoded whole does not fit the memory budget (micro-reader's
+    /// `MemoryLimitError`).
+    MemoryLimit,
+    /// A path that names several datasets (a folder holding several images): the
+    /// message lists them (micro-reader's `MicroReaderError` of `open(folder)`).
+    Ambiguous,
+    /// An argument the caller gave is not one the function takes (micro-reader's
+    /// `ValueError` of `open(rename=...)`).
+    Argument,
+    /// A name the caller gave that is not one the function knows (micro-reader's
+    /// `KeyError` of `select(nme=...)`).
+    Key,
+    /// An argument of the wrong kind (micro-reader's `TypeError`: a number where a name
+    /// must be).
+    Type,
+    /// A file an OME set's metadata names that is not the one it describes (its UUID is
+    /// another): micro-reader's `NotInItsSet`, a `CorruptFileError`.
+    NotInItsSet,
 }
 
 impl ErrorKind {
@@ -25,10 +45,33 @@ impl ErrorKind {
     pub fn word(self) -> &'static str {
         match self {
             ErrorKind::Io => "I/O error",
+            ErrorKind::NotFound => "not found",
             ErrorKind::NotFormat(phrase) => phrase,
             ErrorKind::Truncated => "truncated",
             ErrorKind::Malformed => "malformed",
             ErrorKind::Unsupported => "unsupported",
+            ErrorKind::MemoryLimit => "over the memory limit",
+            ErrorKind::Ambiguous => "several datasets",
+            ErrorKind::Argument | ErrorKind::Key | ErrorKind::Type => "invalid argument",
+            ErrorKind::NotInItsSet => "not in its set",
+        }
+    }
+
+    /// The exception micro-reader's Python API raises for an error of this kind: what a
+    /// Python binding maps it to, and what `group_files` names in a group's notes
+    /// ("cannot be read: CorruptFileError: ...").
+    pub fn python_name(self) -> &'static str {
+        match self {
+            ErrorKind::Io => "OSError",
+            ErrorKind::NotFound => "FileNotFoundError",
+            ErrorKind::NotFormat(_) | ErrorKind::Truncated | ErrorKind::Malformed => "CorruptFileError",
+            ErrorKind::Unsupported => "UnsupportedFormatError",
+            ErrorKind::MemoryLimit => "MemoryLimitError",
+            ErrorKind::Ambiguous => "MicroReaderError",
+            ErrorKind::Argument => "ValueError",
+            ErrorKind::Key => "KeyError",
+            ErrorKind::Type => "TypeError",
+            ErrorKind::NotInItsSet => "NotInItsSet",
         }
     }
 }
@@ -98,7 +141,12 @@ pub fn tag_text(tag: u32) -> String {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.kind.word(), self.message)?;
+        if self.kind == ErrorKind::NotInItsSet {
+            // the text micro-reader's Python plane sets look for (`_fileset.NOT_IN_ITS_SET`)
+            write!(f, "malformed: [not in its set] {}", self.message)?;
+        } else {
+            write!(f, "{}: {}", self.kind.word(), self.message)?;
+        }
         let mut parts = Vec::new();
         if let Some(t) = self.tag {
             parts.push(format!("element {}", tag_text(t)));

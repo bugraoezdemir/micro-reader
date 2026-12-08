@@ -19,9 +19,6 @@ use std::sync::{Arc, Mutex};
 use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
-use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyBufferError, PyOSError, PyValueError};
-use pyo3::prelude::*;
 
 const CHUNK: usize = 1 << 16;
 
@@ -188,7 +185,7 @@ impl Read for PngRows {
                     self.pending.clear();
                     self.pending.extend_from_slice(row.data());
                     if self.swap16 {
-                        for pair in self.pending.chunks_exact_mut(2) {
+                        for pair in self.pending.as_chunks_mut::<2>().0 {
                             pair.swap(0, 1);
                         }
                     }
@@ -297,24 +294,25 @@ impl IndexInner {
     }
 }
 
-/// The shared checkpoints of one deflate / zlib block (``StreamDecoder(...,
-/// index=)``): a checkpoint every *every* decoded bytes, at most *max*.
-#[pyclass(module = "micro_reader_codecs")]
+/// The shared checkpoints of one deflate / zlib block ([`StreamDecoder::new`]'s
+/// `index`): a checkpoint every `every` decoded bytes, at most `max`. Clones share them.
+#[derive(Clone)]
 pub struct BlockIndex {
     inner: Arc<IndexInner>,
 }
 
-#[pymethods]
 impl BlockIndex {
-    #[new]
-    #[pyo3(signature = (every, max = 256))]
-    fn new(every: u64, max: usize) -> Self {
+    pub fn new(every: u64, max: usize) -> Self {
         Self { inner: Arc::new(IndexInner { every: every.max(1), max, points: Mutex::new(Vec::new()) }) }
     }
 
     /// The checkpoints recorded so far.
-    fn __len__(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.inner.points.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -378,9 +376,11 @@ struct State {
     resumes: u64,
 }
 
+/// The codecs a [`StreamDecoder`] streams.
+pub const STREAMED: [&str; 7] = ["zlib", "deflate", "lzw", "zstd", "packbits", "none", "png"];
+
 /// One compressed block of a file, decoded as a stream.  Calls on one decoder
 /// are serialised (a mutex): micro-reader gives each read its own decoder.
-#[pyclass(module = "micro_reader_codecs")]
 pub struct StreamDecoder {
     path: String,
     offset: u64,
@@ -446,67 +446,47 @@ impl StreamDecoder {
     }
 }
 
-#[pymethods]
 impl StreamDecoder {
-    /// The block of *length* bytes at *offset* of the file *path*, compressed
-    /// with *codec*: "zlib", "deflate", "lzw", "zstd", "packbits", "none", or
-    /// "png" (a whole PNG file from *offset*: its rows as stored, not
-    /// interlaced).  *index*: the block's shared checkpoints (zlib / deflate).
-    #[new]
-    #[pyo3(signature = (path, offset, length, codec, index = None))]
-    fn new(path: String, offset: u64, length: u64, codec: String,
-           index: Option<PyRef<'_, BlockIndex>>) -> PyResult<Self> {
-        if !["zlib", "deflate", "lzw", "zstd", "packbits", "none", "png"].contains(&codec.as_str()) {
-            return Err(PyValueError::new_err(format!("no streaming codec {codec:?}")));
+    /// The block of `length` bytes at `offset` of the file `path`, compressed with
+    /// `codec` (one of [`STREAMED`]; "png": a whole PNG file from `offset`, its rows as
+    /// stored, not interlaced). `index`: the block's shared checkpoints (zlib / deflate).
+    pub fn new(path: impl Into<String>, offset: u64, length: u64, codec: &str, index: Option<&BlockIndex>)
+               -> io::Result<Self> {
+        if !STREAMED.contains(&codec) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("no streaming codec {codec:?}")));
         }
-        let index = if codec == "zlib" || codec == "deflate" {
-            index.map(|ix| ix.inner.clone())
-        } else {
-            None
-        };
+        let index = if codec == "zlib" || codec == "deflate" { index.map(|ix| ix.inner.clone()) } else { None };
         let state = State { reader: None, pos: 0, restarts: 0, resumes: 0 };
-        Ok(Self { path, offset, length, codec, index, state: Mutex::new(state) })
+        Ok(Self { path: path.into(), offset, length, codec: codec.to_string(), index, state: Mutex::new(state) })
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn codec(&self) -> &str {
+        &self.codec
     }
 
     /// The decoded bytes produced so far: where the next read continues.
-    #[getter]
-    fn position(&self) -> u64 {
+    pub fn position(&self) -> u64 {
         self.lock().pos
     }
 
     /// How often a read before the cursor started the block again.
-    #[getter]
-    fn restarts(&self) -> u64 {
+    pub fn restarts(&self) -> u64 {
         self.lock().restarts
     }
 
     /// How often a read resumed from a checkpoint.
-    #[getter]
-    fn resumes(&self) -> u64 {
+    pub fn resumes(&self) -> u64 {
         self.lock().resumes
     }
 
-    /// Decoded bytes from *start* into *out* (C-contiguous, writable); returns
-    /// the bytes written -- fewer than ``len(out)`` where the stream ends.
-    fn read_into(&self, py: Python<'_>, start: u64, out: &Bound<'_, PyAny>) -> PyResult<usize> {
-        let dst: PyBuffer<u8> = PyBuffer::get(out)?;
-        if dst.readonly() {
-            return Err(PyBufferError::new_err("output buffer is read-only"));
-        }
-        if !dst.is_c_contiguous() {
-            return Err(PyBufferError::new_err("buffers must be C-contiguous"));
-        }
-        let (ptr, len) = (dst.buf_ptr() as usize, dst.len_bytes());
-        let result = py.detach(|| {
-            let output = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) };
-            let mut state = self.lock();
-            self.advance(&mut state, start, output)
-        });
-        result.map_err(|e| match e.kind() {
-            io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput | io::ErrorKind::UnexpectedEof => {
-                PyValueError::new_err(format!("{}: {e}", self.codec))
-            }
-            _ => PyOSError::new_err(format!("{}: {e}", self.path)),
-        })
+    /// Decoded bytes from `start` into `out`; the bytes written -- fewer than
+    /// `out.len()` where the stream ends.
+    pub fn read_into(&self, start: u64, out: &mut [u8]) -> io::Result<usize> {
+        let mut state = self.lock();
+        self.advance(&mut state, start, out)
     }
 }

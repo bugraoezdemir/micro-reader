@@ -139,7 +139,7 @@ fn tiff_pixels(path: &Path, threads: usize) -> Result<(Vec<u8>, Vec<u64>)> {
         jpeg_header: c.jpeg_header, eer: c.eer, gap: c.gap, bgr: false, hdf5: Vec::new(), hdf5_mask: 0,
         bits: c.bits, reverse_bits: c.reverse_bits,
         scaled: c.scaled.map(|(stored, signed, square, scale)| crate::engine::Scaled { stored, signed, square, scale }),
-        row_bytes: 0, area: 0,
+        row_bytes: 0, area: 0, stream: 0,
     };
     let eng = engine();
     let files: Vec<u64> = m.files().iter().map(|p| eng.files.open(&p.to_string_lossy()))

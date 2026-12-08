@@ -13,6 +13,7 @@ import pytest
 import micro_reader
 from micro_reader import MicroReaderError, UnsupportedFormatError
 from micro_reader.backends import nd2 as nd2_backend
+from _route import separate_reads  # noqa: E402
 
 from _nd2_writer import write_nd2
 
@@ -152,7 +153,7 @@ def test_writer_agrees_with_nd2_library(tmp_path, name):
 
 def test_uncompressed_reads_only_the_rows_asked_for(tmp_path, monkeypatch):
     # the exact path: no skipped columns are read (see test_*_spans for merged rows)
-    monkeypatch.setattr(nd2_backend, "SEPARATE_READ_BYTES", 0)
+    separate_reads(monkeypatch, nd2_backend, 0)
     path, expected = _write(tmp_path, "z_rgb_padded")
     with _native(path) as img:
         series = img.images[0]
@@ -229,7 +230,10 @@ def test_uncompressed_narrow_reads_merge_rows(tmp_path):
     with _native(path) as img:
         series = img.images[0]
         np.testing.assert_array_equal(series[0, 0, 2, 10:14, 5:9], expected[0][0, 0, 2, 10:14, 5:9])
-        assert series.stats.pixels_read == 4 * 53 * 3                 # 4 whole rows
+        # the gaps between the rows read through, in one read: the Python route reads the 4
+        # whole rows, the crate the span from the first byte needed to the last
+        assert series.stats.reads == 1
+        assert 4 * 4 * 3 < series.stats.pixels_read <= 4 * 53 * 3
 
 
 # -- coordinate systems (plan 4.5) --------------------------------------------------------

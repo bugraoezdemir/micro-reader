@@ -1,2 +1,2 @@
 """micro-reader's version, in one place (the package, the import guard)."""
-__version__ = "0.6.0"
+__version__ = "0.7.0"

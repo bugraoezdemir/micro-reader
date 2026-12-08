@@ -15,6 +15,7 @@ pytest.importorskip("imagecodecs")             # writes the files and is the ref
 
 import micro_reader  # noqa: E402
 from micro_reader import UnsupportedFormatError, _codecs  # noqa: E402
+from _route import RUST, decoded_by_micro_reader  # noqa: E402
 
 
 def _data(shape, dtype="u2", seed=0):
@@ -145,7 +146,7 @@ def test_own_codec_matches_tifffile(files, name, decode_threads):
         ref = tf.series[0].asarray()
     with _native(path) as img:
         series = img.images[0]
-        assert series._codec == codec                    # decoded by micro-reader, not tifffile
+        assert decoded_by_micro_reader(series, codec)    # decoded by micro-reader, not tifffile
         assert series.shape == ref.shape and series.dtype == ref.dtype
         for key in _keys(ref.shape):
             got = series[key]
@@ -211,7 +212,7 @@ def test_jpeg_tables_are_joined(tmp_path, photometric, shape):
         ref = tf.asarray()
     with _native(path) as img:
         series = img.images[0]
-        assert series._codec == "jpeg"
+        assert decoded_by_micro_reader(series, "jpeg")
         _compare(series[...], ref, 3, photometric)
         assert np.abs(series[...].astype(int) - data.astype(int)).mean() < 3   # really the image
 
@@ -219,8 +220,29 @@ def test_jpeg_tables_are_joined(tmp_path, photometric, shape):
 #: the Rust route with tifffile blocked for micro-reader (MICRO_READER_TEST_NO_TIFFFILE,
 #: Workplan MR56 stage 6): tests of tifffile's own decoders do not apply
 TIFFFILE_DECODERS = pytest.mark.skipif(
-    os.environ.get("MICRO_READER_TEST_NO_TIFFFILE") == "1" and os.environ.get("MICRO_READER_TIFF", os.environ.get("MICRO_READER_ROUTE", "rust")) == "rust",
-    reason="tifffile's own decoders (tifffile blocked for micro-reader)")
+    RUST or (os.environ.get("MICRO_READER_TEST_NO_TIFFFILE") == "1"
+             and os.environ.get("MICRO_READER_TIFF", os.environ.get("MICRO_READER_ROUTE", "rust")) == "rust"),
+    reason="tifffile's own decoders (tifffile blocked for micro-reader; the Rust route has no tifffile "
+           "path: test_the_rust_route_refuses_what_only_tifffile_decodes)")
+
+
+@pytest.mark.skipif(not RUST, reason="the Python route hands these to tifffile "
+                                        "(test_other_compressions_go_to_tifffile)")
+def test_the_rust_route_refuses_what_only_tifffile_decodes(tmp_path):
+    """A known gap of the Rust route: it has no tifffile path, so a compression the
+    crate does not decode is refused, naming the code, rather than read: LERC here;
+    also CCITT fax (2-4), old-style JPEG (6), JPEG XR in TIFF (22610), subsampled YCbCr
+    on byte codecs, JPEG / JPEG 2000 / WebP / JPEG XL / PNG segments that are not
+    unsigned up to 16 bits, carry a predictor or are planar, and every code the TIFF
+    model's codec table does not list."""
+    data = _data(GREY, "f4")
+    path = str(tmp_path / "lerc.tif")
+    try:
+        tifffile.imwrite(path, data, compression="lerc", **TILES)
+    except Exception as exc:                            # noqa: BLE001
+        pytest.skip(f"no LERC encoder: {exc}")
+    with pytest.raises(UnsupportedFormatError, match="34887"):
+        _native(path)
 
 
 @TIFFFILE_DECODERS
@@ -287,7 +309,7 @@ def test_packed_depths_and_fill_order(tmp_path, bits, dtype, byteorder, compress
     path, data = _packed_case(tmp_path, bits, dtype, byteorder, compression, fillorder, 1)
     with _native(path) as img:
         series = img.images[0]
-        assert series._codec is not None                  # decoded by micro-reader
+        assert decoded_by_micro_reader(series)            # decoded by micro-reader
         for key in _keys(data.shape):
             np.testing.assert_array_equal(series[key], data[key], err_msg=str(key))
     if bits == 24:
@@ -380,7 +402,7 @@ def test_eer_movies(tmp_path, name, bits, decode_threads):
     ref = truth.astype(dtype)
     with _native(path) as img:
         series = img.images[0]
-        assert series._codec == "eer" and series.dtype == dtype and series.shape == shape
+        assert decoded_by_micro_reader(series, "eer") and series.dtype == dtype and series.shape == shape
         for key in _keys(ref.shape):
             np.testing.assert_array_equal(series[key], ref[key], err_msg=str(key))
 

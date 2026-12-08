@@ -268,6 +268,28 @@ pub fn lzma(input: &[u8], output: &mut [u8]) -> Result<usize, String> {
     Ok(n)
 }
 
+/// LZMA / xz data (as [`lzma`] reads them) decoded into `sink` as it goes: memory is the
+/// decoder's dictionary, not the output. The sink may stop the decoding by failing a
+/// write; that failure is returned as the error.
+pub fn lzma_to_writer(input: &[u8], sink: &mut dyn std::io::Write) -> Result<(), String> {
+    if input.starts_with(b"\xfd7zXZ\x00") {
+        let mut rest = input;
+        while !rest.is_empty() {
+            let start = rest.iter().position(|&b| b != 0).unwrap_or(rest.len());
+            rest = &rest[start..];
+            if rest.is_empty() {
+                break;
+            }
+            let mut r = std::io::Cursor::new(rest);
+            lzma_rs::xz_decompress(&mut r, &mut &mut *sink).map_err(|e| format!("lzma: {e}"))?;
+            rest = &rest[r.position() as usize..];
+        }
+        Ok(())
+    } else {
+        lzma_rs::lzma_decompress(&mut std::io::BufReader::new(input), &mut &mut *sink).map_err(|e| format!("lzma: {e}"))
+    }
+}
+
 /// `zlib` into a buffer that grows: the whole stream, however much it decodes to (for a
 /// message naming the size when a stream does not fit; `zlib` is the fast path).
 pub fn zlib_to_vec(input: &[u8]) -> Result<Vec<u8>, String> {

@@ -1,6 +1,6 @@
 [package]
 name = "micro-reader-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -19,6 +19,10 @@ pyo3 = { version = "0.29", features = ["extension-module", "abi3-py311"] }
 micro-reader-codecs = { path = "../codecs", default-features = false }
 # the DICOM parser (Workplan DCM3), pure Rust, shared with micro-glancer
 micro-reader-formats = { path = "../formats" }
+# the read engine and the Rust API (Workplan MR38); this crate is its Python binding
+micro-reader = { path = "../reader", default-features = false, features = ["json"] }
+# the Rust API's answers handed to Python as JSON text (MIT / Apache-2.0)
+serde_json = "1"
 # the engine's threads (MIT / Apache-2.0)
 rayon = "1.10"
 
@@ -26,8 +30,8 @@ rayon = "1.10"
 # the C decoders of micro-reader-codecs (libjpeg-turbo with SIMD, jxrlib), on by
 # default as there; `--no-default-features` builds without them
 default = ["libjpeg-turbo", "jxrlib"]
-libjpeg-turbo = ["micro-reader-codecs/libjpeg-turbo"]
-jxrlib = ["micro-reader-codecs/jxrlib"]
+libjpeg-turbo = ["micro-reader-codecs/libjpeg-turbo", "micro-reader/libjpeg-turbo"]
+jxrlib = ["micro-reader-codecs/jxrlib", "micro-reader/jxrlib"]
 
 [profile.release]
 lto = true

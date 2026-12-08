@@ -65,7 +65,7 @@ import os
 import re
 import warnings
 import xml.etree.ElementTree as ET
-from dataclasses import replace
+from .._types import replace
 from datetime import datetime
 
 from .. import _routes

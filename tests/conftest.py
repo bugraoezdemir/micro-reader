@@ -40,14 +40,25 @@ def backends_in_their_own_axes():
         micro_reader.open = real_open
 
 
+@pytest.fixture(autouse=True)
+def crate_tuning_back_to_defaults():
+    """The Rust route's read tuning (the crate's read gap and memory sizes, which tests
+    set through ``_route``) back to the defaults after every test."""
+    yield
+    import micro_reader
+    if micro_reader.FILE_ROUTE == "rust":
+        import micro_reader_core
+        micro_reader_core.set_read_gap(None)
+        micro_reader_core.reset_memory_tuning()
+
+
 @pytest.fixture(autouse=True, scope="session")
-def every_index_is_an_image_index():
+def every_index_is_a_dict():
     """Every image ``micro_reader.open`` gives out in the whole session -- its
     images, their resolution levels and parts, also with ``axes=``,
-    ``samples=`` and ``resolutions="all"`` -- has an ``ImageIndex`` (the index
-    guard, plan 3.24): a backend that stores a plain dict bypasses the guard."""
+    ``samples=`` and ``resolutions="all"`` -- has a plain dict as its index
+    (plan 3.24, decided 2026-12-04)."""
     import micro_reader
-    from micro_reader._base import ImageIndex
 
     real_open = micro_reader.open
     bad, checked = [], [0]
@@ -56,7 +67,7 @@ def every_index_is_an_image_index():
         f = real_open(*args, **kwargs)
         for image in list(f.images) + f._every_image():
             checked[0] += 1
-            if type(image.index) is not ImageIndex:
+            if type(image.index) is not dict:
                 bad.append(f"{f.path}: {image.name!r} has a {type(image.index).__name__}")
         return f
 
@@ -65,7 +76,25 @@ def every_index_is_an_image_index():
         yield
     finally:
         micro_reader.open = real_open
-    assert not bad, "images without an ImageIndex:\n" + "\n".join(bad[:20])
+    assert not bad, "images whose index is no dict:\n" + "\n".join(bad[:20])
+
+
+def _hook_metadata(Image, wrapper, observer):
+    """Run *wrapper* as ``Image.metadata`` (the Python route's Image), or call
+    *observer(image, metadata)* on each image's first metadata read (the Rust route: its
+    Image is a Rust class, whose properties cannot be replaced;
+    ``micro_reader_core._observe_metadata``). Returns what undoes it."""
+    import micro_reader
+    if micro_reader.FILE_ROUTE != "rust":
+        real = Image.metadata
+        Image.metadata = property(wrapper)
+
+        def undo():
+            Image.metadata = real
+        return undo
+    import micro_reader_core
+    micro_reader_core._observe_metadata(observer)
+    return lambda: micro_reader_core._unobserve_metadata(observer)
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -91,7 +120,7 @@ def every_file_keeps_the_spatial_invariants():
 
     Failures are collected and reported once, at the end of the session."""
     import micro_reader
-    from micro_reader._base import Image
+    from micro_reader import Image                  # the route's: the crate's wrapper on Rust
     from micro_reader._errors import InvariantError
     from micro_reader._spatial import check_placement, check_tree
 
@@ -111,11 +140,14 @@ def every_file_keeps_the_spatial_invariants():
         first = self._metadata is None
         meta = real_metadata.fget(self)
         if first:
-            reads[0] += 1
-            info = declared.get(self)
-            if info is not None:
-                check(self, meta, info)
+            observed(self, meta)
         return meta
+
+    def observed(image, meta):
+        reads[0] += 1
+        info = declared.get(image)
+        if info is not None:
+            check(image, meta, info)
 
     def checking_open(*args, **kwargs):
         f = real_open(*args, **kwargs)
@@ -137,13 +169,13 @@ def every_file_keeps_the_spatial_invariants():
                 check(image, image._metadata, info)     # comes later, so check it now
         return f
 
-    Image.metadata = property(counting_metadata)
+    undo = _hook_metadata(Image, counting_metadata, observed)
     micro_reader.open = checking_open
     try:
         yield
     finally:
         micro_reader.open = real_open
-        Image.metadata = real_metadata
+        undo()
     assert not bad, "spatial invariants broken:\n" + "\n".join(bad[:20])
 
 
@@ -180,7 +212,7 @@ def unplaced_formats_stay_unplaced():
     has checked it and removed the format's pair.  Failures are collected and
     reported once, at the end of the session."""
     import micro_reader
-    from micro_reader._base import Image
+    from micro_reader import Image                  # the route's: the crate's wrapper on Rust
 
     real_open, real_metadata = micro_reader.open, Image.metadata
     bad = []
@@ -189,14 +221,18 @@ def unplaced_formats_stay_unplaced():
     def checking_metadata(self):
         first = self._metadata is None
         meta = real_metadata.fget(self)
-        if first and self in unplaced:
-            path, pair = unplaced[self]
+        if first:
+            observed(self, meta)
+        return meta
+
+    def observed(image, meta):
+        if image in unplaced:
+            path, pair = unplaced[image]
             if meta.position or meta.coordinate_system is not None:
-                bad.append(f"{path}: {self.name!r} ({pair[0]}, {pair[1]}) has position "
+                bad.append(f"{path}: {image.name!r} ({pair[0]}, {pair[1]}) has position "
                            f"{sorted(meta.position)} in {meta.coordinate_system!r} (plan 4.12: "
                            "this format is placed nowhere; verify its positions, then remove "
                            "it from UNPLACED_FORMATS)")
-        return meta
 
     def checking_open(*args, **kwargs):
         f = real_open(*args, **kwargs)
@@ -211,13 +247,13 @@ def unplaced_formats_stay_unplaced():
                 unplaced[image] = (f.path, pair)
         return f
 
-    Image.metadata = property(checking_metadata)
+    undo = _hook_metadata(Image, checking_metadata, observed)
     micro_reader.open = checking_open
     try:
         yield
     finally:
         micro_reader.open = real_open
-        Image.metadata = real_metadata
+        undo()
     assert not bad, "unplaced formats placed:\n" + "\n".join(bad[:20])
 
 

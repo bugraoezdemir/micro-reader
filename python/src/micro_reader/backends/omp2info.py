@@ -52,7 +52,7 @@ import os
 import threading
 import warnings
 import xml.etree.ElementTree as ET
-from dataclasses import replace
+from .._types import replace
 
 from .. import _routes
 from .. import _parts
