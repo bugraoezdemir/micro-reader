@@ -315,15 +315,20 @@ def test_open_folds_rgb_samples_into_channels_by_default(tmp_path):
 
 
 def test_a_folded_image_keeps_its_backend_attributes(tmp_path):
-    """A backend's own public attributes (a CZI series' ``origin``) stay readable
-    on an RGB image that open's default folds; private ones are not passed on."""
-    tifffile = pytest.importorskip("tifffile")
-    rgb = str(tmp_path / "rgb.tif")
-    tifffile.imwrite(rgb, RNG.integers(0, 255, (20, 30, 3)).astype("u1"), photometric="rgb")
+    """A backend's own public attributes (a CZI series' ``origin``, a raster's
+    ``palette``) stay readable on an RGB image that open's default folds; private ones
+    are not passed on."""
+    from _raster_writer import write_png
+    rgb = str(tmp_path / "rgb.png")
+    write_png(rgb, RNG.integers(0, 255, (20, 30, 3)).astype("u1"), bits=8, colour=2)
     with micro_reader.open(rgb) as f:
         im = f.images[0]
-        im.source.vendor_origin = (5, 7)
-        assert im.vendor_origin == (5, 7)
+        assert im.axes != im.source.axes          # folded
+        assert im.palette is None and im.source.palette is None
+        if not RUST:
+            # the Python images take attributes of their own (the Rust Image does not)
+            im.source.vendor_origin = (5, 7)
+            assert im.vendor_origin == (5, 7)
         with pytest.raises(AttributeError):
             im._not_passed_on
 

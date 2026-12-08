@@ -126,6 +126,10 @@ This release therefore takes a new minor version.
   `MICRO_READER_FILE=python` keeps the Python `File` and `Image` (`micro_reader._base`)
   for a few releases, for programs that build their own images; please report a file
   that reads differently, or slower, on the default.
+  - **An `Image` takes no attributes of the caller's own.** `image.note = 1` raises
+    `AttributeError`, and an image has no `__dict__`. A `File` still takes them
+    (`f.note = 1`, `del f.note`), and `vars(f)` lists its attributes. Neither class has
+    an instance `__dict__` slot: on Python 3.11, such a slot crashed the garbage collector.
   - **The route switches of 0.6.0 need `MICRO_READER_FILE=python` now.** The Rust
     classes read every format in Rust, so `MICRO_READER_ROUTE=python` and
     `MICRO_READER_<FORMAT>=python` (for example `MICRO_READER_CZI=python`) change

@@ -362,7 +362,7 @@ struct State {
 
 /// One image of a file (one spatial frame), read by rectangle: the crate's image ``k`` at
 /// resolution level ``level``, presented as asked (``as_axes``).
-#[pyclass(frozen, dict, weakref, module = "micro_reader", name = "Image")]
+#[pyclass(frozen, weakref, module = "micro_reader", name = "Image")]
 pub struct Image {
     h: Py<Handle>,
     k: usize,
@@ -1111,9 +1111,15 @@ impl Image {
 // -- a file -------------------------------------------------------------------------------
 
 /// An opened file: its images, the backend that reads them and the format variant it is.
-#[pyclass(frozen, dict, weakref, module = "micro_reader", name = "File")]
+// No ``dict`` here (nor on Image): CPython 3.11 makes the instance dict of a type with a
+// ``tp_dictoffset`` inside ``object.__new__``, and that crashed the garbage collector. The
+// attributes live in ``attrs`` instead, reached through ``__getattr__``/``__setattr__``.
+#[pyclass(frozen, weakref, module = "micro_reader", name = "File")]
 pub struct File {
     h: Py<Handle>,
+    /// the attributes: path, opened, backend, format, images, plates, the format's facts and
+    /// whatever the caller sets
+    attrs: Py<PyDict>,
     /// the presentation the images are opened with: the outline and the transformations
     /// are over the axes it gives them
     spec: Spec,
@@ -1161,22 +1167,23 @@ impl File {
         }
         let images = PyList::new(py, images.into_iter().map(|i| i.unwrap()))?;
         let has_tree = file.collection().is_ok();
+        let attrs = PyDict::new(py);
         let out = Bound::new(py, File {
-            h: h.clone().unbind(), spec: spec.unwrap_or_else(|| hd.native_spec()), tree: Mutex::new(None), has_tree,
-            path: file.path().to_string_lossy().into_owned(), backend: file.backend(),
+            h: h.clone().unbind(), attrs: attrs.clone().unbind(), spec: spec.unwrap_or_else(|| hd.native_spec()),
+            tree: Mutex::new(None), has_tree, path: file.path().to_string_lossy().into_owned(), backend: file.backend(),
         })?;
-        out.setattr("path", &out.get().path)?;
-        out.setattr("opened", file.opened().to_string_lossy().into_owned())?;
-        out.setattr("backend", file.backend())?;
-        out.setattr("format", file.format())?;
-        out.setattr("images", &images)?;
+        attrs.set_item("path", &out.get().path)?;
+        attrs.set_item("opened", file.opened().to_string_lossy().into_owned())?;
+        attrs.set_item("backend", file.backend())?;
+        attrs.set_item("format", file.format())?;
+        attrs.set_item("images", &images)?;
         let plates = Self::make_plates(&out, &images)?;
-        out.setattr("plates", plates)?;
+        attrs.set_item("plates", plates)?;
         // the format's own attributes: a CZI file's damage report, an HDF5 layout's link
         // files, the companion a member opened alone took its metadata from
         if let Value::Object(facts) = micro_reader::json::file_facts(&file.file_facts()) {
             for (name, value) in &facts {
-                out.setattr(name.as_str(), json_py(py, value)?)?;
+                attrs.set_item(name.as_str(), json_py(py, value)?)?;
             }
         }
         Ok(out)
@@ -1297,7 +1304,37 @@ impl File {
         Ok(names.into_iter().collect())
     }
 
+    /// The attributes, as an instance ``__dict__`` would hold them (``vars(f)``, ``dir(f)``).
+    #[getter]
+    fn __dict__(&self, py: Python<'_>) -> Py<PyDict> { self.attrs.clone_ref(py) }
+
+    fn __setattr__(slf: &Bound<'_, Self>, name: &Bound<'_, PyString>, value: Bound<'_, PyAny>) -> PyResult<()> {
+        // a property with a setter (``_tree``) takes the value itself, as with an instance dict
+        if let Ok(found) = slf.get_type().getattr(name) {
+            if found.get_type().hasattr("__set__")? {
+                return found.call_method1("__set__", (slf, value)).map(|_| ());
+            }
+        }
+        slf.get().attrs.bind(slf.py()).set_item(name, value)
+    }
+
+    fn __delattr__(slf: &Bound<'_, Self>, name: &Bound<'_, PyString>) -> PyResult<()> {
+        let attrs = slf.get().attrs.bind(slf.py());
+        if attrs.contains(name)? {
+            return attrs.del_item(name);
+        }
+        if let Ok(found) = slf.get_type().getattr(name) {
+            if found.get_type().hasattr("__delete__")? {
+                return found.call_method1("__delete__", (slf,)).map(|_| ());
+            }
+        }
+        Err(PyAttributeError::new_err(format!("'File' object has no attribute {}", pyrepr(slf.py(), &name.to_cow()?))))
+    }
+
     fn __getattr__<'py>(slf: &Bound<'py, Self>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(found) = slf.get().attrs.bind(slf.py()).get_item(name)? {
+            return Ok(found);
+        }
         if name == "canvas" && slf.get().backend == "czi" {
             return slf.getattr("_canvas");
         }
@@ -1527,6 +1564,7 @@ impl File {
 
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.h)?;
+        visit.call(&self.attrs)?;
         if let Ok(tree) = self.tree.try_lock() {
             if let Some(t) = tree.as_ref() {
                 visit.call(t)?;
@@ -1535,7 +1573,10 @@ impl File {
         Ok(())
     }
 
-    fn __clear__(&self) {
+    fn __clear__(&self, py: Python<'_>) {
+        // empties the attributes (as tp_clear empties an instance dict) to break cycles
+        // through them
+        self.attrs.bind(py).clear();
         if let Ok(mut tree) = self.tree.try_lock() {
             tree.take();
         }
