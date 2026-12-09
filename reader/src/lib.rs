@@ -715,6 +715,17 @@ impl Reader {
         self.finish(path, inner, warnings, backend, options.all_resolutions)
     }
 
+    /// A file of a format micro-reader does not read itself, opened by `inner` (a reader
+    /// in another crate: microgate's OME-Zarr through ome-zarr-pyramid, Workplan MR70).
+    /// `path` is what was opened (its stem names the images when `inner` gives no path),
+    /// `backend` the name [`File::backend`] reports. The file then behaves as any other:
+    /// its images are named by micro-reader's naming rule (MR-2), its coordinate systems
+    /// checked (I1), and it reads through this reader's engine and threads.
+    pub fn open_format(&self, path: impl AsRef<Path>, inner: Box<dyn FormatFile>, backend: &'static str)
+                       -> Result<File> {
+        self.finish(path.as_ref(), inner, Vec::new(), backend, false)
+    }
+
     /// The file `inner` opened at `path`, its images listed as micro-reader's Python API
     /// lists them, its coordinate systems checked (I1: ids micro-reader makes, unique).
     fn finish(&self, path: &Path, inner: Box<dyn FormatFile>, mut warnings: Vec<Warning>, backend: &'static str,
@@ -1554,6 +1565,14 @@ impl File {
     /// nothing stored are 0.
     pub fn read(&self, image: usize, level: usize, region: &[(usize, usize)], out: &mut [u8]) -> Result<()> {
         self.read_on(image, level, region, out, self.threads).map(|_| ())
+    }
+
+    /// [`File::read`] on `threads` threads for this read only (1: on the caller's thread),
+    /// instead of the reader's ([`Reader::with_threads`]): a caller that plans its own
+    /// threads (dyna's engine, through microgate) passes them per read.
+    pub fn read_with_threads(&self, image: usize, level: usize, region: &[(usize, usize)], out: &mut [u8],
+                             threads: usize) -> Result<()> {
+        self.read_on(image, level, region, out, threads.max(1)).map(|_| ())
     }
 
     /// [`File::read`], returning the samples read or decoded to fill `out` (Python
