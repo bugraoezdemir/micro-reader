@@ -98,8 +98,11 @@ def test_every_chroma_pair_gives_the_same_rgb_on_every_machine():
         pytest.skip("imagecodecs' Windows ARM build is not known to fuse or not")
     cb, cr = np.meshgrid(np.arange(256), np.arange(256))
     img = np.stack([np.full((256, 256), 128), cb, cr], axis=-1).astype(np.uint8)
-    data = imagecodecs.jpeg2k_encode(img, level=0, codecformat="jp2", colorspace="sycc",
-                                     mct=False, reversible=True)
+    try:
+        data = imagecodecs.jpeg2k_encode(img, level=0, codecformat="jp2", colorspace="sycc",
+                                         mct=False, reversible=True)
+    except KeyError:      # imagecodecs 2026.3.6 (the last for Python 3.11) has no sYCC encoder
+        pytest.skip(f"imagecodecs {imagecodecs.__version__} cannot encode sYCC")
     ref = np.asarray(imagecodecs.jpeg2k_decode(data))
     assert not np.array_equal(ref, img)               # converted, not passed through
     out = np.empty_like(ref)
