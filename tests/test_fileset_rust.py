@@ -87,6 +87,16 @@ def test_missing_members_read_as_zeros(tmp_path, monkeypatch, counted):
     assert not b[1].any() and counted["rust"] > 0
 
 
+def test_a_member_carrying_the_companions_uuid_belongs_alike(tmp_path, monkeypatch, counted):
+    """Yokogawa CQ1 writes its MIP and Sum projections' TIFFs with the companion's
+    own XML inside (its UUID) and lists another UUID for them: both routes read them."""
+    path, data = _write(str(tmp_path), own="companion", points_to=None)
+    a, b = _both(path, monkeypatch, lambda f: np.asarray(f.images[0][...]))
+    np.testing.assert_array_equal(a, b)
+    np.testing.assert_array_equal(b[0, 1, 2], data[(0, 0, 1, 2)])
+    assert counted["rust"] > 0
+
+
 @pytest.mark.parametrize("kwargs, error, words", [
     (dict(own="other", points_to=None), micro_reader.CorruptFileError, "is not part of the set"),
     (dict(member_shape=(20, 25)), micro_reader.CorruptFileError, "expects"),

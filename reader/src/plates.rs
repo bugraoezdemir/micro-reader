@@ -184,8 +184,11 @@ impl FormatFile for PlateFile {
 
     /// `_fileset.FileSetImage.read_unit`: (1, 1, 1) + the planes' (y, x) unit.
     fn read_unit(&self, image: usize, _level: usize) -> Option<Vec<usize>> {
-        let (y, x) = self.images.get(image)?.unit?;
-        Some(crate::plane_unit(self.images().get(image)?, (y as usize, x as usize)))
+        let im = self.images.get(image)?;
+        let (y, x) = im.unit?;
+        // this image's information alone: building every image's per call made opening
+        // a plate of thousands of fields quadratic
+        Some(crate::plane_unit(&info_of(im), (y as usize, x as usize)))
     }
 
     fn member_files(&self) -> Vec<PathBuf> {
@@ -541,6 +544,27 @@ pub struct CellomicsFile {
 }
 
 impl CellomicsFile {
+    /// One field's information (read_unit asks per field: building every field's per
+    /// call made opening a plate of thousands of fields quadratic).
+    fn field_info(&self, f: &micro_reader_formats::plates::cellomics::Field) -> ImageInfo {
+        let (ny, nx) = (self.m.shape_yx.0 as usize, self.m.shape_yx.1 as usize);
+        ImageInfo {
+            name: f.name.clone(),
+            index: vec![("plate", f.plate as i64), ("acquisition", 0), ("well", f.well as i64), ("field", f.field as i64)],
+            axes: "tczyx".into(),
+            native_axes: String::new(),
+            samples: 1,
+            dtype: self.dtype,
+            levels: vec![LevelInfo { shape: vec![1, f.files.len(), 1, ny, nx], tile: (ny, nx) }],
+            own_name: None,
+            main_scan: false,
+            role: None,
+            label: None,
+            attachment: false,
+            unreadable: None,
+        }
+    }
+
     pub fn open(path: &Path, multifile: bool) -> Result<Self> {
         let m = micro_reader_formats::plates::cellomics::open(path, multifile)?;
         let dtype = if m.sixteen { DType::U16 } else { DType::U8 };
@@ -569,7 +593,7 @@ impl CellomicsFile {
 impl FormatFile for CellomicsFile {
     /// `_CellomicsImage.read_unit`: one plane of one channel.
     fn read_unit(&self, image: usize, level: usize) -> Option<Vec<usize>> {
-        crate::tiled_unit(self.images().get(image)?, level)
+        crate::tiled_unit(&self.field_info(self.m.fields.get(image)?), level)
     }
 
     /// The fields' channel files there (`_CellomicsImage._member_paths`).
@@ -582,22 +606,7 @@ impl FormatFile for CellomicsFile {
     }
 
     fn images(&self) -> Vec<ImageInfo> {
-        let (ny, nx) = (self.m.shape_yx.0 as usize, self.m.shape_yx.1 as usize);
-        self.m.fields.iter().map(|f| ImageInfo {
-            name: f.name.clone(),
-            index: vec![("plate", f.plate as i64), ("acquisition", 0), ("well", f.well as i64), ("field", f.field as i64)],
-            axes: "tczyx".into(),
-            native_axes: String::new(),
-            samples: 1,
-            dtype: self.dtype,
-            levels: vec![LevelInfo { shape: vec![1, f.files.len(), 1, ny, nx], tile: (ny, nx) }],
-            own_name: None,
-            main_scan: false,
-            role: None,
-            label: None,
-            attachment: false,
-            unreadable: None,
-        }).collect()
+        self.m.fields.iter().map(|f| self.field_info(f)).collect()
     }
 
     fn warnings(&self) -> Vec<crate::Warning> {

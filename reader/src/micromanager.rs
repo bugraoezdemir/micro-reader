@@ -24,6 +24,30 @@ pub struct MicromanagerFile {
 }
 
 impl MicromanagerFile {
+    /// Image `k`'s information alone (read_unit asks per image: building every
+    /// image's each time made opening a file of thousands of images quadratic).
+    fn image_info(&self, k: usize) -> Option<ImageInfo> {
+        let [nt, nc, nz] = self.model.sizes();
+        let (ny, nx) = (self.model.shape_yx.0 as usize, self.model.shape_yx.1 as usize);
+        let im = self.model.images.get(k)?;
+        Some(ImageInfo {
+            name: im.name.clone(),
+            index: vec![("series", im.series as i64)],
+            axes: "tczyx".into(),
+            native_axes: String::new(),
+            samples: 1,
+            dtype: self.dtype.unwrap_or(DType::U8),
+            levels: vec![LevelInfo { shape: vec![nt, nc, nz, ny, nx], tile: (ny, nx) }],
+            own_name: im.own_name.clone(),
+            main_scan: false,
+            role: None,
+            label: Some(im.label.clone()).filter(|l| !l.is_empty()),
+            attachment: false,
+            unreadable: self.dtype.is_none().then(|| format!(
+                "pixel type {}: not one of the Rust API's types yet", self.model.dtype)),
+        })
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let model = MmFiles::open(path, HAS_LIBJPEG_TURBO)?;
         let (ny, nx) = model.shape_yx;
@@ -51,7 +75,7 @@ impl FormatFile for MicromanagerFile {
     /// `_MMModelImage.read_unit`: (1, 1, 1) + the planes' (y, x) unit.
     fn read_unit(&self, image: usize, _level: usize) -> Option<Vec<usize>> {
         let (y, x) = self.model.unit?;
-        Some(crate::plane_unit(self.images().get(image)?, (y as usize, x as usize)))
+        Some(crate::plane_unit(&self.image_info(image)?, (y as usize, x as usize)))
     }
 
     fn check_members(&self, threads: usize) -> Result<(usize, Vec<String>)> {
@@ -74,24 +98,7 @@ impl FormatFile for MicromanagerFile {
     }
 
     fn images(&self) -> Vec<ImageInfo> {
-        let [nt, nc, nz] = self.model.sizes();
-        let (ny, nx) = (self.model.shape_yx.0 as usize, self.model.shape_yx.1 as usize);
-        self.model.images.iter().map(|im| ImageInfo {
-            name: im.name.clone(),
-            index: vec![("series", im.series as i64)],
-            axes: "tczyx".into(),
-            native_axes: String::new(),
-            samples: 1,
-            dtype: self.dtype.unwrap_or(DType::U8),
-            levels: vec![LevelInfo { shape: vec![nt, nc, nz, ny, nx], tile: (ny, nx) }],
-            own_name: im.own_name.clone(),
-            main_scan: false,
-            role: None,
-            label: Some(im.label.clone()).filter(|l| !l.is_empty()),
-            attachment: false,
-            unreadable: self.dtype.is_none().then(|| format!(
-                "pixel type {}: not one of the Rust API's types yet", self.model.dtype)),
-        }).collect()
+        (0..self.model.images.len()).filter_map(|k| self.image_info(k)).collect()
     }
 
     fn warnings(&self) -> Vec<crate::Warning> {

@@ -34,6 +34,35 @@ pub struct CompanionFile {
 }
 
 impl CompanionFile {
+    /// Image `k`'s information alone (read_unit asks per image: building every
+    /// image's each time made opening a file of thousands of images quadratic).
+    fn image_info(&self, k: usize) -> Option<ImageInfo> {
+        let im = self.file.images.get(k)?;
+        let dt = crate::dtype_of(&im.dtype);
+        let [nt, nc, nz, ny, nx] = im.shape.map(|n| n as usize);
+        Some(ImageInfo {
+            name: im.name.clone(),
+            index: im.index.clone(),
+            axes: "tczyx".into(),
+            // a member's block: its own order leaves out what the metadata says
+            // nothing about (Python `as_axes(squeeze=drop)`)
+            native_axes: if im.drop.is_empty() { String::new() } else {
+                let s = if im.samples > 1 { "tczyxs" } else { "tczyx" };
+                s.chars().filter(|a| !im.drop.contains(*a)).collect()
+            },
+            samples: im.samples,
+            dtype: dt.unwrap_or(DType::U8),
+            levels: vec![LevelInfo { shape: vec![nt, nc * im.samples, nz, ny, nx], tile: (ny, nx) }],
+            own_name: im.own_name.clone(),
+            main_scan: false,
+            role: None,
+            label: None,
+            attachment: false,
+            unreadable: dt.is_none().then(|| format!(
+                "pixel type {}: not one of the Rust API's types yet", im.dtype)),
+        })
+    }
+
     /// The companion at `path`; `own_planes`: an OME-TIFF whose planes without a file
     /// name are its own.
     fn open_as(path: &Path, plates: bool, own_planes: bool, format: &'static str) -> Result<Self> {
@@ -172,7 +201,7 @@ impl FormatFile for CompanionFile {
     /// `_RustCompanionImage.read_unit`: (1, 1, 1) + the member's (y, x) unit.
     fn read_unit(&self, image: usize, _level: usize) -> Option<Vec<usize>> {
         let (y, x) = self.file.images.get(image)?.unit?;
-        Some(crate::plane_unit(self.images().get(image)?, (y as usize, x as usize)))
+        Some(crate::plane_unit(&self.image_info(image)?, (y as usize, x as usize)))
     }
 
     /// `_MemberFile.companion`: a member opened alone names the file its metadata
@@ -199,31 +228,7 @@ impl FormatFile for CompanionFile {
     }
 
     fn images(&self) -> Vec<ImageInfo> {
-        self.file.images.iter().map(|im| {
-            let dt = crate::dtype_of(&im.dtype);
-            let [nt, nc, nz, ny, nx] = im.shape.map(|n| n as usize);
-            ImageInfo {
-                name: im.name.clone(),
-                index: im.index.clone(),
-                axes: "tczyx".into(),
-                // a member's block: its own order leaves out what the metadata says
-                // nothing about (Python `as_axes(squeeze=drop)`)
-                native_axes: if im.drop.is_empty() { String::new() } else {
-                    let s = if im.samples > 1 { "tczyxs" } else { "tczyx" };
-                    s.chars().filter(|a| !im.drop.contains(*a)).collect()
-                },
-                samples: im.samples,
-                dtype: dt.unwrap_or(DType::U8),
-                levels: vec![LevelInfo { shape: vec![nt, nc * im.samples, nz, ny, nx], tile: (ny, nx) }],
-                own_name: im.own_name.clone(),
-                main_scan: false,
-                role: None,
-                label: None,
-                attachment: false,
-                unreadable: dt.is_none().then(|| format!(
-                    "pixel type {}: not one of the Rust API's types yet", im.dtype)),
-            }
-        }).collect()
+        (0..self.file.images.len()).filter_map(|k| self.image_info(k)).collect()
     }
 
     fn warnings(&self) -> Vec<crate::Warning> {

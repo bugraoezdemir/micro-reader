@@ -164,6 +164,38 @@ def test_a_folder_with_an_index_file_opens_the_set(tmp_path):
         assert f.backend == "companion" and os.path.samefile(f.path, companion)
 
 
+def _cq1_like(folder):
+    """Yokogawa CQ1's companions, their pixels left out: the measurement lists its
+    TIFF under its own UUID; the MIP and Sum projections carry the same UUID and
+    list their TIFFs under others; another acquisition beside them."""
+    def write(name, own, file, listed):
+        path = os.path.join(folder, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f'<?xml version="1.0"?>\n<OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06" '
+                    f'UUID="urn:uuid:{own}"><Image ID="Image:0"><Pixels><TiffData>'
+                    f'<UUID FileName="{file}">urn:uuid:{listed}</UUID></TiffData></Pixels></Image></OME>')
+        return path
+    os.makedirs(folder, exist_ok=True)
+    return (write("MeasurementResult.ome.xml", "a", "MeasurementResult.ome.tif", "a"),
+            write("MeasurementResultMIP.ome.xml", "a", "MeasurementResultMIP.ome.tif", "b"),
+            write("MeasurementResultSum.ome.xml", "a", "MeasurementResultSum.ome.tif", "c"),
+            write("Other.ome.xml", "d", "Other.ome.tif", "d"))
+
+
+def test_a_folder_opens_its_main_data_before_what_is_derived_from_it(tmp_path):
+    """Bugra, 2026-12-11: of companions sharing one UUID, the one listing a file of its
+    own under it is the main data; the projections derived from it open on their own."""
+    main, mip, total, other = _cq1_like(str(tmp_path))
+    assert _parts.main_data([main, mip, total, other]) == ([main, other], [mip, total])
+    assert _parts.derived_sets(main) == [mip, total]
+    assert _parts.derived_sets(mip) == [] and _parts.derived_sets(other) == []
+    os.remove(other)
+    from micro_reader.backends import companion
+    with pytest.warns(CompositeWarning, match="opens its main data 'MeasurementResult.ome.xml'; "
+                                              "MeasurementResultMIP.ome.xml, MeasurementResultSum.ome.xml"):
+        assert os.path.samefile(_parts.main_file(str(tmp_path), [companion]), main)
+
+
 # -- the helpers -----------------------------------------------------------------------
 
 class _FakeComposite:

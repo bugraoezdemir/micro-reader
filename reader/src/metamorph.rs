@@ -122,7 +122,8 @@ impl FormatFile for MetamorphFile {
     /// `_NDModelImage.read_unit`: (1, 1, 1) + the planes' (y, x) unit.
     fn read_unit(&self, image: usize, _level: usize) -> Option<Vec<usize>> {
         let (y, x) = self.model.unit?;
-        Some(crate::plane_unit(self.images().get(image)?, (y as usize, x as usize)))
+        let &(k, set) = self.listed.get(image)?;
+        Some(crate::plane_unit(&self.info_of(k, set), (y as usize, x as usize)))
     }
 
     /// The stack files the positions' planes are in, their parts' too (`_NDImage`'s

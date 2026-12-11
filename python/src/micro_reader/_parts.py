@@ -345,6 +345,65 @@ def _own_images(folder: str, backends) -> tuple:
     return indices, images, subfolders
 
 
+def _companion_uuid(path: str):
+    """(an OME companion's own UUID, whether it lists a file of its own under that
+    UUID); None for a file not named as a companion or without one."""
+    low = os.path.basename(path).lower()
+    if not low.endswith((".ome", ".ome.xml")):
+        return None
+    try:
+        with open(path, "rb") as f:
+            text = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    at = text.find("<OME")
+    end = text.find(">", at) if at >= 0 else -1
+    if end < 0:
+        return None
+    tag = text[at:end]
+    k = tag.find(' UUID="')
+    if k < 0:
+        return None
+    uuid = tag[k + len(' UUID="'):].split('"', 1)[0].strip()
+    if not uuid:
+        return None
+    return uuid, f">{uuid}</UUID>" in text[end:]
+
+
+def main_data(found: list) -> tuple:
+    """*found* (a folder's index files) with the main data first (Bugra,
+    2026-12-11): OME companions that share one UUID describe one acquisition,
+    and the one that lists a file of its own under that UUID is its main data;
+    the others, derived from it, are set aside (Yokogawa CQ1's
+    ``MeasurementResult.ome.xml`` over its ``MeasurementResultMIP`` and
+    ``MeasurementResultSum`` projections, which list their TIFFs under UUIDs of
+    their own).  -> (kept, set aside), each in *found*'s order."""
+    ids = [_companion_uuid(p) for p in found]
+
+    def derived(k):
+        if ids[k] is None or ids[k][1]:
+            return False
+        return sum(1 for i in ids if i is not None and i[0] == ids[k][0] and i[1]) == 1
+    kept = [p for k, p in enumerate(found) if not derived(k)]
+    aside = [p for k, p in enumerate(found) if derived(k)]
+    return kept, aside
+
+
+def derived_sets(main: str) -> list:
+    """The datasets derived from *main* that its folder holds (see
+    ``main_data``): the other OME companions there that share its UUID, when
+    *main* is their main data."""
+    own = _companion_uuid(main)
+    if own is None or not own[1]:
+        return []
+    folder = os.path.dirname(os.path.abspath(main))
+    with os.scandir(folder) as entries:
+        files = sorted(e.path for e in entries if e.is_file())
+    others = [p for p in files if os.path.normcase(os.path.abspath(p)) != os.path.normcase(os.path.abspath(main))]
+    aside = main_data([main] + others)[1]
+    return [p for p in aside if (_companion_uuid(p) or ("",))[0] == own[0]]
+
+
 def _one_run(folder: str, found: list, plates: bool) -> list:
     """*found* (a folder's images) as one dataset when, with *plates*, they are
     the files of one NIS-Elements well-plate run: its first file, which opens
@@ -377,7 +436,7 @@ def _datasets_below(folder: str, backends, depth: int, out: list, stores: list,
             continue
         indices, images, _ = _own_images(sub, backends)
         if indices or images:
-            out.extend(indices or _one_run(sub, images, plates))
+            out.extend(main_data(indices)[0] if indices else _one_run(sub, images, plates))
         elif depth > 1:
             _datasets_below(sub, backends, depth - 1, out, stores, plates)
 
@@ -412,8 +471,12 @@ def _folder_image(folder: str, backends, plates: bool = False) -> str:
     if is_zarr_store(folder):
         raise _zarr_refusal(folder)
     indices, images, _ = _own_images(folder, backends)
-    found = indices or _one_run(folder, images, plates)
+    found, aside = main_data(indices) if indices else (_one_run(folder, images, plates), [])
     if len(found) == 1:
+        if aside:
+            warnings.warn(CompositeWarning(
+                f"{folder!r} opens its main data {os.path.basename(found[0])!r}; "
+                f"{_listed(aside, folder)} derived from it open on their own"), stacklevel=4)
         return found[0]
     if found:
         kind = "index files (plates, companions, image sets)" if indices else "images"
