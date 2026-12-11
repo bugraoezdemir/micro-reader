@@ -355,12 +355,15 @@ fn main() {
     let rename: Vec<(String, String)> = args.iter().enumerate().filter(|(_, a)| *a == "--rename")
         .filter_map(|(i, _)| args.get(i + 1)?.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
         .collect();
-    // --single: multifile=False; --no-plates: plates=False; --backend NAME
+    // --single: multifile=False; --independent: independent_files=True; --no-plates: plates=False;
+    // --backend NAME
     let multifile = !args.iter().any(|a| a == "--single");
     let plates = !args.iter().any(|a| a == "--no-plates");
     let backend = args.iter().position(|a| a == "--backend").and_then(|i| args.get(i + 1)).cloned();
     let all_resolutions = args.iter().any(|a| a == "--all-levels");
-    let options = micro_reader::OpenOptions { mosaic, rename, multifile, plates, backend, all_resolutions };
+    let independent_files = args.iter().any(|a| a == "--independent");
+    let options = micro_reader::OpenOptions { mosaic, rename, multifile, independent_files, plates, backend,
+                                              all_resolutions };
     let file = match reader.open_with(path, options) {
         Ok(f) => f,
         Err(e) => {

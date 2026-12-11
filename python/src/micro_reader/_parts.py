@@ -240,6 +240,39 @@ def main_file(path: str, backends, multifile: bool = True, plates: bool = False)
                            + (f"; {part.hint}" if part.hint else ""))
 
 
+def independent_file(path: str, backends) -> str:
+    """The file ``open(path, independent_files=True)`` reads (decision MR-20): *path*
+    itself, never the main file of a set.  A part that is an image of its own (a
+    ``member``, or a ``standalone`` part: a MetaMorph or Micro-Manager plane, a plate's
+    plane) is read as itself, with a CompositeWarning naming its set; a part that is
+    no image of its own is refused, naming its main file.  A folder is refused.
+    (reader/src/folders.rs ``independent_file`` on the Rust route.)"""
+    if os.path.isdir(path):
+        raise UnsupportedFormatError(
+            f"{path!r}: independent_files=True reads one file as an image of its own, not a folder")
+    part = part_of(path, read_head(path), backends)
+    if part is None:
+        return path
+    if part.member or part.standalone:
+        warnings.warn(CompositeWarning(independent_warning(path, f"the set of {part.expected!r}", False)),
+                      stacklevel=4)
+        return path
+    raise UnsupportedFormatError(
+        f"{path!r} is a part of {part.expected!r} and no image of its own: independent_files=True "
+        f"cannot read it alone. Open {part.expected!r} without independent_files")
+
+
+def independent_warning(path: str, set_words: str, cut: bool) -> str:
+    """The warning of a file read as an independent file that belongs to *set_words*
+    ("the set of 'Dish1.nd'"); *cut*: the set's metadata is used, cut to the file's own
+    planes (an OME-TIFF member)."""
+    what = ("its own planes, with the metadata the set gives for them; metadata about the rest "
+            "of the set is not used" if cut else
+            "its own pixels and metadata; the set's metadata is not used, so some of it (channel "
+            "names, pixel sizes, time steps) may be missing")
+    return f"{path!r} belongs to {set_words} and is read as an independent file (independent_files=True): {what}"
+
+
 def _sniffed(paths, backends) -> tuple:
     """(index files, images) among *paths*: each file's head read, parts
     left out (their main file is listed itself)."""

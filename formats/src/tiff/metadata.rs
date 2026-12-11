@@ -231,8 +231,23 @@ impl ImageModel {
 
     /// The metadata of image `k` (None: the file says nothing; unknown then).
     /// `resolution_tags` false: the file's own metadata only, never the bare
-    /// resolution tags (a companion's members fill its gaps so).
+    /// resolution tags (a companion's members fill its gaps so). The first of the rules
+    /// in the module docstring a file has gives it; then `own_record` fills in what a
+    /// MetaSeries or Micro-Manager plane TIFF records of itself.
     pub fn metadata(&self, k: usize, resolution_tags: bool) -> crate::error::Result<Option<ImageMeta>> {
+        let found = self.metadata_by_rules(k, resolution_tags)?;
+        if self.has("ome") || self.has("ndtiff") {
+            return Ok(found);
+        }
+        let im = &self.images[k];
+        let n = im.axes.find('c').map(|i| im.shape[i] as usize).unwrap_or(1);
+        let o = self.sources[0].get()?;
+        let r = o.m.reader(o.header);
+        let Some((first_ifd, _)) = o.first.as_ref() else { return Ok(found) };
+        Ok(own_record(found, &r, first_ifd, n, self.has("stk")))
+    }
+
+    fn metadata_by_rules(&self, k: usize, resolution_tags: bool) -> crate::error::Result<Option<ImageMeta>> {
         let im = &self.images[k];
         let st = &self.stores[im.stored];
         let n = im.axes.find('c').map(|i| im.shape[i] as usize).unwrap_or(1);
@@ -613,6 +628,62 @@ fn stamped(stamps: &[(i64, String, Option<String>)], n_t: u64) -> Option<Quantit
         return None;
     }
     quantity_of(span / (n_t as f64 - 1.0), Some(a.1), true, None)
+}
+
+/// `_own_record`: what a plane TIFF of a MetaMorph or Micro-Manager set records of
+/// itself, filled into `found` where it says nothing: the channel name of a one-channel
+/// image (MetaSeries `_IllumSetting_`, as the MetaMorph set names a wavelength without a
+/// `WaveName`; Micro-Manager's `Channel`), and Micro-Manager's `PixelSizeUm` (0 is "no
+/// calibration") when no x / y size was found. Such a file opened on its own (no set
+/// file next to it, or `independent_files`) so keeps what it holds. `stk`: MetaMorph
+/// STK files are skipped, as the MetaMorph set skips them.
+fn own_record(found: Option<ImageMeta>, r: &Reader, first_ifd: &Ifd, n: usize, stk: bool) -> Option<ImageMeta> {
+    use serde_json::Value as J;
+    let mut name: Option<String> = None;
+    let mut size: Option<f64> = None;
+    let metaseries = super::meta::ascii_tag(r, first_ifd, 305).as_deref() == Some("MetaSeries")
+        && super::meta::ascii_tag(r, first_ifd, 270).is_some_and(|d| d.starts_with("<MetaData>"));
+    if metaseries {
+        let md = if stk { None } else { super::meta::metaseries_metadata(r, first_ifd) };
+        if let Some(info @ MV::Dict(_)) = md.as_ref().and_then(|m| m.get("PlaneInfo")) {
+            name = match info.get("_IllumSetting_") {
+                None | Some(MV::None) => None,
+                Some(MV::Str(s)) if s.is_empty() => None,
+                Some(MV::Bool(b)) => Some(if *b { "True" } else { "False" }.to_string()),
+                v => mv_str(v),
+            };
+        }
+    } else if first_ifd.tags.iter().any(|t| t.code == 50839 || t.code == 51123) {
+        let info = super::meta::mm_plane_info(r, first_ifd);
+        name = match info.get("Channel") {
+            Some(J::String(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        };
+        let px = if info.contains_key("PixelSizeUm") { info.get("PixelSizeUm") } else { info.get("PixelSize_um") };
+        size = match px {
+            Some(J::Number(v)) => v.as_f64().filter(|x| *x > 0.0),
+            _ => None,
+        };
+    }
+    let name = name.filter(|_| n == 1);
+    if name.is_none() && size.is_none() {
+        return found;
+    }
+    let mut m = found.unwrap_or_else(|| ImageMeta { channels: channels(Vec::new(), n), ..Default::default() });
+    if let (Some(name), Some(c)) = (name, m.channels.first_mut()) {
+        if c.name.is_none() {
+            c.name = Some(name);
+        }
+    }
+    if let Some(v) = size {
+        if get(&m.pixel_sizes, 'x').is_none() && get(&m.pixel_sizes, 'y').is_none() {
+            if let Some(q) = quantity_of(v, Some("micrometer"), true, None) {
+                set(&mut m.pixel_sizes, 'x', q);
+                set(&mut m.pixel_sizes, 'y', q);
+            }
+        }
+    }
+    Some(m)
 }
 
 /// `_stk` / `_metaseries`: an x / y calibration in a unit; None without one.

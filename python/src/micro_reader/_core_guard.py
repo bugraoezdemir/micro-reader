@@ -1,7 +1,7 @@
 """The import guard for the micro-reader-core beside this micro-reader.
 
 micro-reader's classes come from micro-reader-core, and each micro-reader needs the core line it
-was built with (pyproject.toml: ``micro-reader-core>=0.2.0,<0.3``). pip keeps the two in step,
+was built with (pyproject.toml: ``micro-reader-core>=0.2.1,<0.3``). pip keeps the two in step,
 but an install that skips the dependency check (``--no-deps``, a pinned core in a requirements
 file, conda and pip mixed, an editable checkout beside an older core) can pair them wrongly: the
 import then failed on some missing name (2026-12-08, the version matrix: "cannot import name
@@ -16,7 +16,7 @@ from ._eubi_guard import version_key
 from ._version import __version__
 
 #: the micro-reader-core versions this micro-reader works with: CORE_MIN <= version < CORE_BELOW
-CORE_MIN = "0.2.0"
+CORE_MIN = "0.2.1"
 CORE_BELOW = "0.3"
 
 _FIX = f"pip install 'micro-reader-core>={CORE_MIN},<{CORE_BELOW}'"

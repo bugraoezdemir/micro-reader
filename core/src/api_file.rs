@@ -223,6 +223,7 @@ struct Reopen {
     backend: Option<String>,
     rename: Vec<(String, String)>,
     multifile: bool,
+    independent_files: bool,
     plates: bool,
 }
 
@@ -301,7 +302,7 @@ impl Handle {
             return Err(MicroReaderError::new_err("this file cannot be opened again with separate tiles"));
         };
         let options = micro_reader::OpenOptions { mosaic: false, rename: r.rename.clone(), multifile: r.multifile,
-                                                  plates: r.plates, backend: r.backend.clone(), all_resolutions: false };
+                                                  independent_files: r.independent_files, plates: r.plates, backend: r.backend.clone(), all_resolutions: false };
         let reader = Reader::with_engine(micro_reader::settings::engine(), micro_reader::settings::decode_threads());
         let file = py.detach(|| reader.open_with(&r.path, options)).map_err(fail)?;
         let h = Py::new(py, Handle::new(file, false, &slf.get().lam, None))?;
@@ -469,11 +470,10 @@ impl Image {
                 file.read_counted(k, level, region, out)
             })
         } else {
-            py.detach(|| file.read_view_counted(k, level, view, region).map(|(data, decoded)| {
+            py.detach(|| {
                 let out = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) };
-                out.copy_from_slice(&data);
-                decoded
-            }))
+                file.read_view_into_counted(k, level, view, region, out)
+            })
         };
         drop(buf);
         found.map_err(fail)
@@ -1601,10 +1601,12 @@ fn fspath(path: &Bound<'_, PyAny>) -> PyResult<String> {
 /// ``open``, read by the crate.
 #[pyfunction]
 #[pyo3(signature = (path, backend=None, *, tiles=d_separate(), resolutions=d_base(), rename=None, plates=d_true(),
-                    multifile=d_true(), axes=d_canonical(), samples=d_channels(), squeeze=d_false()))]
+                    multifile=d_true(), independent_files=d_false(), axes=d_canonical(), samples=d_channels(),
+                    squeeze=d_false()))]
 #[allow(clippy::too_many_arguments)]
 fn open<'py>(py: Python<'py>, path: &Bound<'py, PyAny>, backend: Option<String>, tiles: Py<PyAny>, resolutions: Py<PyAny>,
-             rename: Option<&Bound<'py, PyAny>>, plates: Py<PyAny>, multifile: Py<PyAny>, axes: Py<PyAny>,
+             rename: Option<&Bound<'py, PyAny>>, plates: Py<PyAny>, multifile: Py<PyAny>, independent_files: Py<PyAny>,
+             axes: Py<PyAny>,
              samples: Py<PyAny>, squeeze: Py<PyAny>) -> PyResult<Bound<'py, File>> {
     let tiles = tiles.into_bound(py);
     let mut tiles_name = tiles.extract::<String>().ok();
@@ -1640,12 +1642,14 @@ fn open<'py>(py: Python<'py>, path: &Bound<'py, PyAny>, backend: Option<String>,
     let spec = Spec::of(&axes, samples.bind(py), squeeze.bind(py), lam)?;
     let path = fspath(path)?;
     let (plates, multifile) = (plates.bind(py).is_truthy()?, multifile.bind(py).is_truthy()?);
+    let independent_files = independent_files.bind(py).is_truthy()?;
     let all = resolutions_name == "all";
-    let options = micro_reader::OpenOptions { mosaic: tiles_name == "mosaic", rename: rename.clone(), multifile, plates,
+    let options = micro_reader::OpenOptions { mosaic: tiles_name == "mosaic", rename: rename.clone(), multifile,
+                                              independent_files, plates,
                                               backend: backend.clone(), all_resolutions: all };
     let reader = Reader::with_engine(micro_reader::settings::engine(), micro_reader::settings::decode_threads());
     let file = py.detach(|| reader.open_with(&path, options)).map_err(fail)?;
-    let reopen = Reopen { path, backend, rename, multifile, plates };
+    let reopen = Reopen { path, backend, rename, multifile, independent_files, plates };
     let h = Bound::new(py, Handle::new(file, all, lam, Some(reopen)))?;
     say(py, h.get().file.warnings().iter().map(|w| (w.category.python_name(), w.text.clone())))?;
     let native = h.get().native_spec();

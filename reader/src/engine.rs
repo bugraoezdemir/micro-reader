@@ -396,7 +396,7 @@ impl Engine {
                pools: Mutex::new(HashMap::new()) }
     }
 
-    fn pool(&self, threads: usize) -> Result<Arc<rayon::ThreadPool>, String> {
+    pub(crate) fn pool(&self, threads: usize) -> Result<Arc<rayon::ThreadPool>, String> {
         let mut pools = self.pools.lock().unwrap();
         if let Some(p) = pools.get(&threads) {
             return Ok(p.clone());

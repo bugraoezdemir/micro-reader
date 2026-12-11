@@ -7,7 +7,7 @@ from typing import Optional
 
 from ._base import SAMPLED_INDICES, File
 from . import _parts
-from ._errors import CorruptFileError, OpenInstead, UnsupportedFormatError
+from ._errors import CompositeWarning, CorruptFileError, OpenInstead, UnsupportedFormatError
 from .backends import (amira, bdv, cellh5, cellomics, columbus, companion, czi, cv7000, dcimg, dicom, dv, ecat, flex, gatan, harmony, hdf5, nifti, ics, ilastik, ims, incell,
                        jdce, klb, lif, luxendo, metamorph, metaxpress, micromanager, mrc, mrxs, nd2, ndpis, oif, oir,
                        nrrd, obf, omp2info, ptu, raster, scanr, sdt, tiff, trestle, vms, vsi)
@@ -57,8 +57,8 @@ STANDARD_AXES = "tczyx"
 
 def open(path, backend: Optional[str] = None, *, tiles: str = "separate",  # noqa: A001
          resolutions: str = "base", rename: Optional[dict] = None, plates: bool = True,
-         multifile: bool = True, axes: Optional[str] = "canonical", samples: str = "channels",
-         squeeze: bool = False) -> File:
+         multifile: bool = True, independent_files: bool = False, axes: Optional[str] = "canonical",
+         samples: str = "channels", squeeze: bool = False) -> File:
     """Open *path* with the backend that recognises it (or the one named).
 
     Each image of the file is one spatial frame with axes ``t c z y x`` (+ ``s``),
@@ -98,6 +98,18 @@ def open(path, backend: Optional[str] = None, *, tiles: str = "separate",  # noq
       as its block of the set's image, with the metadata file's metadata
       (docs/COMPANION.md, CO-2; a loud warning when it cannot be followed).
 
+    *independent_files* (decision MR-20; a stopgap until each multi-file format has
+    its policy): ``True`` reads *path* as an image of its own, never as a member of a
+    set -- its own pixels and only the metadata that describes them; it implies
+    ``multifile=False``.  A part that is an image of its own (a MetaMorph or
+    Micro-Manager plane, an OME-TIFF set's member, a plate's plane) is read as itself
+    with a CompositeWarning naming its set (an OME-TIFF member: the set's metadata cut
+    to its own planes; the others: their own metadata, so channel names or pixel sizes
+    the set's metadata file holds may be missing).  Refused: a folder, a part that is
+    no image of its own (an OIR continuation, a Micro-Manager stack's later file), a
+    set's index file (a companion, an ``.nd``, a plate's index) and a TIFF whose images
+    continue in other files.
+
     Missing members of a set warn and the rest reads, as for every file set.
     Not affected: parts of composite formats (an OIR continuation, an OIF
     plane, a VSI ``.ets``: pieces of one image, docs/COMPOSITE.md);
@@ -136,12 +148,22 @@ def open(path, backend: Optional[str] = None, *, tiles: str = "separate",  # noq
     if samples not in SAMPLE_POLICIES:
         raise ValueError(f"samples={samples!r}: one of {SAMPLE_POLICIES}")
     opened = os.path.normpath(os.fspath(path))
+    independent_files = bool(independent_files)
+    if independent_files:
+        multifile = False                   # every multi-file reader asked for this file alone
     # each file's head read once, and kept for its reader (_parts.head_scope)
     with _parts.head_scope():
-        main = opened if backend is not None else _parts.main_file(opened, BACKENDS, bool(multifile),
-                                                                    bool(plates))
+        if backend is not None:
+            main = opened
+        elif independent_files:
+            main = _parts.independent_file(opened, BACKENDS)
+        else:
+            main = _parts.main_file(opened, BACKENDS, bool(multifile), bool(plates))
         try:
-            image = _open(main, backend, tiles, resolutions, rename, bool(plates), bool(multifile))
+            image = _open(main, backend, tiles, resolutions, rename, bool(plates), bool(multifile),
+                          independent_files=independent_files)
+            if independent_files:
+                _independent_checks(image, main)
         except (CorruptFileError, UnsupportedFormatError) as exc:
             # a folder opened the file it holds that is chosen first (an index
             # file over images): when that one fails, name the others
@@ -240,10 +262,58 @@ def _unlisted_image(file: File, opened: str) -> bool:
                if getattr(module, "NAME", None) != file.backend)
 
 
+def _independent_checks(image: File, path: str) -> None:
+    """``open(independent_files=True)``'s checks of the file opened (closed when refused):
+    an OME-TIFF member read as its block of the set warns; a TIFF whose images continue in
+    other files is refused (reader/src/tiff.rs on the Rust route)."""
+    from .backends import companion
+    if isinstance(image, companion._MemberFile):
+        where = getattr(image, "companion", None)
+        words = (f"the OME-TIFF set of {where!r}" if where and os.path.normcase(os.path.abspath(where))
+                 != os.path.normcase(os.path.abspath(path)) else
+                 "a multi-file OME-TIFF set (its OME-XML lists planes in other files)")
+        warnings.warn(CompositeWarning(_parts.independent_warning(path, words, True)), stacklevel=4)
+        return
+    others = _spanned_files(image, path)
+    if others:
+        image.close()
+        raise UnsupportedFormatError(
+            f"{path!r}: its images continue in {others} other files, so independent_files=True cannot "
+            "read it alone. Open it without independent_files")
+
+
+def _spanned_files(image: File, path: str) -> int:
+    """How many files other than *path* the TIFF *image*'s images are read from (a
+    Micro-Manager stack split by size, an OME-TIFF set the companion reader does not read)."""
+    if image.backend != "tiff":
+        return 0
+    own = os.path.normcase(os.path.abspath(path))
+    files = set()
+    for each in image.images:
+        each = getattr(each, "source", each)
+        model_files = getattr(getattr(each, "_file", None), "_files", None)    # the Rust model
+        if model_files is not None:
+            files.update(model_files)
+        series = getattr(each, "_series", None)                             # tifffile's series
+        if getattr(series, "is_multifile", False):
+            for page in series.pages:
+                found = getattr(getattr(getattr(page, "parent", None), "filehandle", None), "path", None)
+                if found is not None:
+                    files.add(found)
+    return len({os.path.normcase(os.path.abspath(f)) for f in files} - {own})
+
+
 def _open(path: str, backend: Optional[str], tiles: str, resolutions: str,
           rename: dict, plates: bool = False, multifile: bool = True,
-          instead_of: Optional[str] = None) -> File:
+          instead_of: Optional[str] = None, independent_files: bool = False) -> File:
     def call(module):
+        if independent_files and getattr(module, "SET_INDEX", False):
+            # a set's index file (a companion, an .nd, a plate's index) holds no image of
+            # its own: its images are the set's
+            raise UnsupportedFormatError(
+                f"{path!r} is the index file of a {module.NAME} set: independent_files=True reads image "
+                f"files as images of their own. Open {path!r} without independent_files to read the set, "
+                "or open its image files")
         options = {}
         if rename and getattr(module, "RENAMES", False):
             options["rename"] = rename

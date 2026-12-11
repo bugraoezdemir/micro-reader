@@ -42,7 +42,58 @@ def tiff_metadata(image, n_channels: int, cache: dict, resolution_tags: bool = T
     """The ``Metadata`` of TIFF *image* (a _TiffImage of series
     ``image._series_index``); *cache* holds what is parsed once per file.
     *resolution_tags* False: real metadata only, never the bare resolution tags
-    (a companion's members fill its gaps this way, docs/COMPANION.md)."""
+    (a companion's members fill its gaps this way, docs/COMPANION.md).  The first
+    rule a file has gives it; then ``_own_record`` fills in what a MetaSeries or
+    Micro-Manager plane TIFF records of itself."""
+    meta = _by_rules(image, n_channels, cache, resolution_tags)
+    tif = image._tif
+    if tif.is_ome or getattr(tif, "is_ndtiff", False):
+        return meta
+    return _own_record(tif, meta, n_channels)
+
+
+def _own_record(tif, meta, n_channels: int):
+    """What a plane TIFF of a MetaMorph or Micro-Manager set records of itself,
+    filled into *meta* where it says nothing: the channel name of a one-channel
+    image (MetaSeries ``_IllumSetting_``, as the MetaMorph set names a wavelength
+    without a ``WaveName``; Micro-Manager's ``Channel``), and Micro-Manager's
+    ``PixelSizeUm`` (0 is "no calibration") when no x / y size was found.  Such a
+    file opened on its own (no set file next to it, or ``independent_files``) so
+    keeps what it holds.  MetaMorph STK files are skipped, as the MetaMorph set
+    skips them."""
+    name = size = None
+    if getattr(tif, "is_metaseries", False) and not tif.is_stk:
+        value = metaseries_plane_info(tif).get("_IllumSetting_")
+        name = None if value is None or value == "" else str(value)
+    elif not getattr(tif, "is_metaseries", False):
+        tags = tif.pages[0].tags
+        if 50839 in tags or 51123 in tags:
+            from .micromanager import _positive, _tiff_info
+            info = _tiff_info(tif)
+            channel = info.get("Channel")
+            name = channel if isinstance(channel, str) and channel else None
+            size = _positive(info.get("PixelSizeUm", info.get("PixelSize_um")))
+    if n_channels != 1:
+        name = None
+    if name is None and size is None:
+        return meta
+    if meta is None:
+        meta = Metadata(channels=_unknown_channels(n_channels))
+    changes = {}
+    channels = tuple(meta.channels)
+    if name is not None and channels and channels[0].name is None:
+        changes["channels"] = (channels[0].__replace__(name=name),) + channels[1:]
+    sizes = dict(meta.pixel_sizes or {})
+    if size is not None and "x" not in sizes and "y" not in sizes:
+        q = quantity(size, "micrometer")
+        if q:
+            sizes["x"] = sizes["y"] = q
+            changes["pixel_sizes"] = sizes
+    return meta.__replace__(**changes) if changes else meta
+
+
+def _by_rules(image, n_channels: int, cache: dict, resolution_tags: bool):
+    """The first of the metadata rules TIFF *image*'s file has (``tiff_metadata``)."""
     tif = image._tif
     if tif.is_ome and tif.ome_metadata:
         meta = _ome(image, n_channels, cache)

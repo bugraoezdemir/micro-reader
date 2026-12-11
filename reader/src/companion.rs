@@ -60,6 +60,11 @@ impl CompanionFile {
         Ok(Self::assemble(format, companion, file, warnings, crate::settings::open_members()))
     }
 
+    /// One more warning, given with the file's own.
+    pub fn warn(&mut self, warning: crate::Warning) {
+        self.warnings.push(warning);
+    }
+
     /// The file of `companion`'s images `file`, their planes added to its plane set.
     fn assemble(format: &'static str, companion: Companion, file: CFile, mut warnings: Vec<crate::Warning>, open: usize) -> Self {
         warnings.extend(file.warnings.iter().map(|(k, t)| crate::Warning::of_kind(k, t.clone())));
@@ -228,7 +233,11 @@ impl FormatFile for CompanionFile {
     fn metadata(&self, image: usize) -> Result<Metadata> {
         let im = &self.file.images[image];
         let planes: Vec<_> = im.planes.iter().map(|(_, p, ifd)| (p.clone(), *ifd)).collect();
-        let (m, said) = self.companion.metadata(im.series, im.start, None, Some(&planes))?;
+        // a member's block holds its own channels only (Python `_MemberImage`:
+        // n_channels=shape[1]); without it a block beginning at channel c listed every
+        // channel from c on
+        let n_channels = self.member_of.is_some().then_some(im.shape[1] as usize);
+        let (m, said) = self.companion.metadata(im.series, im.start, n_channels, Some(&planes))?;
         // the stage, the one system declared
         let coordinate_system = m.system.map(|_| 0);
         Ok(Metadata { pixel_sizes: m.pixel_sizes, channels: m.channels, position: m.position,
