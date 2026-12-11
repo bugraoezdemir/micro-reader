@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 (2026-12-11)
 
-To be released as 0.7.1, with micro-reader-core 0.2.1. Requires micro-reader-core
-`>=0.2.1,<0.3` (was `>=0.2.0,<0.3`): `open`'s new `independent_files` is micro-reader-core's.
+Released with micro-reader-core 0.2.1; micro-reader-codecs is unchanged (0.0.8). Requires
+micro-reader-core `>=0.2.1,<0.3` (was `>=0.2.0,<0.3`): `open`'s new `independent_files` is
+micro-reader-core's.
 
 ### New
 
