@@ -496,6 +496,15 @@ pub struct OpenOptions {
     /// OME-TIFF set's member, a plate's plane, a Luxendo stack, one ND2 file of a
     /// well-plate run, one `.flex` or `.C01` file of its folder's plate
     pub multifile: bool,
+    /// the file read as an image of its own, never as a member of a set (decision MR-20,
+    /// a stopgap until each multi-file format has its policy, MR73): its own pixels and
+    /// only the metadata that describes them. A part that is an image of its own (a
+    /// MetaMorph or Micro-Manager plane, an OME-TIFF set's member, a plate's plane) is
+    /// read as itself, with a "composite" warning naming its set; an OME-TIFF member gets
+    /// the set's metadata cut to its own planes. A part that is no image of its own, a
+    /// set's index file and a TIFF whose images continue in other files are refused.
+    /// Implies `multifile` false.
+    pub independent_files: bool,
     /// the format reader named (micro-reader's registry name, "tiff"): `path` is read by
     /// it as it is, no part, folder or content check
     pub backend: Option<String>,
@@ -507,7 +516,8 @@ pub struct OpenOptions {
 
 impl Default for OpenOptions {
     fn default() -> Self {
-        Self { mosaic: false, plates: true, rename: Vec::new(), multifile: true, backend: None, all_resolutions: false }
+        Self { mosaic: false, plates: true, rename: Vec::new(), multifile: true, independent_files: false, backend: None,
+               all_resolutions: false }
     }
 }
 
@@ -564,10 +574,13 @@ impl Reader {
         let normal = normpath(path.as_ref());
         let given = normal.as_path();
         let options = OpenOptions { rename: check_rename(&options.rename)?, ..options };
+        // an independent file: every multi-file reader asked for this one file alone
+        let options = if options.independent_files { OpenOptions { multifile: false, ..options } } else { options };
         let _heads = HeadScope::enter();
         let mut said = folders::Said::new();
         let main = match &options.backend {
             Some(_) => given.to_path_buf(),
+            None if options.independent_files => folders::independent_file(given, &mut said)?,
             None => folders::main_file(given, options.multifile, options.plates, &mut said)?,
         };
         let mut file = match self.open_main(&main, &options, None, said) {
@@ -633,6 +646,14 @@ impl Reader {
             kept = Some(k);
             b
         };
+        if options.independent_files && folders::SET_INDEX.contains(&backend) {
+            // a set's index file (a companion, an .nd, a plate's index) holds no image of
+            // its own: its images are the set's
+            let p = micro_reader_formats::text::repr(&path.display().to_string());
+            return Err(Error::new(ErrorKind::Unsupported, format!(
+                "{p} is the index file of a {backend} set: independent_files=True reads image files as images of \
+                 their own. Open {p} without independent_files to read the set, or open its image files")));
+        }
         if path.is_dir() {
             let inner: Box<dyn FormatFile> = match backend {
                 "luxendo" => Box::new(hdf5::H5File::open(path, "luxendo", options.mosaic)?),
@@ -1311,18 +1332,37 @@ impl File {
     /// [`File::read_view`] and the samples read or decoded (as [`File::read_counted`]).
     pub fn read_view_counted(&self, image: usize, level: usize, view: &present::View, region: &[(usize, usize)])
                              -> Result<(Vec<u8>, u64)> {
+        let item = self.image(image)?.dtype.itemsize();
+        let mut out = vec![0u8; region.iter().map(|(a, b)| b - a).product::<usize>() * item];
+        let decoded = self.read_view_into_counted(image, level, view, region, &mut out)?;
+        Ok((out, decoded))
+    }
+
+    /// [`File::read_view_counted`] into `out` (the region's size over the view's axes in C
+    /// order): no buffer of its own for the result, and no copy of it.
+    pub fn read_view_into_counted(&self, image: usize, level: usize, view: &present::View,
+                                  region: &[(usize, usize)], out: &mut [u8]) -> Result<u64> {
         let info = self.image(image)?;
         if level >= view.shapes.len() {
             return Err(Error::new(ErrorKind::Malformed, format!(
                 "{}: {}: no level {level} (the image has {})", self.path.display(), info.name, view.shapes.len())));
         }
+        let item = info.dtype.itemsize();
+        let want = region.iter().map(|(a, b)| b - a).product::<usize>() * item;
+        if out.len() != want {
+            return Err(Error::new(ErrorKind::Argument, format!(
+                "{}: {}: the output holds {} bytes, the region {want}", self.path.display(), info.name, out.len())));
+        }
         let canonical = present::canonical_region(info, view, level, region)?;
         let mut data = vec![0u8; info.region_bytes(&canonical)];
         let decoded = self.read_counted(image, level, &canonical, &mut data)?;
-        let item = info.dtype.itemsize();
-        let mut out = vec![0u8; region.iter().map(|(a, b)| b - a).product::<usize>() * item];
-        present::arrange(view, region, &canonical, &data, item, &mut out);
-        Ok((out, decoded))
+        // laid out on the read's own threads (kept samples interleaved anew: #37)
+        match self.engine.pool(self.threads) {
+            Ok(pool) if self.threads > 1 =>
+                pool.install(|| present::arrange_on(view, region, &canonical, &data, item, out, self.threads)),
+            _ => present::arrange(view, region, &canonical, &data, item, out),
+        }
+        Ok(decoded)
     }
 
     /// Image `image`'s metadata with a channel per stored channel (samples not folded).

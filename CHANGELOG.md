@@ -1,5 +1,74 @@
 # Changelog
 
+## Unreleased
+
+To be released as 0.7.1, with micro-reader-core 0.2.1. Requires micro-reader-core
+`>=0.2.1,<0.3` (was `>=0.2.0,<0.3`): `open`'s new `independent_files` is micro-reader-core's.
+
+### New
+
+- **`open(path, independent_files=True)` reads a file of a set as an image of its own**
+  (Workplan MR72). You get the file's own pixels and only the metadata that describes
+  them, never the whole set. This is for joining files yourself, as eubi-bridge's
+  aggregative conversion does.
+  - An OME-TIFF member gets the set's metadata cut down to its own planes.
+  - A MetaMorph or Micro-Manager plane gets only the metadata in the file itself. Until
+    now these always opened the whole set, even with `multifile=False`.
+  - A `CompositeWarning` names the set whenever the file belongs to one.
+  - Refused: folders; a set's index files (companions, `.nd`, `metadata.txt`, plate
+    indices); parts that are no image of their own; TIFFs whose images continue in
+    other files.
+  - The option is a stopgap until each multi-file format has its own policy.
+
+  In Rust, `OpenOptions` has a new field `independent_files`.
+
+- **A MetaSeries or Micro-Manager plane TIFF read on its own keeps what it records of
+  itself.** This applies with `independent_files`, and also when the set's file is not
+  next to it.
+  - A MetaSeries TIFF (a member of a MetaMorph `.nd` set) names its channel after its
+    `_IllumSetting_`, as the MetaMorph set names a wavelength that has no `WaveName`.
+  - A Micro-Manager plane names its channel after the `Channel` in its own metadata
+    (the ImageJ `Info` JSON, else tag 51123). It also takes its x / y pixel size from
+    its `PixelSizeUm` when the file gives no other one; 0 means "no calibration" and
+    gives none.
+  - Only one-channel images are named this way, and only where the file's other
+    metadata names nothing. OME-TIFF and NDTiff files are left as they were.
+
+- **Reader crate: formats from outside micro-reader, and threads per read.**
+  `Reader::open_format(path, format, backend)` opens a file read by a `FormatFile`
+  implemented in another crate (microgate's OME-Zarr through ome-zarr-pyramid, Workplan
+  MR70); its images are named and checked as any other file's. `File::read_with_threads`
+  reads with a thread count for that read only, for callers that plan their own threads
+  (dyna's engine through microgate). Rust API only; nothing changes in Python.
+
+### Fixed
+
+- **On the Rust route, an OME-TIFF member opened with `multifile=False` listed too many
+  channels.** A member holding channel 1 of 3 named two channels: every channel from
+  its first one on. It now names only its own, as the Python route always did.
+- **On the Rust route, reads with `samples="keep"` were several times slower than
+  reads with the samples as channels** (#37). They copied one value at a time to put the
+  samples back together after each pixel, and through a buffer of their own. They now
+  interleave whole rows on the read's threads, straight into the result. On
+  CMU-1-Small-Region.svs, a 1024 × 1024 read went from 18 ms to 3.2 ms, against 3.0 ms
+  with the samples as channels. This also speeds up `image.source`, which keeps the samples.
+  The pixels are the same as before.
+
+### Notes
+
+- **JPEG 2000 tiles with YCbCr colour give the same pixels on every machine; tifffile on
+  ARM differs from them on a few values.** This concerns Aperio TIFF compression 33003,
+  for example. micro-reader converts YCbCr to RGB with OpenJPEG's formula as written,
+  green being `Y - int(0.344 × Cb + 0.714 × Cr)`, computed with two roundings on every
+  machine. imagecodecs (and with it tifffile) is compiled on ARM (Apple silicon, Linux
+  aarch64) so that the sum is one fused multiply-add, which rounds once. For 14 of the
+  65,536 (Cb, Cr) pairs, `int()` then lands one step apart. So on ARM, tifffile gives
+  green 1 off from micro-reader on those values: on JP2K-33003-1.svs, 116 of 827 million
+  values at full resolution. On x86 the two agree on every pixel. micro-reader keeps one
+  answer for every machine, so that the same file gives the same pixels everywhere. A new
+  test checks every (Cb, Cr) pair against imagecodecs on the machine running it, and
+  expects exactly these 14 differences on ARM.
+
 ## 0.7.0 (2026-12-08)
 
 Requires micro-reader-core `>=0.2.0,<0.3` (was `>=0.1.0,<0.2`): `File`, `Image`, the data

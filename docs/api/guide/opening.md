@@ -12,6 +12,7 @@ micro_reader.open(
     rename=None,
     plates=True,
     multifile=True,
+    independent_files=False,
     axes="canonical",
     samples="channels",
     squeeze=False,
@@ -283,6 +284,33 @@ The same option applies to other sets in which one file opens the whole set. Wit
 - Other multi-file formats such as OIR, OIF and VSI.
 - Micro-Manager stacks, where files are split by size and an individual file is not a complete part of the image.
 - Single-file OME-TIFF datasets.
+
+### `independent_files`: read a file of a set as an image of its own
+
+`multifile=False` still treats the file as a part of its set: you get its planes as a block of the set's image, with the set's metadata. Some formats ignore it entirely: a MetaMorph `.TIF` next to its `.nd` file, or a Micro-Manager plane next to its `metadata.txt`, always opens the whole set.
+
+Pass `independent_files=True` when you want each file read as an image of its own, for example to join files yourself along an axis of your choice:
+
+```python
+f = micro_reader.open("Dish1_w2CFP_t1.TIF", independent_files=True)
+f.images[0].shape   # (1, 1, 1, 512, 512): this file's plane only
+```
+
+With `independent_files=True`:
+
+- A file that belongs to a set is read as itself, and a `CompositeWarning` names its set.
+- An OME-TIFF member gets the set's metadata cut down to its own planes, so it keeps its own channel names and pixel sizes.
+- Other members, such as MetaMorph and Micro-Manager planes, get only the metadata stored in the file itself. A MetaMorph TIFF names its channel after the illumination setting it records, and a Micro-Manager plane after its own `Channel`; a Micro-Manager plane also keeps its own pixel size when it records one. Channel names, pixel sizes or time steps that only the set's metadata file holds are then missing.
+- It implies `multifile=False`.
+
+Refused with `UnsupportedFormatError`:
+
+- A folder.
+- A set's index file, which holds no image of its own: an OME companion, a MetaMorph `.nd`, a Micro-Manager `metadata.txt`, or a plate's index file.
+- A part that is not an image of its own, such as an OIR continuation or a later file of a Micro-Manager stack.
+- A TIFF whose images continue in other files.
+
+This option is a stopgap. How each multi-file format should be read one file at a time is still being decided, format by format.
 
 ### `axes`, `samples` and `squeeze`: choose the array layout
 

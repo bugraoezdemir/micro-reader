@@ -319,6 +319,13 @@ pub fn canonical_region(info: &ImageInfo, v: &View, level: usize, region: &[(usi
 /// each), laid out over the view's axes for `region` into `out`.
 pub fn arrange(v: &View, region: &[(usize, usize)], canonical: &[(usize, usize); 5], data: &[u8],
                itemsize: usize, out: &mut [u8]) {
+    arrange_on(v, region, canonical, data, itemsize, out, 1);
+}
+
+/// [`arrange`] in up to `pieces` pieces at once, on the current rayon pool (the caller
+/// installs the read's own pool): the outer positions split between them.
+pub(crate) fn arrange_on(v: &View, region: &[(usize, usize)], canonical: &[(usize, usize); 5], data: &[u8],
+                         itemsize: usize, out: &mut [u8], pieces: usize) {
     let n = |r: (usize, usize)| r.1 - r.0;
     let (nb, ns) = (v.bands, v.samples);
     // the read is (t, cc, z, y, x), cc = (stored channel x bands + band) x samples + sample,
@@ -350,28 +357,135 @@ pub fn arrange(v: &View, region: &[(usize, usize)], canonical: &[(usize, usize);
         return;
     }
     let last = offsets.len() - 1;
-    // the last axis copied in runs when it is contiguous in the read
-    let run = if offsets[last].windows(2).all(|w| w[1] == w[0] + itemsize) { offsets[last].len() } else { 1 };
-    let mut idx = vec![0usize; offsets.len()];
+    // The last axis is copied in one run when it is contiguous in the read. Otherwise (the
+    // samples kept as a last s axis, say) the last two axes are copied in a tight loop
+    // (`strided`): one value at a time through the whole odometer is ~15x slower (#37).
+    let run = offsets[last].windows(2).all(|w| w[1] == w[0] + itemsize);
+    let inner = if run || last == 0 { 1 } else { 2 };
+    let outer = offsets.len() - inner;
+    let block = offsets[outer..].iter().map(Vec::len).product::<usize>() * itemsize;
+    let positions = offsets[..outer].iter().map(Vec::len).product::<usize>();
+    // pieces of at least 256 KiB
+    let pieces = pieces.min(positions).min((positions * block) >> 18).max(1);
+    let fill = |first: usize, out: &mut [u8]| {
+        // the outer index of position `first`
+        let mut idx = vec![0usize; outer];
+        let mut rest = first;
+        for d in (0..outer).rev() {
+            idx[d] = rest % offsets[d].len();
+            rest /= offsets[d].len();
+        }
+        fill_from(&offsets, &idx, base, run, inner, block, data, itemsize, out);
+    };
+    if pieces == 1 {
+        fill(0, out);
+    } else {
+        use rayon::prelude::*;
+        let per = positions.div_ceil(pieces);
+        out.par_chunks_mut(per * block).enumerate().for_each(|(k, o)| fill(k * per, o));
+    }
+}
+
+/// `out` (whole blocks) from outer position `idx` on: [`arrange_on`]'s copy loop.
+#[allow(clippy::too_many_arguments)]
+fn fill_from(offsets: &[Vec<usize>], idx: &[usize], base: usize, run: bool, inner: usize, block: usize,
+             data: &[u8], itemsize: usize, out: &mut [u8]) {
+    let last = offsets.len() - 1;
+    let outer = idx.len();
+    let mut idx = idx.to_vec();
     let mut at = 0;
     loop {
-        let off: usize = idx.iter().zip(&offsets).map(|(i, o)| o[*i]).sum::<usize>() - base;
-        let bytes = run * itemsize;
-        out[at..at + bytes].copy_from_slice(&data[off..off + bytes]);
-        at += bytes;
-        let mut d = offsets.len();
-        let mut step = run;
+        if at == out.len() {
+            return;
+        }
+        // the outer axes' part of the offset; it may be below `base` on its own (the c part
+        // of a read that starts past the first sample), hence the wrapping sums
+        let start = idx.iter().zip(offsets).map(|(i, o)| o[*i]).sum::<usize>().wrapping_sub(base);
+        let to = &mut out[at..at + block];
+        if run {
+            let off = start.wrapping_add(offsets[last][0]);
+            to.copy_from_slice(&data[off..off + block]);
+        } else if inner == 1 {
+            strided(to, data, start, &[0], &offsets[last], itemsize);
+        } else {
+            strided(to, data, start, &offsets[last - 1], &offsets[last], itemsize);
+        }
+        at += block;
+        let mut d = outer;
         loop {
             if d == 0 {
                 return;
             }
             d -= 1;
-            idx[d] += step;
-            step = 1;
+            idx[d] += 1;
             if idx[d] < offsets[d].len() {
                 break;
             }
             idx[d] = 0;
+        }
+    }
+}
+
+/// `out` as M planes of N-byte values interleaved: value i of plane j at i x M + j.
+fn interleave<const N: usize, const M: usize>(out: &mut [u8], planes: [&[u8]; M]) {
+    let (pixels, _) = out.as_chunks_mut::<N>().0.as_chunks_mut::<M>();
+    let planes = planes.map(|p| &p.as_chunks::<N>().0[..pixels.len()]);
+    for (i, t) in pixels.iter_mut().enumerate() {
+        for j in 0..M {
+            t[j] = planes[j][i];
+        }
+    }
+}
+
+/// `out` filled in C order over (`a`, `b`): the value at `start + a[i] + b[j]` of `data`
+/// (offsets in bytes, `itemsize` bytes a value; sums wrap as in [`arrange`]).
+fn strided(out: &mut [u8], data: &[u8], start: usize, a: &[usize], b: &[usize], itemsize: usize) {
+    fn typed<const N: usize>(out: &mut [u8], data: &[u8], start: usize, a: &[usize], b: &[usize]) {
+        // `a` contiguous (x before a kept s axis): each of `b`'s planes is one run of the
+        // read, spread over `out` b.len() values apart
+        if a.len() > 1 && a.windows(2).all(|w| w[1] == w[0] + N) {
+            let from = start.wrapping_add(a[0]);
+            let planes: Vec<&[u8]> = b.iter().map(|&ob| {
+                let off = from.wrapping_add(ob);
+                &data[off..off + a.len() * N]
+            }).collect();
+            match planes.len() {
+                3 => interleave::<N, 3>(out, [planes[0], planes[1], planes[2]]),
+                4 => interleave::<N, 4>(out, [planes[0], planes[1], planes[2], planes[3]]),
+                m => {
+                    for (j, plane) in planes.iter().enumerate() {
+                        for (t, v) in out.as_chunks_mut::<N>().0.chunks_exact_mut(m).zip(plane.as_chunks::<N>().0) {
+                            t[j] = *v;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let mut to = out.as_chunks_mut::<N>().0.iter_mut();
+        for &oa in a {
+            let row = start.wrapping_add(oa);
+            for (&ob, t) in b.iter().zip(to.by_ref()) {
+                let off = row.wrapping_add(ob);
+                t.copy_from_slice(&data[off..off + N]);
+            }
+        }
+    }
+    match itemsize {
+        1 => typed::<1>(out, data, start, a, b),
+        2 => typed::<2>(out, data, start, a, b),
+        4 => typed::<4>(out, data, start, a, b),
+        8 => typed::<8>(out, data, start, a, b),
+        16 => typed::<16>(out, data, start, a, b),
+        n => {
+            let mut at = 0;
+            for &oa in a {
+                for &ob in b {
+                    let off = start.wrapping_add(oa).wrapping_add(ob);
+                    out[at..at + n].copy_from_slice(&data[off..off + n]);
+                    at += n;
+                }
+            }
         }
     }
 }
@@ -453,6 +567,97 @@ mod tests {
         let mut out = vec![0u8; 3];
         arrange(&v, &region, &canon, &sub, 1, &mut out);
         assert_eq!(out, vec![21, 31, 41]);
+    }
+
+    /// [`arrange`] as it was before #37: one value at a time through all the axes.
+    fn arrange_one_by_one(v: &View, region: &[(usize, usize)], canonical: &[(usize, usize); 5], data: &[u8],
+                          itemsize: usize, out: &mut [u8]) {
+        let n = |r: (usize, usize)| r.1 - r.0;
+        let (nb, ns) = (v.bands, v.samples);
+        let sx = itemsize;
+        let sy = n(canonical[4]) * sx;
+        let sz = n(canonical[3]) * sy;
+        let scc = n(canonical[2]) * sz;
+        let st = n(canonical[1]) * scc;
+        let base = canonical[1].0 * scc;
+        let offsets: Vec<Vec<usize>> = v.axes.chars().zip(region).map(|(a, &(r0, r1))| (r0..r1).map(|i| match a {
+            't' => (i - r0) * st, 'z' => (i - r0) * sz, 'y' => (i - r0) * sy, 'x' => (i - r0) * sx,
+            'l' => i * ns * scc, 's' => i * scc,
+            'c' => scc * match (v.lambda_axis, v.fold) {
+                (false, true) => i, (false, false) => i * ns,
+                (true, true) => (i / ns) * nb * ns + i % ns, (true, false) => i * nb * ns,
+            },
+            _ => 0,
+        }).collect()).collect();
+        let mut idx = vec![0usize; offsets.len()];
+        let mut at = 0;
+        loop {
+            let off = idx.iter().zip(&offsets).map(|(i, o)| o[*i]).sum::<usize>() - base;
+            out[at..at + itemsize].copy_from_slice(&data[off..off + itemsize]);
+            at += itemsize;
+            let mut d = offsets.len();
+            loop {
+                if d == 0 {
+                    return;
+                }
+                d -= 1;
+                idx[d] += 1;
+                if idx[d] < offsets[d].len() {
+                    break;
+                }
+                idx[d] = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn kept_samples_arrange_as_one_value_at_a_time() {
+        // 2 channels x 3 samples, t2 z2 y3 x4; every view and region below, at item sizes
+        // 1, 2, 3 (the generic copy) and 8
+        let rgb = image("tczyxs", 3, [2, 6, 2, 3, 4]);
+        let cases: Vec<(Presentation, Vec<(usize, usize)>)> = vec![
+            (p(Axes::Native, Samples::Keep, Squeeze::No), vec![(0, 2), (0, 2), (0, 2), (0, 3), (0, 4), (0, 3)]),
+            (p(Axes::Native, Samples::Keep, Squeeze::No), vec![(1, 2), (1, 2), (0, 2), (1, 3), (1, 4), (1, 3)]),
+            (p(Axes::Native, Samples::Keep, Squeeze::No), vec![(0, 1), (0, 2), (1, 2), (0, 3), (2, 3), (2, 3)]),
+            (p(Axes::Canonical, Samples::Keep, Squeeze::No), vec![(0, 2), (1, 2), (0, 1), (1, 2), (0, 4), (0, 2)]),
+            (p(Axes::Exact("yxs".into()), Samples::Keep, Squeeze::No), vec![(0, 3), (0, 4), (0, 3)]),
+            (p(Axes::Exact("syx".into()), Samples::Keep, Squeeze::No), vec![(1, 3), (0, 3), (1, 3)]),
+            (p(Axes::Native, Samples::Channels, Squeeze::No), vec![(0, 2), (1, 5), (0, 2), (0, 3), (1, 4)]),
+        ];
+        for item in [1usize, 2, 3, 8] {
+            for (pres, region) in &cases {
+                let exact = matches!(&pres.axes, Axes::Exact(_));
+                let info = if exact { image("yxs", 3, [1, 3, 1, 3, 4]) } else { rgb.clone() };
+                let v = view(&info, 1, pres).unwrap();
+                let canon = canonical_region(&info, &v, 0, region).unwrap();
+                let bytes: usize = canon.iter().map(|(a, b)| b - a).product::<usize>() * item;
+                let data: Vec<u8> = (0..bytes).map(|i| (i * 7 % 251) as u8).collect();
+                let size = region.iter().map(|(a, b)| b - a).product::<usize>() * item;
+                let (mut fast, mut slow) = (vec![0u8; size], vec![0u8; size]);
+                arrange(&v, region, &canon, &data, item, &mut fast);
+                arrange_one_by_one(&v, region, &canon, &data, item, &mut slow);
+                assert_eq!(fast, slow, "{} {region:?} item {item}", v.axes);
+            }
+        }
+    }
+
+    #[test]
+    fn kept_samples_arrange_in_pieces_as_one_value_at_a_time() {
+        // 1.5 MB out: split in 4 pieces on a pool of 4
+        let rgb = image("tczyxs", 3, [2, 6, 2, 128, 128]);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        for region in [vec![(0, 2), (0, 2), (0, 2), (0, 128), (0, 128), (0, 3)],
+                       vec![(1, 2), (1, 2), (0, 2), (3, 127), (5, 128), (1, 3)]] {
+            let v = view(&rgb, 1, &p(Axes::Native, Samples::Keep, Squeeze::No)).unwrap();
+            let canon = canonical_region(&rgb, &v, 0, &region).unwrap();
+            let bytes: usize = canon.iter().map(|(a, b)| b - a).product::<usize>() * 4;
+            let data: Vec<u8> = (0..bytes).map(|i| (i * 7 % 251) as u8).collect();
+            let size = region.iter().map(|(a, b)| b - a).product::<usize>() * 4;
+            let (mut fast, mut slow) = (vec![0u8; size], vec![0u8; size]);
+            pool.install(|| arrange_on(&v, &region, &canon, &data, 4, &mut fast, 4));
+            arrange_one_by_one(&v, &region, &canon, &data, 4, &mut slow);
+            assert_eq!(fast, slow, "{region:?}");
+        }
     }
 
     #[test]

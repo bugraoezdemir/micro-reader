@@ -16,12 +16,11 @@ use super::{open as open_acquisition, py_str, Acquisition, DISPLAY};
 use crate::error::{Error, ErrorKind, Result};
 use crate::model::Quantity;
 use crate::parts;
-use crate::text::{self, fmt_g, float_repr, quoted, repr};
+use crate::text::{fmt_g, float_repr, quoted, repr};
 use crate::tiff::fileset::PlaneSet;
 use crate::tiff::meta;
 use crate::tiff::structure::{self, Reader};
 use crate::units::quantity_of;
-use crate::value::MV;
 
 /// Members open at once (`_fileset.OPEN_MEMBERS`).
 pub const OPEN_MEMBERS: usize = 32;
@@ -105,45 +104,15 @@ fn argb(v: &Value) -> Option<String> {
     Some(format!("#{:02X}{:02X}{:02X}", (v >> 16) & 255, (v >> 8) & 255, v & 255))
 }
 
-/// JSON text as Python's `json.loads` reads it (NaN / Infinity as null).
-fn loads(text: &str) -> Option<Value> {
-    super::serde_json::from_str(&super::without_non_finite(text)).ok()
-}
-
-/// `_tiff_info_rust`: a plane TIFF's own Micro-Manager metadata: the ImageJ `Info` JSON,
-/// else tag 51123 (JSON of the bytes up to the first NUL, cp1252); {} without either.
+/// `_tiff_info_rust`: a plane TIFF's own Micro-Manager metadata (`meta::mm_plane_info`);
+/// {} without any.
 fn tiff_info(path: &Path) -> Result<Map<String, Value>> {
     let s = structure::open(path)?;
     let f = std::fs::File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("{}: {e}", quoted(path))))?;
     let len = f.metadata().map_err(|e| Error::new(ErrorKind::Io, format!("{}: {e}", quoted(path))))?.len();
     let r = Reader::new(&f, len, s.header);
     let Some(first) = s.ifds.first() else { return Ok(Map::new()) };
-    let ij = meta::ij_metadata_tag(&r, first);
-    let mm: Option<Value> = meta::raw_tag(&r, first, 51123).and_then(|b| {
-        let end = b.iter().position(|&x| x == 0).unwrap_or(b.len());
-        text::cp1252(&b[..end]).and_then(|t| loads(&t))
-    });
-    let info: Option<Value> = match ij.as_ref().and_then(|d| d.get("Info")) {
-        Some(MV::Str(s)) => Some(Value::String(s.clone())),
-        Some(MV::Bytes(b)) => Some(Value::String(String::from_utf8_lossy(b).into_owned())),
-        _ => None,
-    };
-    for value in [info, mm].into_iter().flatten() {
-        let value = match value {
-            Value::String(s) => match loads(&s) {
-                Some(v) => v,
-                None => continue,
-            },
-            v => v,
-        };
-        if let Value::Object(o) = value {
-            return Ok(o.into_iter().map(|(k, v)| {
-                let v = unwrap(Some(&v)).cloned().unwrap_or(Value::Null);
-                (k, v)
-            }).collect());
-        }
-    }
-    Ok(Map::new())
+    Ok(meta::mm_plane_info(&r, first))
 }
 
 impl MmFiles {

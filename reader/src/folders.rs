@@ -132,6 +132,41 @@ pub fn main_file(path: &Path, multifile: bool, plates: bool, said: &mut Said) ->
                                                  text(path), text(&part.expected))))
 }
 
+/// The file `open(path, independent_files=True)` reads (decision MR-20): `path` itself,
+/// never the main file of a set. A part that is an image of its own (a member, or a part
+/// read alone when its main file is missing: a MetaMorph or Micro-Manager plane, a
+/// plate's plane) is read as itself, with a "composite" warning naming its set; a part
+/// that is no image of its own (a side file, a continuation, a storage folder's file) is
+/// refused, naming its main file. A folder is refused.
+pub fn independent_file(path: &Path, said: &mut Said) -> Result<PathBuf> {
+    if path.is_dir() {
+        return Err(Error::new(ErrorKind::Unsupported, format!(
+            "{}: independent_files=True reads one file as an image of its own, not a folder", text(path))));
+    }
+    let head = crate::read_head(path)?;
+    let Some(part) = part_of(path, Some(&head), said)? else { return Ok(path.to_path_buf()) };
+    if part.member || part.standalone {
+        said.push(("composite", independent_warning(path, &format!("the set of {}", text(&part.expected)), false)));
+        return Ok(path.to_path_buf());
+    }
+    Err(Error::new(ErrorKind::Unsupported, format!(
+        "{} is a part of {} and no image of its own: independent_files=True cannot read it alone. \
+         Open {} without independent_files", text(path), text(&part.expected), text(&part.expected))))
+}
+
+/// The warning of a file read as an independent file that belongs to `set` (words: "the
+/// set of 'Dish1.nd'"); `cut`: the set's metadata is used, cut to the file's own planes
+/// (an OME-TIFF member).
+pub fn independent_warning(path: &Path, set: &str, cut: bool) -> String {
+    let what = if cut {
+        "its own planes, with the metadata the set gives for them; metadata about the rest of the set is not used"
+    } else {
+        "its own pixels and metadata; the set's metadata is not used, so some of it (channel names, pixel sizes, \
+         time steps) may be missing"
+    };
+    format!("{} belongs to {set} and is read as an independent file (independent_files=True): {what}", text(path))
+}
+
 /// Whether a format reads the folder `path` as one dataset (a DICOM whole-slide series,
 /// a Luxendo experiment): the backends' `sniff_folder`, in the registry's order.
 pub fn folder_backend(path: &Path) -> Option<&'static str> {

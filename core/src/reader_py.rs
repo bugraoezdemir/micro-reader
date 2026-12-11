@@ -388,12 +388,13 @@ fn serde_json_list(items: impl Iterator<Item = serde_json::Value>) -> String {
 /// threads; the options as micro-reader's Python `open` (`rename`: [(index, axes)]).
 #[pyfunction]
 #[pyo3(signature = (engine, path, threads, mosaic=false, rename=Vec::new(), multifile=true, plates=true,
-                    backend=None, all_resolutions=false))]
+                    backend=None, all_resolutions=false, independent_files=false))]
 #[allow(clippy::too_many_arguments)]
 fn reader_open(py: Python<'_>, engine: &Engine, path: &str, threads: usize, mosaic: bool, rename: Vec<(String, String)>,
-               multifile: bool, plates: bool, backend: Option<String>, all_resolutions: bool) -> PyResult<ReaderFile> {
+               multifile: bool, plates: bool, backend: Option<String>, all_resolutions: bool, independent_files: bool)
+               -> PyResult<ReaderFile> {
     let reader = Reader::with_engine(engine.0.clone(), threads);
-    let options = micro_reader::OpenOptions { mosaic, rename, multifile, plates, backend, all_resolutions };
+    let options = micro_reader::OpenOptions { mosaic, rename, multifile, independent_files, plates, backend, all_resolutions };
     py.detach(|| reader.open_with(path, options)).map(ReaderFile).map_err(to_err)
 }
 

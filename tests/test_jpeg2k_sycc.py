@@ -60,3 +60,58 @@ def test_full_resolution_components_unchanged(shape, dtype):
     area = np.empty((20, 23) + img.shape[2:], img.dtype)
     _codecs.jpeg2k_decode_area_into(data, area, 5, 3, 28, 23, native=True)
     np.testing.assert_array_equal(area, img[3:23, 5:28])
+
+
+def _truncated_green_terms(cb, cr):
+    """OpenJPEG's ``int(0.344 * Cb + 0.714 * Cr)`` for 8-bit Cb, Cr (offset 128), as written
+    (two roundings: the products, then the sum) and as compilers fuse it on aarch64
+    (``fmadd``: 0.344 * Cb exact, one rounding of the sum)."""
+    from fractions import Fraction
+
+    written = np.empty(cb.shape, np.int64)
+    fused = np.empty(cb.shape, np.int64)
+    for idx in np.ndindex(cb.shape):
+        b, r = float(cb[idx]) - 128.0, float(cr[idx]) - 128.0
+        written[idx] = int(0.344 * b + 0.714 * r)
+        fused[idx] = int(float(Fraction(0.344) * Fraction(b) + Fraction(0.714 * r)))
+    return written, fused
+
+
+@needs_native
+def test_every_chroma_pair_gives_the_same_rgb_on_every_machine():
+    """Every 8-bit (Cb, Cr) pair, as a lossless sYCC JP2 that imagecodecs converts to RGB.
+
+    micro-reader computes OpenJPEG's green ``Y - int(0.344 * Cb + 0.714 * Cr)`` as written,
+    with two roundings, on every machine, so a file gives the same pixels everywhere.
+    imagecodecs' aarch64 builds (clang on macOS, GCC on Linux; imagecodecs 2026.11.11,
+    disassembled) fuse the sum into one ``fmadd``, and 14 of the 65,536 pairs then truncate
+    one step apart: there tifffile / imagecodecs on ARM give green 1 off from micro-reader
+    (seen on JP2K-33003-1.svs on an M2). On x86 the two agree everywhere.
+
+    If this fails on ARM because imagecodecs agrees everywhere, imagecodecs stopped fusing:
+    drop the ARM exception. Windows on ARM (MSVC) is not known and is skipped."""
+    import platform
+    import sys
+
+    arm = platform.machine().lower() in ("arm64", "aarch64")
+    if arm and sys.platform == "win32":
+        pytest.skip("imagecodecs' Windows ARM build is not known to fuse or not")
+    cb, cr = np.meshgrid(np.arange(256), np.arange(256))
+    img = np.stack([np.full((256, 256), 128), cb, cr], axis=-1).astype(np.uint8)
+    data = imagecodecs.jpeg2k_encode(img, level=0, codecformat="jp2", colorspace="sycc",
+                                     mct=False, reversible=True)
+    ref = np.asarray(imagecodecs.jpeg2k_decode(data))
+    assert not np.array_equal(ref, img)               # converted, not passed through
+    out = np.empty_like(ref)
+    _codecs.jpeg2k_decode_into(data, out, native=True)
+
+    written, fused = _truncated_green_terms(cb, cr)
+    flips = written != fused
+    assert int(flips.sum()) == 14
+    # micro-reader: the formula as written, on every machine
+    np.testing.assert_array_equal(out[..., 1], np.clip(128 - written, 0, 255))
+    np.testing.assert_array_equal(out[..., [0, 2]], ref[..., [0, 2]])
+    np.testing.assert_array_equal(out[..., 1][~flips], ref[..., 1][~flips])
+    # imagecodecs: the same on x86; the fused form on the 14 pairs on aarch64
+    expected = np.clip(128 - (fused if arm else written), 0, 255)
+    np.testing.assert_array_equal(ref[..., 1][flips], expected[flips])

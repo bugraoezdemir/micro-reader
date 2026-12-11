@@ -47,53 +47,7 @@ fn read_text(path: &Path, size: Option<u64>) -> std::io::Result<String> {
     Ok(text.trim_start_matches('\u{feff}').to_string())
 }
 
-/// NaN, Infinity and -Infinity outside strings made `null` (serde_json does not read them).
-fn without_non_finite(text: &str) -> std::borrow::Cow<'_, str> {
-    if !(text.contains("NaN") || text.contains("Infinity")) {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    let b = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let (mut k, mut start, mut in_str) = (0usize, 0usize, false);
-    while k < b.len() {
-        let c = b[k];
-        if in_str {
-            if c == b'\\' {
-                k += 2;
-                continue;
-            }
-            if c == b'"' {
-                in_str = false;
-            }
-            k += 1;
-            continue;
-        }
-        if c == b'"' {
-            in_str = true;
-            k += 1;
-            continue;
-        }
-        let word = if b[k..].starts_with(b"-Infinity") {
-            9
-        } else if b[k..].starts_with(b"Infinity") {
-            8
-        } else if b[k..].starts_with(b"NaN") {
-            3
-        } else {
-            0
-        };
-        if word > 0 {
-            out.push_str(&text[start..k]);
-            out.push_str("null");
-            k += word;
-            start = k;
-            continue;
-        }
-        k += 1;
-    }
-    out.push_str(&text[start..]);
-    std::borrow::Cow::Owned(out)
-}
+use crate::text::json_without_non_finite as without_non_finite;
 
 /// `_SUMMARY`: `\s*\{\s*"Summary"\s*:\s*` at the start: where the Summary's value starts.
 fn summary_start(text: &str) -> Option<usize> {

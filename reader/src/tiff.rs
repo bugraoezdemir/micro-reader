@@ -146,6 +146,10 @@ impl TiffFile {
                 // (`companion.member_view`)
                 Ok(Some((target, companion, key))) => {
                     let at = target.display().to_string();
+                    if options.independent_files {
+                        warned.push(crate::Warning::of_kind("composite", crate::folders::independent_warning(
+                            path, &format!("the OME-TIFF set of {}", q(&at)), true)));
+                    }
                     let f = crate::companion::CompanionFile::member(path, companion, &key, &at, warned)?;
                     return Ok(Opened::Plate(Box::new(f)));
                 }
@@ -158,7 +162,11 @@ impl TiffFile {
                 // a multi-file OME-TIFF opened alone: only the planes it holds
                 // (`companion.single_file_view`)
                 Ok(None) if !options.multifile && !micromanager => {
-                    if let Some(f) = crate::companion::CompanionFile::single_file(path, &shapes)? {
+                    if let Some(mut f) = crate::companion::CompanionFile::single_file(path, &shapes)? {
+                        if options.independent_files {
+                            f.warn(crate::Warning::of_kind("composite", crate::folders::independent_warning(
+                                path, "a multi-file OME-TIFF set (its OME-XML lists planes in other files)", true)));
+                        }
                         return Ok(Opened::Plate(Box::new(f)));
                     }
                 }
@@ -196,6 +204,13 @@ impl TiffFile {
         let model = ImageModel::build(&inp, &opts)?;
         if let Some(why) = &model.served {
             return Err(refused(&text, &format!("a TIFF whose segments the read engine does not decode ({why})")));
+        }
+        if options.independent_files && model.files().len() > 1 {
+            // a Micro-Manager stack split by size, or an OME-TIFF set the companion reader
+            // does not read: one file of it is no image of its own
+            return Err(Error::new(ErrorKind::Unsupported, format!(
+                "{}: its images continue in {} other files, so independent_files=True cannot read it alone. \
+                 Open it without independent_files", micro_reader_formats::text::repr(&text), model.files().len() - 1)));
         }
         let listed: Vec<usize> = (0..model.images.len()).filter(|&k| model.images[k].listed
             && !model.images[k].index.iter().any(|(n, v)| *n == "resolution" && *v > 0)).collect();

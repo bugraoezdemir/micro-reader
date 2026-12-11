@@ -572,6 +572,44 @@ pub fn raw_tag(r: &Reader, ifd: &Ifd, code: u16) -> Option<Vec<u8>> {
     r.bytes(t, (t.count * size) as usize).map(|b| b.into_owned())
 }
 
+/// A plane TIFF's own Micro-Manager metadata (`micromanager._tiff_info`): the ImageJ
+/// `Info` JSON (1.4, 2.0 betas), else tag 51123 (JSON of the bytes up to the first NUL,
+/// cp1252); a 2.0-beta property value (`{"PropVal": v, ...}`) is unwrapped to v. Empty
+/// without either. The Micro-Manager set reads its planes with it, and a TIFF opened
+/// alone names its channel and pixel size from it (`metadata::own_record`).
+pub fn mm_plane_info(r: &Reader, ifd: &Ifd) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::Value as J;
+    let loads = |t: &str| serde_json::from_str::<J>(&crate::text::json_without_non_finite(t)).ok();
+    let info: Option<J> = match ij_metadata_tag(r, ifd).as_ref().and_then(|d| d.get("Info")) {
+        Some(MV::Str(s)) => Some(J::String(s.clone())),
+        Some(MV::Bytes(b)) => Some(J::String(String::from_utf8_lossy(b).into_owned())),
+        _ => None,
+    };
+    let mm: Option<J> = raw_tag(r, ifd, 51123).and_then(|b| {
+        let end = b.iter().position(|&x| x == 0).unwrap_or(b.len());
+        crate::text::cp1252(&b[..end]).and_then(|t| loads(&t))
+    });
+    for value in [info, mm].into_iter().flatten() {
+        let value = match value {
+            J::String(s) => match loads(&s) {
+                Some(v) => v,
+                None => continue,
+            },
+            v => v,
+        };
+        if let J::Object(o) = value {
+            return o.into_iter().map(|(k, v)| {
+                let v = match v {
+                    J::Object(mut p) if p.contains_key("PropVal") => p.remove("PropVal").unwrap_or(J::Null),
+                    other => other,
+                };
+                (k, v)
+            }).collect();
+        }
+    }
+    serde_json::Map::new()
+}
+
 /// One entry of the Zeiss SEM tag (34118, SmartSEM's `CZ_SEM`; Bio-Formats' "LEO"
 /// files): its key as the tag writes it (upper case, `AP_IMAGE_PIXEL_SIZE`), its label
 /// (`Image Pixel Size`), its value as text and the unit when the value is a number

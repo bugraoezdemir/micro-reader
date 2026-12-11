@@ -33,12 +33,12 @@ def test_the_installed_core_passes():
     assert _core_guard.refusal(micro_reader_core.__version__) is None
 
 
-@pytest.mark.parametrize("version", ["0.2.0", "0.2.1", "0.2.99", "0.2.0.post1"])
+@pytest.mark.parametrize("version", ["0.2.1", "0.2.2", "0.2.99", "0.2.1.post1"])
 def test_versions_in_the_range_pass(version):
     assert _core_guard.refusal(version) is None
 
 
-@pytest.mark.parametrize("version", ["0.1.0", "0.0.2", "0.2.0.dev0", "0.2.0rc1", "0.3.0", "0.3.0.dev0",
+@pytest.mark.parametrize("version", ["0.1.0", "0.0.2", "0.2.0", "0.2.1.dev0", "0.2.1rc1", "0.3.0", "0.3.0.dev0",
                                      "1.0", "not-a-version", None])
 def test_versions_outside_the_range_are_refused_with_the_fix(version):
     message = _core_guard.refusal(version)
