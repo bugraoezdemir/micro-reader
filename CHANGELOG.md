@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+Changes in micro-reader and in micro-reader-core (the Rust reader).
+
+### New
+
+- **A folder holding a measurement and the datasets derived from it opens the
+  measurement** (Bugra 2026-12-11). OME companions that share one UUID describe one
+  acquisition. The one that lists a file of its own under that UUID is the main data and
+  opens. The others, derived from it, are set aside, and a `CompositeWarning` names
+  them. A Yokogawa CQ1 folder now opens `MeasurementResult.ome.xml`; its
+  `MeasurementResultMIP` and `MeasurementResultSum` projections open on their own.
+  Before, the folder was refused as holding several datasets. `_parts.main_data` and
+  `_parts.derived_sets` (in Rust `folders::main_data` and `folders::derived_sets`) give
+  the split and the derived datasets, so a viewer can list them.
+- **A third check that a TIFF belongs to its companion's set**: the TIFF's own UUID
+  equals the companion's own UUID. CQ1's projection TIFFs embed their companion's XML
+  and carry its UUID, while the companion lists them under fresh UUIDs; they were
+  refused as "not in its set" and now open. The two earlier checks are unchanged.
+
+### Faster
+
+- **Plates of many fields open fast.** The file list of a TIFF set was searched linearly
+  for every plane, and reading one image of a plate, a companion set, a Micro-Manager or
+  MetaMorph set or a DICOM series rebuilt the facts of every image first. Both are gone.
+  The Columbus plate of 10,640 fields opens in 0.83 s instead of 14 s, and microgate's
+  first read no longer costs 23 s.
+
 ## 0.7.1 (2026-12-11)
 
 Released with micro-reader-core 0.2.1; micro-reader-codecs is unchanged (0.0.8). Requires

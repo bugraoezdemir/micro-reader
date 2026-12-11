@@ -24,6 +24,35 @@ pub struct DicomFile {
 }
 
 impl DicomFile {
+    /// Image `k`'s information alone (read_unit asks per image: building every
+    /// image's each time made opening a file of thousands of images quadratic).
+    fn image_info(&self, k: usize) -> Option<ImageInfo> {
+        let im = self.m.images.get(k)?;
+        let samples = self.samples(k);
+        let grid = im.levels.iter().all(|l| matches!(l.storage, Storage::Grid(_)));
+        Some(ImageInfo {
+            name: match &im.naming {
+                Naming::MainScan => self.stem.clone(),
+                Naming::Own(name) => name.clone(),
+            },
+            index: im.index.clone(),
+            axes: "tczyx".into(),
+            native_axes: im.axes.to_string(),
+            samples,
+            dtype: im.dtype,
+            levels: im.levels.iter().map(|l| LevelInfo {
+                shape: vec![1, l.shape[0] * samples, l.shape[1], l.shape[2], l.shape[3]],
+                tile: l.tile(),
+            }).collect(),
+            own_name: match &im.naming { Naming::Own(n) => Some(n.clone()), Naming::MainScan => None },
+            main_scan: matches!(im.naming, Naming::MainScan),
+            role: im.role.map(String::from),
+            label: None,
+            attachment: im.role.is_some(),
+            unreadable: (!grid).then(|| "a level not stored on a tile grid".to_string()),
+        })
+    }
+
     /// A series (any of its instances) or a folder of them / a DICOMDIR.
     pub fn open(path: &Path) -> Result<Self> {
         // a refusal stays one (a DICOM instance of another class: UnsupportedFormatError,
@@ -59,7 +88,7 @@ impl DicomFile {
 impl FormatFile for DicomFile {
     /// `_DicomImage`'s read unit: a tile, every sample.
     fn read_unit(&self, image: usize, level: usize) -> Option<Vec<usize>> {
-        crate::tiled_unit(self.images().get(image)?, level)
+        crate::tiled_unit(&self.image_info(image)?, level)
     }
 
     /// Every file of the series (Python `_DicomImage._member_paths`: the model's files).
@@ -72,31 +101,7 @@ impl FormatFile for DicomFile {
     }
 
     fn images(&self) -> Vec<ImageInfo> {
-        self.m.images.iter().enumerate().map(|(k, im)| {
-            let samples = self.samples(k);
-            let grid = im.levels.iter().all(|l| matches!(l.storage, Storage::Grid(_)));
-            ImageInfo {
-                name: match &im.naming {
-                    Naming::MainScan => self.stem.clone(),
-                    Naming::Own(name) => name.clone(),
-                },
-                index: im.index.clone(),
-                axes: "tczyx".into(),
-                native_axes: im.axes.to_string(),
-                samples,
-                dtype: im.dtype,
-                levels: im.levels.iter().map(|l| LevelInfo {
-                    shape: vec![1, l.shape[0] * samples, l.shape[1], l.shape[2], l.shape[3]],
-                    tile: l.tile(),
-                }).collect(),
-                own_name: match &im.naming { Naming::Own(n) => Some(n.clone()), Naming::MainScan => None },
-                main_scan: matches!(im.naming, Naming::MainScan),
-                role: im.role.map(String::from),
-                label: None,
-                attachment: im.role.is_some(),
-                unreadable: (!grid).then(|| "a level not stored on a tile grid".to_string()),
-            }
-        }).collect()
+        (0..self.m.images.len()).filter_map(|k| self.image_info(k)).collect()
     }
 
     fn warnings(&self) -> Vec<crate::Warning> {

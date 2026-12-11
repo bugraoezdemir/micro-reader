@@ -375,16 +375,23 @@ class Core:
         """Raise when member file *path* (opened as pages) is not part of this
         set, or has pages of another size or type.
 
-        It belongs when either check passes (Bugra, 2026-10-14): its own UUID
-        is the one the companion lists for it, or its ``BinaryOnly`` stub points
-        to this companion's UUID. Viventis writes a member UUID that differs
-        from the companion's entry, with a stub that points to the companion.
-        It is refused only when a check fails and none passes; without the
-        UUIDs to compare, its file name decides."""
+        It belongs when any check passes (Bugra, 2026-10-14 and 2026-12-11):
+        its own UUID is the one the companion lists for it, its ``BinaryOnly``
+        stub points to this companion's UUID, or its own UUID is this
+        companion's own. Viventis writes a member UUID that differs from the
+        companion's entry, with a stub that points to the companion; Yokogawa
+        CQ1 writes its MIP and Sum projections' TIFFs with the companion's XML
+        inside (its UUID) while listing another UUID for them. It is refused
+        only when a check fails and none passes; without the UUIDs to compare,
+        its file name decides."""
         listed = self.member_uuid.get(path)
         own, points_to = _own_uuids(member)
         checks = [None if not (a and b) else a == b
                   for a, b in ((own, listed), (points_to, self.uuid))]
+        # the third check only ever passes: a member is not refused for having a
+        # UUID of its own
+        if own and self.uuid and own == self.uuid:
+            checks.append(True)
         if False in checks and True not in checks:
             told = []
             if checks[0] is False:

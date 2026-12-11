@@ -47,7 +47,7 @@ def _write(folder, *, T=2, C=2, Z=3, order="XYZCT", layout="planes", images=1, o
     channel names and colours. *metadata_file*: what members' stubs point to;
     *dpi96*: members carry 96 dpi resolution tags. *own*: each member's own
     UUID "listed" (as in the companion),
-    "other" or None; *points_to*: its stub points to "this" companion,
+    "other", "companion" (the companion's own) or None; *points_to*: its stub points to "this" companion,
     "other", or None (no stub). *skip*: (image, file number) not written.
     *positions_xy*: {t: (x, y)} in um, the PositionX / Y of every plane of that
     timepoint (the field's centre), each image 1000 um further in x; every
@@ -77,7 +77,7 @@ def _write(folder, *, T=2, C=2, Z=3, order="XYZCT", layout="planes", images=1, o
         for g, flats in enumerate(groups):
             fname = f"img{im}_part{g:03d}.tif"
             listed = f"urn:uuid:member-{im}-{g}"
-            mine = {"listed": listed, "other": f"urn:uuid:else-{im}-{g}", None: None}[own]
+            mine = {"listed": listed, "other": f"urn:uuid:else-{im}-{g}", "companion": this, None: None}[own]
             target = {"this": this, "other": "urn:uuid:another-companion", None: None}[points_to]
             desc = _stub(mine, target, metadata_file) if (mine or target) else None
             pages = []
@@ -198,6 +198,8 @@ def test_missing_members_read_as_zeros_and_an_image_without_files_is_left_out(tm
     ("other", "this"),         # Viventis: another UUID, but its stub points here
     ("listed", "other"),       # the entry matches; the stub's other target is outvoted
     (None, None),              # no UUIDs: the file name decides
+    ("companion", None),       # Yokogawa CQ1 projections: the companion's own UUID
+    ("companion", "other"),    # ... which outvotes a stub's other target too
 ])
 def test_a_member_that_passes_a_check_belongs(tmp_path, own, points_to):
     path, data = _write(str(tmp_path), own=own, points_to=points_to)

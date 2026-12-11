@@ -244,6 +244,59 @@ pub fn sniffed(paths: &[PathBuf], said: &mut Said) -> Result<(Vec<PathBuf>, Vec<
     Ok((indices, images))
 }
 
+/// An OME companion's own UUID (its root `OME` element's) and whether it lists a file of
+/// its own under that same UUID; None for a file not named as a companion or without one.
+fn companion_uuid(path: &Path) -> Option<(String, bool)> {
+    if micro_reader_formats::rules::may_index("companion", &name_of(path)) != Some(true) {
+        return None;
+    }
+    let raw = std::fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&raw);
+    let at = text.find("<OME")?;
+    let end = at + text[at..].find('>')?;
+    let tag = &text[at..end];
+    let k = tag.find(" UUID=\"")? + " UUID=\"".len();
+    let uuid = tag[k..].split('"').next()?.trim().to_string();
+    if uuid.is_empty() {
+        return None;
+    }
+    let lists = text[end..].contains(&format!(">{uuid}</UUID>"));
+    Some((uuid, lists))
+}
+
+/// `found` (a folder's index files) with the main data first (Bugra, 2026-12-11): OME
+/// companions that share one UUID describe one acquisition, and the one that lists a
+/// file of its own under that UUID is its main data; the others, derived from it, are
+/// set aside (Yokogawa CQ1's `MeasurementResult.ome.xml` over its `MeasurementResultMIP`
+/// and `MeasurementResultSum` projections, which list their TIFFs under UUIDs of their
+/// own). -> (kept, set aside), each in `found`'s order.
+pub fn main_data(found: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let ids: Vec<Option<(String, bool)>> = found.iter().map(|p| companion_uuid(p)).collect();
+    let derived = |k: usize| match &ids[k] {
+        Some((uuid, false)) => {
+            let same: Vec<bool> = ids.iter().flatten().filter(|(u, _)| u == uuid).map(|(_, l)| *l).collect();
+            same.iter().filter(|l| **l).count() == 1
+        }
+        _ => false,
+    };
+    let (mut kept, mut aside) = (Vec::new(), Vec::new());
+    for (k, p) in found.into_iter().enumerate() {
+        if derived(k) { aside.push(p) } else { kept.push(p) }
+    }
+    (kept, aside)
+}
+
+/// The datasets derived from `main` that its folder holds (see [`main_data`]): the other
+/// OME companions there that share its UUID, when `main` is their main data. They open
+/// on their own; a viewer lists them with `main`.
+pub fn derived_sets(main: &Path) -> Vec<PathBuf> {
+    let Some((uuid, true)) = companion_uuid(main) else { return Vec::new() };
+    let Ok((files, _)) = listing(&micro_reader_formats::parts::abs_dirname(main)) else { return Vec::new() };
+    let others: Vec<PathBuf> = files.into_iter().filter(|p| !same_path(p, main)).collect();
+    let (_, aside) = main_data(std::iter::once(main.to_path_buf()).chain(others).collect());
+    aside.into_iter().filter(|p| companion_uuid(p).is_some_and(|(u, _)| u == uuid)).collect()
+}
+
 /// (index files, images) of `folder` itself, not its sub-folders, and its sub-folders.
 /// A plate folder holds every plane: index files are looked for by name first and only
 /// those are read; every file is sniffed only when there is none.
@@ -309,7 +362,7 @@ fn datasets_below(folder: &Path, depth: usize, out: &mut Vec<PathBuf>, stores: &
         }
         let (indices, images, _) = own_images(&sub, said)?;
         if !indices.is_empty() {
-            out.extend(indices);
+            out.extend(main_data(indices).0);
         } else if !images.is_empty() {
             out.extend(one_run(&sub, images, plates)?);
         } else if depth > 1 {
@@ -354,9 +407,15 @@ pub fn folder_image(folder: &Path, plates: bool, said: &mut Said) -> Result<Path
     }
     let (indices, images, _) = own_images(folder, said)?;
     let kind = if indices.is_empty() { "images" } else { "index files (plates, companions, image sets)" };
-    let found = if indices.is_empty() { one_run(folder, images, plates)? } else { indices };
+    let (found, aside) = if indices.is_empty() { (one_run(folder, images, plates)?, Vec::new()) } else { main_data(indices) };
     if found.len() == 1 {
-        return Ok(found.into_iter().next().unwrap());
+        let main = found.into_iter().next().unwrap();
+        if !aside.is_empty() {
+            said.push(("composite", format!(
+                "{} opens its main data {}; {} derived from it open on their own", text(folder),
+                repr(&name_of(&main)), listed(&aside, folder))));
+        }
+        return Ok(main);
     }
     if !found.is_empty() {
         return Err(Error::new(ErrorKind::Ambiguous, format!(
@@ -407,5 +466,39 @@ mod tests {
         assert!(listed(&names, Path::new(".")).ends_with(", ... (12 in all)"));
         let e = unrecognised(Path::new("x.ptu"));
         assert_eq!(e.message, "'x.ptu' is PicoQuant time-tagged (TTTR) photon data, which micro-reader does not read yet");
+    }
+
+    /// Yokogawa CQ1: the measurement's companion lists its TIFF under its own UUID; the
+    /// MIP and Sum projections' companions carry the same UUID and list their TIFFs under
+    /// others. The measurement is the main data; another acquisition stays beside it.
+    #[test]
+    fn main_data_before_what_is_derived_from_it() {
+        let dir = std::env::temp_dir().join(format!("micro-reader-main-data-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, own: &str, file: &str, listed: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("<?xml version=\"1.0\"?>\n<OME xmlns=\"http://www.openmicroscopy.org/Schemas/OME/2016-06\" \
+                UUID=\"urn:uuid:{own}\"><Image ID=\"Image:0\"><Pixels><TiffData><UUID FileName=\"{file}\">urn:uuid:{listed}</UUID>\
+                </TiffData></Pixels></Image></OME>")).unwrap();
+            p
+        };
+        let main = write("MeasurementResult.ome.xml", "a", "MeasurementResult.ome.tif", "a");
+        let mip = write("MeasurementResultMIP.ome.xml", "a", "MeasurementResultMIP.ome.tif", "b");
+        let sum = write("MeasurementResultSum.ome.xml", "a", "MeasurementResultSum.ome.tif", "c");
+        let other = write("Other.ome.xml", "d", "Other.ome.tif", "d");
+        let (kept, aside) = main_data(vec![main.clone(), mip.clone(), sum.clone(), other.clone()]);
+        assert_eq!((kept, aside), (vec![main.clone(), other.clone()], vec![mip.clone(), sum.clone()]));
+        assert_eq!(derived_sets(&main), vec![mip.clone(), sum.clone()]);
+        assert!(derived_sets(&mip).is_empty() && derived_sets(&other).is_empty());
+        // two companions of one UUID that both list a file under it: neither is set aside
+        let twin = write("Twin.ome.xml", "d", "Twin.ome.tif", "d");
+        assert_eq!(main_data(vec![other.clone(), twin.clone()]).1, Vec::<PathBuf>::new());
+        std::fs::remove_file(&other).unwrap();
+        std::fs::remove_file(&twin).unwrap();
+        // the folder opens its main data, saying what it set aside
+        let mut said = Said::new();
+        assert!(same_path(&folder_image(&dir, false, &mut said).unwrap(), &main));
+        assert!(said.iter().any(|(k, t)| *k == "composite" && t.contains("MeasurementResultMIP.ome.xml")), "{said:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

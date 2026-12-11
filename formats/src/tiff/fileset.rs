@@ -72,11 +72,19 @@ struct State {
     checked: std::collections::HashSet<u32>,
 }
 
+/// The set's files in the order first named, and each one's number: a plate of
+/// thousands of one-plane files looks its members up by path once per plane.
+#[derive(Default)]
+struct Files {
+    list: Vec<PathBuf>,
+    numbers: HashMap<PathBuf, u32>,
+}
+
 pub struct PlaneSet {
     pages: bool,
     limit: usize,
     /// every member file and every file the members read from (rows' FILE)
-    files: Mutex<Vec<PathBuf>>,
+    files: Mutex<Files>,
     checks: HashMap<PathBuf, MemberCheck>,
     images: Mutex<Vec<SetImage>>,
     state: Mutex<State>,
@@ -121,34 +129,36 @@ impl PlaneSet {
     }
 
     pub fn new(pages: bool, limit: usize, checks: HashMap<PathBuf, MemberCheck>, turbo: bool) -> Self {
-        PlaneSet { pages, limit: limit.max(1), files: Mutex::new(Vec::new()), checks,
+        PlaneSet { pages, limit: limit.max(1), files: Mutex::new(Files::default()), checks,
                    images: Mutex::new(Vec::new()), state: Mutex::new(State { open: Vec::new(), checked: Default::default() }),
                    turbo }
     }
 
     fn file(&self, path: &Path) -> u32 {
         let mut files = self.files.lock().unwrap();
-        if let Some(k) = files.iter().position(|f| f == path) {
-            return k as u32;
+        if let Some(&k) = files.numbers.get(path) {
+            return k;
         }
-        files.push(path.to_path_buf());
-        (files.len() - 1) as u32
+        let k = files.list.len() as u32;
+        files.list.push(path.to_path_buf());
+        files.numbers.insert(path.to_path_buf(), k);
+        k
     }
 
     /// Image `k`'s planes in (t, c, z) order: the plane, its member file and where in it
     /// (`PlaneImage._planes`, what `File.check_members` checks).
     pub fn image_planes(&self, k: usize) -> Vec<((i64, i64, i64), PathBuf, At)> {
-        let files = self.files.lock().unwrap().clone();
+        let files = self.files.lock().unwrap();
         let images = self.images.lock().unwrap();
         let Some(im) = images.get(k) else { return Vec::new() };
-        let mut out: Vec<_> = im.planes.iter().map(|(key, (f, at))| (*key, files[*f as usize].clone(), *at)).collect();
+        let mut out: Vec<_> = im.planes.iter().map(|(key, (f, at))| (*key, files.list[*f as usize].clone(), *at)).collect();
         out.sort_by_key(|(key, _, _)| *key);
         out
     }
 
     /// Every file the plans name so far (rows' FILE indexes into it).
     pub fn files(&self) -> Vec<PathBuf> {
-        self.files.lock().unwrap().clone()
+        self.files.lock().unwrap().list.clone()
     }
 
     /// Add an image: `planes` ((t, c, z), member path, IFD or None), each plane `rows` x
@@ -207,7 +217,7 @@ impl PlaneSet {
                 return Ok(m);
             }
         }
-        let path = self.files.lock().unwrap()[file as usize].clone();
+        let path = self.files.lock().unwrap().list[file as usize].clone();
         let shown = path.to_string_lossy().into_owned();
         let opts = Options { mosaic: false, all_levels: false, turbo: self.turbo, path_text: shown.clone(),
                              rename: if self.pages { vec![("sequence".into(), "z".into())] } else { Vec::new() } };
@@ -246,12 +256,17 @@ impl PlaneSet {
         Ok(m)
     }
 
-    /// `Core.check_member`: the member belongs when either UUID check passes; its
-    /// listed pages must have the companion's size and type.
+    /// `Core.check_member`: the member belongs when any UUID check passes (its own UUID
+    /// is the one listed for it, its `BinaryOnly` stub points to the companion, or its
+    /// own UUID is the companion's own: it embeds the companion's XML, as Yokogawa CQ1
+    /// writes its MIP and Sum projections); its listed pages must have the companion's
+    /// size and type.
     fn check(&self, path: &str, m: &Member, c: &MemberCheck) -> Result<()> {
         let (own, points_to) = m.model.own_uuids();
         let checks = [match (&own, &c.listed) { (Some(a), Some(b)) => Some(a == b), _ => None },
-                      match (&points_to, &c.companion_uuid) { (Some(a), Some(b)) => Some(a == b), _ => None }];
+                      match (&points_to, &c.companion_uuid) { (Some(a), Some(b)) => Some(a == b), _ => None },
+                      // only ever passes: a member with a UUID of its own is not refused for it
+                      match (&own, &c.companion_uuid) { (Some(a), Some(b)) if a == b => Some(true), _ => None }];
         if checks.contains(&Some(false)) && !checks.contains(&Some(true)) {
             let mut told = Vec::new();
             let none = |v: &Option<String>| v.clone().unwrap_or_else(|| "None".into());
@@ -348,7 +363,7 @@ impl PlaneSet {
                         continue;
                     };
                     let m = self.member(file)?;
-                    let path = self.files.lock().unwrap()[file as usize].to_string_lossy().into_owned();
+                    let path = self.files.lock().unwrap().list[file as usize].to_string_lossy().into_owned();
                     let (mk, page) = self.fit(&path, &m, at, samples, (rows, cols), &dtype, &name)?;
                     let im = &m.model.images[mk];
                     let mut reg: Vec<(u64, u64)> = Vec::new();
