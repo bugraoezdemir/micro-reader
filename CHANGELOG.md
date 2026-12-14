@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.7.2 (2026-12-14)
 
-Changes in micro-reader and in micro-reader-core (the Rust reader).
+Released with micro-reader-core 0.2.2; micro-reader-codecs is unchanged (0.0.8). Requires
+micro-reader-core `>=0.2.2,<0.3` (was `>=0.2.1,<0.3`): the fixes below are in the Rust reader.
 
 ### New
 
@@ -19,6 +20,37 @@ Changes in micro-reader and in micro-reader-core (the Rust reader).
   equals the companion's own UUID. CQ1's projection TIFFs embed their companion's XML
   and carry its UUID, while the companion lists them under fresh UUIDs; they were
   refused as "not in its set" and now open. The two earlier checks are unchanged.
+
+### Fixed
+
+- **An OME-TIFF holding its own plate opens without reading the whole file** (issue #40).
+  Since 0.6.0 the companion parser in Rust read the whole file to look at its first 4
+  bytes. With `plates=True`, the default, a Harmony stitched image of 8.2 GB was read
+  entirely in 78 s, at 8.2 GB of memory. Now opening reads its headers: 1 MB for a file of
+  583 MB, as with `plates=False`.
+- **Such a plate keeps the resolution levels the file stores** (issue #40). When every
+  plane its OME-XML lists is in the file itself (Harmony's stitched images, tifffile's
+  one-file plates), the plate's fields are now the TIFF reader's own images, with their
+  SubIFD levels. Before, they were read as a companion and had one level. Pixels and
+  metadata are those of `plates=False`. With `axes="native"`, a field now has the TIFF's
+  own axes, as with `plates=False`, instead of `tczyx`. A plate whose planes are in other
+  files (CQ1's `MeasurementResult.ome.tif`) is still read as a companion, with one level.
+- **A renamed OME-TIFF opens by its own UUID** (issue #40). An OME-TIFF that names itself
+  under the name it was written with, under its own UUID, failed with "none of its
+  images has any of its files" once renamed. When the file named is not there and the
+  UUID is the file's own, its planes are now read from the file itself, as Bio-Formats
+  matches files. A file of that name that is there is still read.
+- **Reads on a caller's thread pool no longer hang under a small memory limit.** The
+  read engine reserves a batch's memory and then waits for its own thread pool. A thread
+  of a caller's rayon pool (dyna's, through microgate) runs the caller's other reads
+  while it waits, and those reserved again on the same thread. With the budget full of
+  such batches, every thread waited for room only it could give back. micro-glancer hung
+  this way after a DICOM set the limit to 64 MB (found 2026-12-14). Now a thread that
+  already holds part of the budget does not wait for more: it takes the room, even above
+  the limit. A thread holding nothing still waits. The Python route's budget
+  (`_memory.reserve`) follows the same rule. Tests: `reader/tests/nested_reserve.rs`
+  (the rule, and the two-pool pattern that hung) and
+  `test_a_thread_that_holds_part_of_the_budget_does_not_wait_for_more`.
 
 ### Faster
 

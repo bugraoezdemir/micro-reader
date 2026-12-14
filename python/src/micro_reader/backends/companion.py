@@ -58,6 +58,7 @@ import threading
 import warnings
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
+from typing import NamedTuple
 from .._types import replace
 
 import numpy as np
@@ -197,8 +198,11 @@ class Core:
         #: Workplan MR33). Off for companion files, which hold no pixels, and for every
         #: route but plates=True on such a TIFF (backends/tiff.py _ome_plate)
         self.own_planes = own_planes
+        #: the OME-XML is an OME-TIFF's own (its first page), not a companion file's: the
+        #: root's UUID is then that TIFF's, which holds pixels (``_tiffdata``)
+        self.from_tiff = False
         try:
-            self.root = _ome_root(path)
+            self.root, self.from_tiff = _ome_root(path)
         except ET.ParseError as exc:
             raise CorruptFileError(f"{path!r}: not readable XML ({exc})") from None
         except OSError as exc:
@@ -213,6 +217,7 @@ class Core:
         self.member_pages: dict = {}
         #: (as written, as resolved) for absolute paths that did not exist
         self.moved: list = []
+        self._files: dict = {}                    # path -> os.path.isfile, while parsing
         self.series = [self._series(n, e) for n, e in enumerate(
             e for e in self.root if _local(e.tag) == "Image")]
         if not self.series:
@@ -274,6 +279,13 @@ class Core:
         else:
             listed = (uuid[0].text or "").strip() or None
             member = self._resolve(name)
+            if (self.from_tiff and listed and listed == self.uuid
+                    and not self._is_file(member)):
+                # the OME-TIFF's own UUID under a file name that is not there: the file
+                # was renamed after writing, and the UUID says the planes are its own
+                # (issue #40; as Bio-Formats matches by UUID). A file of that name that is
+                # there wins (CQ1's projections carry the main data's XML, UUID and all)
+                member = os.path.normpath(os.path.abspath(self.path))
         try:
             first = series.flat(int(data.get("FirstT", 0)), int(data.get("FirstC", 0)),
                                  int(data.get("FirstZ", 0)))
@@ -360,6 +372,13 @@ class Core:
                         "places": places})
         return out
 
+    def _is_file(self, path: str) -> bool:
+        """``os.path.isfile``, asked once per path (a plate's XML names one file
+        thousands of times)."""
+        if path not in self._files:
+            self._files[path] = os.path.isfile(path)
+        return self._files[path]
+
     def _resolve(self, name: str) -> str:
         """A member path: as written, relative to the companion; an absolute
         path that does not exist falls back to its name in this folder."""
@@ -422,13 +441,13 @@ FALLBACK_ENCODINGS = ("cp1252", "latin-1")
 
 
 def _ome_root(path: str):
-    """The OME-XML root of *path*: a companion file's own XML, or -- when a
-    ``BinaryOnly`` stub's ``MetadataFile`` is an OME-TIFF holding the full
-    XML -- the XML of that TIFF's first page."""
+    """(The OME-XML root of *path*, whether it came from a TIFF): a companion file's
+    own XML, or -- when a ``BinaryOnly`` stub's ``MetadataFile`` is an OME-TIFF
+    holding the full XML -- the XML of that TIFF's first page."""
     with builtins.open(path, "rb") as fh:
         magic = fh.read(4)
     if magic not in TIFF_MAGIC:
-        return _xml_file_root(path)
+        return _xml_file_root(path), False
     import tifffile
     try:
         with tifffile.TiffFile(path, **PLAIN_PAGES) as tif:
@@ -437,7 +456,7 @@ def _ome_root(path: str):
         raise CorruptFileError(f"{path!r}: {exc}") from None
     if "<OME" not in text:
         raise CorruptFileError(f"{path!r}: a TIFF without OME-XML in its first page")
-    return ET.fromstring(text)
+    return ET.fromstring(text), True
 
 
 def _xml_file_root(path: str):
@@ -879,6 +898,54 @@ class _CompanionFile(File):
     def close(self) -> None:
         super().close()
         self._members.close()
+
+
+class OwnPlate(NamedTuple):
+    """The plate of an OME-TIFF whose every plane is its own (``own_plate``), to put
+    on the images the TIFF backend makes of it."""
+    #: {series number: its plate index}
+    index: dict
+    plates: list
+    #: {series number: (t, c, z, y, x)} of every series with planes
+    shapes: dict
+
+
+def own_plate(path: str):
+    """``plates=True`` on an OME-TIFF whose own OME-XML has a ``Plate`` and lists only
+    planes of the file itself (Harmony's stitched images, tifffile's one-file plates):
+    the plate as an ``OwnPlate``, for the TIFF backend's own images of the file, which
+    keep the resolution levels it stores (issue #40: read as a companion, the plate had
+    one level, and Harmony stores three). None when a plane is in another file (CQ1's
+    master: read as a companion) or no image is in a plate. One parse, shared with the
+    companion route."""
+    own = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+    cls = _rust_companion()
+    if cls is not None:
+        try:
+            cf = cls(os.path.abspath(path), True, 4, False, _turbo())
+        except ValueError:
+            return None                     # XML the companion route cannot read
+        if not cf.has_places() or any(os.path.normcase(os.path.normpath(m)) != own
+                                      for m in cf.members):
+            return None
+        found = _rust_call(cf.file, path, True, None)
+        _rust_warn(found["warnings"])
+        return OwnPlate({e["series"]: dict(e["index"]) for e in found["images"]
+                         if "well" in dict(e["index"])},
+                        _rust_plates(found),
+                        {e["series"]: tuple(e["shape"]) for e in found["images"]})
+    try:
+        core = load(path, own_planes=True)
+    except (CorruptFileError, UnsupportedFormatError):
+        return None
+    if any(os.path.normcase(m) != own for m in core.member_pages):
+        return None
+    held = [s for s in core.series if s.planes]
+    index, plates = _plate_index(core, held)
+    if not index:
+        return None
+    return OwnPlate(index, plates, {s.number: (s.sizes["t"], s.sizes["c"], s.sizes["z"],
+                                               s.sizes["y"], s.sizes["x"]) for s in held})
 
 
 def _plate_index(core: Core, held, plan: list = None) -> tuple:

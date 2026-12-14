@@ -4,6 +4,8 @@ or one multi-page file per timepoint."""
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import types
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -1135,7 +1137,111 @@ def test_a_one_file_ome_tiff_plate_whose_planes_name_no_file_is_a_plate(tmp_path
         (well,) = plate.wells
         assert well.name == "B3" and [x.index for x in well.fields] == [0, 1]
         for field, want in zip(well.fields, data):
-            np.testing.assert_array_equal(np.asarray(field.image[0, 0, 0]), want)
+            # the TIFF's own images (issue #40): its own axes, "yx" for one plane
+            np.testing.assert_array_equal(np.asarray(field.image[...]).reshape(Y, X), want)
+
+
+def _stitched(path, planes=3, uuid="urn:uuid:stitched", written_as=None, size=(2 * Y, 2 * X)):
+    """A one-file OME-TIFF plate as Harmony writes a stitched image (issue #40): one
+    image of well G5 with a ``<Plate>``, every TiffData naming the file itself
+    (*written_as*: the name it was written under) with the root's UUID, and a level of
+    half size in each page's SubIFD. -> (full planes, half planes)."""
+    name = written_as or os.path.basename(path)
+    full = [RNG.integers(0, 4000, size).astype("u2") for _ in range(planes)]
+    half = [p[::2, ::2].copy() for p in full]
+    tiffdata = "".join(f'<TiffData IFD="{z}" FirstZ="{z}" PlaneCount="1"><UUID FileName="{name}">{uuid}'
+                       f'</UUID></TiffData>' for z in range(planes))
+    xml = (f'<OME xmlns="{NS}" UUID="{uuid}"><Plate ID="Plate:0" Name="stitched" Rows="8" Columns="12">'
+           f'<Well ID="Well:0" Row="6" Column="4"><WellSample ID="WellSample:0:1" Index="1">'
+           f'<ImageRef ID="Image:0"/></WellSample></Well></Plate><Image ID="Image:0"><Pixels ID="Pixels:0" '
+           f'DimensionOrder="XYZCT" Type="uint16" SizeX="{size[1]}" SizeY="{size[0]}" SizeZ="{planes}" SizeC="1" '
+           f'SizeT="1" PhysicalSizeX="0.5" PhysicalSizeY="0.5"><Channel ID="Channel:0:0" '
+           f'SamplesPerPixel="1"/>{tiffdata}</Pixels></Image></OME>')
+    with tifffile.TiffWriter(path, bigtiff=True) as tw:
+        for z in range(planes):
+            tw.write(full[z], subifds=1, description=xml.encode("utf-8") if z == 0 else None, metadata=None,
+                     photometric="minisblack")
+            tw.write(half[z], subfiletype=1, metadata=None, photometric="minisblack")
+    return full, half
+
+
+def _stitched_well(f):
+    (plate,) = f.plates
+    (well,) = plate.wells
+    assert (plate.name, well.name) == ("stitched", "G5")
+    (field,) = well.fields
+    return field.image
+
+
+def test_a_one_file_ome_tiff_plate_keeps_the_levels_it_stores(tmp_path):
+    """Issue #40: Harmony's stitched OME-TIFF holds a plate and its lower resolutions in
+    SubIFDs. Read as a companion, the plate had one level; it now has the TIFF's own
+    images, every level, with the same pixels and metadata as plates=False."""
+    path = str(tmp_path / "G5_F1.ome.tiff")
+    full, half = _stitched(path)
+    with micro_reader.open(path, plates=True) as f, micro_reader.open(path, plates=False) as g:
+        image, alone = _stitched_well(f), g.images[0]
+        assert (f.backend, f.format) == ("tiff", "ome-tiff")
+        assert [lv.shape for lv in image.resolutions] == [lv.shape for lv in alone.resolutions]
+        assert len(image.resolutions) == 2
+        assert image.index == {"plate": 0, "acquisition": 0, "well": 0, "field": 0, "resolution": 0}
+        assert image.resolutions[1].index["resolution"] == 1
+        assert image.metadata.pixel_sizes == alone.metadata.pixel_sizes
+        np.testing.assert_array_equal(np.asarray(image[...]).reshape(-1, 2 * Y, 2 * X), np.stack(full))
+        np.testing.assert_array_equal(np.asarray(image.resolutions[1][...]).reshape(-1, Y, X), np.stack(half))
+
+
+def test_a_renamed_one_file_plate_opens_by_its_own_uuid(tmp_path):
+    """Issue #40: a stitched OME-TIFF renamed after writing names itself under its old
+    name, with its own UUID: that UUID says the planes are its own (as Bio-Formats
+    matches files). It opened with 'none of its images has any of its files'."""
+    path = str(tmp_path / "renamed.ome.tiff")
+    full, _half = _stitched(path, written_as="written.ome.tiff")
+    with micro_reader.open(path, plates=True) as f:
+        image = _stitched_well(f)
+        assert len(image.resolutions) == 2
+        np.testing.assert_array_equal(np.asarray(image[...]).reshape(-1, 2 * Y, 2 * X), np.stack(full))
+    with micro_reader.open(path, multifile=False) as f:
+        np.testing.assert_array_equal(np.asarray(f.images[0][...]).reshape(-1, 2 * Y, 2 * X), np.stack(full))
+
+
+def test_a_file_its_xml_names_is_read_when_it_is_there(tmp_path):
+    """The own-UUID rule applies only to a name that is not there: CQ1 writes its
+    projections with the main data's OME-XML, UUID and all, naming the main data's
+    file. When the file named is there, its planes are read, as before issue #40."""
+    main = str(tmp_path / "written.ome.tiff")
+    named, _half = _stitched(main)
+    copy = str(tmp_path / "projection.ome.tiff")
+    _stitched(copy, written_as="written.ome.tiff")                      # other pixels
+    with micro_reader.open(copy, plates=True) as f:
+        image = _stitched_well(f)
+        np.testing.assert_array_equal(np.asarray(image[...]).reshape(-1, 2 * Y, 2 * X), np.stack(named))
+
+
+_READS = r'''
+import sys, psutil, micro_reader
+p = psutil.Process()
+counted = (lambda: p.io_counters().read_bytes) if sys.platform == "win32" else (lambda: p.io_counters().read_chars)
+with micro_reader.open(sys.argv[1], plates=False) as f:         # what the first open loads
+    f.images[0].metadata
+before = counted()
+with micro_reader.open(sys.argv[1], plates=True) as f:
+    assert f.plates and len(f.images[0].resolutions) == 2
+print(counted() - before)
+'''
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="psutil has no I/O counters on macOS")
+def test_opening_a_one_file_ome_tiff_plate_reads_only_its_headers(tmp_path):
+    """Issue #40: opening the plate of a one-file OME-TIFF read the whole file (8.2 GB
+    for a Harmony stitched image; the companion parser read it all to look at its first 4
+    bytes). Measured in a fresh process: well under the file's size."""
+    pytest.importorskip("psutil")
+    path = str(tmp_path / "G5_F1.ome.tiff")
+    _stitched(path, planes=48, size=(512, 512))                         # 30 MB
+    size = os.path.getsize(path)
+    out = subprocess.run([sys.executable, "-c", _READS, path], capture_output=True, text=True, check=True)
+    assert int(out.stdout.split()[-1]) < size // 10, (out.stdout, size)
 
 
 def test_a_one_file_ome_tiff_plate_without_plates_reads_as_series(tmp_path):

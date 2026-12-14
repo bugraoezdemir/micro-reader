@@ -10,7 +10,8 @@
 //! - Every other block is decoded whole and reserves its size ([`reserve`]) while it is
 //!   decoded: the blocks in flight never exceed [`limit`] together, whichever threads
 //!   decode them; a decode that does not fit waits until others finish. A single block
-//!   above the limit is an error ([`too_large`]).
+//!   above the limit is an error ([`too_large`]). A thread that already holds part of
+//!   the budget never waits for more (see [`reserve`]).
 //!
 //! Size: [`set_limit`], else the `MICRO_READER_MEMORY_LIMIT` environment variable, else a
 //! quarter of the computer's memory. The limit is per process.
@@ -221,28 +222,47 @@ pub fn too_large(what: &str, nbytes: usize) -> Error {
 }
 
 /// `nbytes` of the budget held while a block is decoded whole; given back when dropped.
+/// It belongs to the thread that reserved it (it is not `Send`).
 pub struct Reservation {
     nbytes: usize,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+thread_local! {
+    /// What this thread holds of the budget now.
+    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Hold `nbytes` of the budget (`what`: the block, for the error); waits while the
 /// blocks in flight leave too little.
+///
+/// A thread that already holds part of the budget does not wait: it takes the room even
+/// above the limit. Waiting there could wait for itself. The read engine reserves a
+/// batch's memory and then waits for its thread pool; a thread of another rayon pool (a
+/// caller's, such as dyna's) runs that pool's other jobs while it waits, and when one of
+/// them reads again it reserves on the same thread, below the batch's own reservation.
+/// With the budget full of such batches, every thread would wait for room only it can
+/// give back (found 2026-12-14: micro-glancer reading through dyna's threads under a
+/// 64 MB limit). The overshoot is bounded by the reads one thread nests.
 pub fn reserve(nbytes: usize, what: &str) -> Result<Reservation> {
     if !fits(nbytes) {
         return Err(too_large(what, nbytes));
     }
     let lim = limit();
+    let nested = HELD.with(|h| h.get() > 0);
     let mut b = budget();
-    while b.reserved > 0 && b.reserved + nbytes > lim {
+    while !nested && b.reserved > 0 && b.reserved + nbytes > lim {
         b = ROOM.wait(b).unwrap_or_else(|p| p.into_inner());
     }
     b.reserved += nbytes;
     b.peak = b.peak.max(b.reserved);
-    Ok(Reservation { nbytes })
+    HELD.with(|h| h.set(h.get() + nbytes));
+    Ok(Reservation { nbytes, _thread: std::marker::PhantomData })
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        HELD.with(|h| h.set(h.get().saturating_sub(self.nbytes)));
         budget().reserved -= self.nbytes;
         ROOM.notify_all();
     }

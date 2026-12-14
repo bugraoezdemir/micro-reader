@@ -117,6 +117,9 @@ pub struct Plate {
 pub struct Core {
     pub path: PathBuf,
     pub own_planes: bool,
+    /// the OME-XML is an OME-TIFF's own (its first page description), not a companion
+    /// file's: the root's UUID is then that TIFF's, which holds pixels (`own_member`)
+    pub from_tiff: bool,
     /// the root's UUID
     pub uuid: Option<String>,
     pub folder: PathBuf,
@@ -143,6 +146,8 @@ pub struct Core {
     /// summarised the whole XML again (eubi's join of 4,000 stubs: 27 ms and 0.4 MB
     /// per open member, 1,024 members open)
     pub summary: std::sync::OnceLock<Option<std::sync::Arc<crate::tiff::omexml::OmeSummary>>>,
+    /// member path -> whether it was a file, while parsing (`is_file_cached`)
+    pub is_file: std::collections::HashMap<PathBuf, bool>,
 }
 
 use crate::parts::normpath;
@@ -207,19 +212,30 @@ fn decode_xml(raw: &[u8]) -> (String, Option<(String, String, String)>) {
     }
 }
 
-/// The OME-XML of `path`: the file's own, or an OME-TIFF's first page description.
-fn ome_text(path: &Path) -> Result<(String, Option<(String, String, String)>)> {
-    let raw = std::fs::read(path).map_err(|e| corrupt(format!("{}: {e}", quoted(path))))?;
-    if raw.len() >= 4 && matches!(&raw[..4], b"II*\0" | b"MM\0*" | b"II+\0" | b"MM\0+") {
+/// The OME-XML of `path`: the file's own, or an OME-TIFF's first page description ->
+/// (text, fallback encoding used, whether it came from a TIFF). A TIFF is told by its
+/// first 4 bytes and only its first page is read: before (0.6.0 to 0.7.1) the whole file
+/// was read to look at those 4 bytes, 8.2 GB for a Harmony stitched image (issue #40).
+fn ome_text(path: &Path) -> Result<(String, Option<(String, String, String)>, bool)> {
+    let fail = |e: std::io::Error| corrupt(format!("{}: {e}", quoted(path)));
+    let mut magic = [0u8; 4];
+    let n = {
+        use std::io::Read;
+        let f = std::fs::File::open(path).map_err(fail)?;
+        f.take(4).read(&mut magic).map_err(fail)?
+    };
+    if n == 4 && matches!(&magic, b"II*\0" | b"MM\0*" | b"II+\0" | b"MM\0+") {
         let (header, ifd, m) = crate::tiff::structure::open_first(path).map_err(|e| corrupt(format!("{}: {}", quoted(path), e.message)))?;
         let r = m.reader(header);
         let text = ifd.map(|i| crate::tiff::page::page(&r, &i, 0, false, false, false).description).unwrap_or_default();
         if !text.contains("<OME") {
             return Err(corrupt(format!("{}: a TIFF without OME-XML in its first page", quoted(path))));
         }
-        return Ok((text, None));
+        return Ok((text, None, true));
     }
-    Ok(decode_xml(&raw))
+    let raw = std::fs::read(path).map_err(fail)?;
+    let (text, fallback) = decode_xml(&raw);
+    Ok((text, fallback, false))
 }
 
 /// `_page_count`: the pages of a member (1 when it is missing).
@@ -248,7 +264,7 @@ fn dtype_of(kind: &str) -> Option<&'static str> {
 
 pub fn open(path: &Path, own_planes: bool) -> Result<Core> {
     let at = quoted(path);
-    let (text, fallback) = ome_text(path)?;
+    let (text, fallback, from_tiff) = ome_text(path)?;
     let body = strip_declaration(&text).to_string();
     let opt = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
     let doc = roxmltree::Document::parse_with_options(&body, opt).map_err(|e| corrupt(format!("{at}: not readable XML ({e})")))?;
@@ -259,10 +275,10 @@ pub fn open(path: &Path, own_planes: bool) -> Result<Core> {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let folder = abs.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut core = Core {
-        path: path.to_path_buf(), own_planes, uuid: root.attribute("UUID").map(str::to_string), folder: folder.clone(),
+        path: path.to_path_buf(), own_planes, from_tiff, uuid: root.attribute("UUID").map(str::to_string), folder: folder.clone(),
         xml: body.clone(), fallback, fallback_told: Default::default(), members: Vec::new(), member_uuid: Vec::new(), member_pages: Vec::new(),
         moved: Vec::new(), member_at: std::collections::HashMap::new(), series: Vec::new(), plates: Ok(Vec::new()),
-        summary: Default::default(),
+        summary: Default::default(), is_file: Default::default(),
     };
     for (number, element) in root.children().filter(|n| n.is_element() && local(n) == "Image").enumerate() {
         let s = series(&mut core, number, element, &at)?;
@@ -297,6 +313,12 @@ fn resolve(core: &mut Core, name: &str) -> PathBuf {
         return here;
     }
     path
+}
+
+/// Whether `path` is a file, asked once per path in a parse (a plate's XML names one file
+/// thousands of times).
+fn is_file_cached(core: &mut Core, path: &Path) -> bool {
+    *core.is_file.entry(path.to_path_buf()).or_insert_with(|| path.is_file())
 }
 
 fn series(core: &mut Core, number: usize, element: roxmltree::Node, at: &str) -> Result<Series> {
@@ -367,7 +389,14 @@ fn tiffdata(core: &mut Core, s: &mut Series, data: roxmltree::Node, place: &str)
         None => return Err(corrupt(format!("{place}: a TiffData names no file (a companion holds no pixels of its own)"))),
         Some(name) => {
             let listed = (!uuid_text.is_empty()).then_some(uuid_text);
-            let member = resolve(core, &name);
+            let mut member = resolve(core, &name);
+            if core.from_tiff && listed.is_some() && listed == core.uuid && !is_file_cached(core, &member) {
+                // the OME-TIFF's own UUID under a file name that is not there: the file was
+                // renamed after writing, and the UUID says the planes are its own (issue #40;
+                // as Bio-Formats matches by UUID). A file of that name that is there wins
+                // (CQ1's projections carry the main data's XML, UUID and all)
+                member = normpath(&std::path::absolute(&core.path).unwrap_or_else(|_| core.path.clone()));
+            }
             (name, listed, member)
         }
     };
