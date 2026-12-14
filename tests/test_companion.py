@@ -1235,10 +1235,13 @@ print(counted() - before)
 def test_opening_a_one_file_ome_tiff_plate_reads_only_its_headers(tmp_path):
     """Issue #40: opening the plate of a one-file OME-TIFF read the whole file (8.2 GB
     for a Harmony stitched image; the companion parser read it all to look at its first 4
-    bytes). Measured in a fresh process: well under the file's size."""
+    bytes). Measured in a fresh process: well under the file's size. Few, large planes:
+    reading the headers costs a buffer per IFD, and Python 3.14's default buffer is 128 KiB
+    (8 KiB before), so a file of many small planes reads a large share of itself in headers
+    alone (48 planes of 512 x 512: 19 of 31 MB on the Python route)."""
     pytest.importorskip("psutil")
     path = str(tmp_path / "G5_F1.ome.tiff")
-    _stitched(path, planes=48, size=(512, 512))                         # 30 MB
+    _stitched(path, planes=8, size=(2048, 2048))                        # 80 MB, 16 IFDs
     size = os.path.getsize(path)
     out = subprocess.run([sys.executable, "-c", _READS, path], capture_output=True, text=True, check=True)
     assert int(out.stdout.split()[-1]) < size // 10, (out.stdout, size)
