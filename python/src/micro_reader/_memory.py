@@ -13,7 +13,8 @@ an ND2 "lossless" frame, a whole PNG ...).
   ``memory_limit()`` together, whichever threads decode them (a caller's
   own threads as well as the decode pool); a decode that does not fit
   waits until others finish.  A single block above the limit raises
-  ``MemoryLimitError``.
+  ``MemoryLimitError``.  A thread that already holds part of the budget
+  never waits for more (see ``reserve``).
 
 Size: ``set_memory_limit(n)`` (bytes, or a string such as ``"8GB"``), else
 the ``MICRO_READER_MEMORY_LIMIT`` environment variable, else a quarter of
@@ -106,6 +107,8 @@ STREAM_THRESHOLD = 16 << 20
 _reserved = 0
 _peak_reserved = 0
 _room = threading.Condition()
+#: what each thread holds of the budget now (``reserve``)
+_held = threading.local()
 
 
 def should_stream(nbytes: int) -> bool:
@@ -121,7 +124,12 @@ def fits(nbytes: int) -> bool:
 
 class reserve:
     """``with reserve(nbytes):`` -- hold *nbytes* of the budget while a block
-    is decoded whole; waits while the blocks in flight leave too little."""
+    is decoded whole; waits while the blocks in flight leave too little.
+
+    A thread that already holds part of the budget does not wait: it takes
+    the room even above the limit, since it would wait for room it holds
+    itself (the Rust reader's rule, where a thread of a caller's rayon pool
+    runs other reads while it waits for the engine's pool)."""
 
     def __init__(self, nbytes: int, what: str = "a block"):
         self.nbytes, self.what = int(nbytes), what
@@ -130,15 +138,18 @@ class reserve:
         global _reserved, _peak_reserved
         if not fits(self.nbytes):
             raise too_large(self.what, self.nbytes)
+        nested = getattr(_held, "nbytes", 0) > 0
         with _room:
-            while _reserved and _reserved + self.nbytes > memory_limit():
+            while not nested and _reserved and _reserved + self.nbytes > memory_limit():
                 _room.wait()
             _reserved += self.nbytes
             _peak_reserved = max(_peak_reserved, _reserved)
+        _held.nbytes = getattr(_held, "nbytes", 0) + self.nbytes
         return self
 
     def __exit__(self, *exc):
         global _reserved
+        _held.nbytes = max(0, getattr(_held, "nbytes", 0) - self.nbytes)
         with _room:
             _reserved -= self.nbytes
             _room.notify_all()

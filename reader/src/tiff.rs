@@ -51,6 +51,10 @@ pub struct TiffFile {
     files: Mutex<HashMap<usize, u64>>,
     /// what opening warned about before the model (a stub's metadata file not followed)
     early: Vec<crate::Warning>,
+    /// per listed image: its plate index, when its OME-XML places it in a plate (an
+    /// OME-TIFF whose planes are all its own, opened with `plates`: `put_plate`)
+    plate_index: Vec<Option<Vec<(&'static str, i64)>>>,
+    plates: Vec<crate::Plate>,
 }
 
 fn refused(path: &str, what: &str) -> Error {
@@ -61,6 +65,11 @@ fn refused(path: &str, what: &str) -> Error {
 /// The size of the image's `s` axis (1 without one).
 fn samples(im: &TImage) -> usize {
     im.axes.chars().position(|a| a == 's').map_or(1, |p| im.shape[p] as usize)
+}
+
+/// An image's shape over (t, c, z, y, x), its samples not folded (the OME-XML's sizes).
+fn stored_shape(im: &TImage) -> [u64; 5] {
+    CANONICAL.map(|a| im.axes.chars().position(|x| x == a).map_or(1, |p| im.shape[p]))
 }
 
 /// An image's shape over (t, c, z, y, x), its samples folded into c.
@@ -118,6 +127,7 @@ impl TiffFile {
         let mm = st.ifds.first().filter(|i| i.tags.iter().any(|t| t.code == 51123)).map(|_| kinds::mm_header(&r));
         let kinds = series::kinds_with(&r, &st, path, &pages, mm.as_ref());
         let mut early_warnings: Vec<crate::Warning> = Vec::new();
+        let mut own_plate: Option<crate::companion::OwnPlate> = None;
         if !companion {
             // a member: read as the TIFF it is
         } else if kinds.contains(&"ome") {
@@ -173,10 +183,14 @@ impl TiffFile {
                 Ok(None) => {}
             }
             // a plate its own OME-XML describes: read as the companion it is
-            // (`tiff._ome_plate`); without one placed image, as a TIFF
+            // (`tiff._ome_plate`); without one placed image, as a TIFF. When every plane
+            // is the file's own, the images below with the plate put on (`put_plate`)
             if options.plates && options.multifile && xml.contains("<Plate") {
-                if let Some(f) = crate::companion::CompanionFile::ome_plate(path)? {
-                    return Ok(Opened::Plate(Box::new(f)));
+                own_plate = crate::companion::own_plate(path)?;
+                if own_plate.is_none() {
+                    if let Some(f) = crate::companion::CompanionFile::ome_plate(path)? {
+                        return Ok(Opened::Plate(Box::new(f)));
+                    }
                 }
             }
         } else if options.multifile {
@@ -218,8 +232,52 @@ impl TiffFile {
             let p = &model.images[k].pyramid;
             if p.is_empty() { vec![k] } else { p.clone() }
         }).collect();
-        Ok(Opened::File(Box::new(Self { model, path: text, listed, levels, files: Mutex::new(HashMap::new()),
-                                        early: early_warnings })))
+        let n = listed.len();
+        let mut file = Self { model, path: text, listed, levels, files: Mutex::new(HashMap::new()),
+                              early: early_warnings, plate_index: vec![None; n], plates: Vec::new() };
+        if let Some(plan) = own_plate {
+            if !file.put_plate(plan) {
+                // the images do not match the OME-XML's: the plate read as the companion
+                // it is, as before
+                if let Some(f) = crate::companion::CompanionFile::ome_plate(path)? {
+                    return Ok(Opened::Plate(Box::new(f)));
+                }
+            }
+        }
+        Ok(Opened::File(Box::new(file)))
+    }
+
+    /// The plate of an OME-TIFF whose every plane is its own (`companion::own_plate`) put
+    /// on its images (Python `tiff._put_plate`): each image of a field takes its plate
+    /// index, its levels with it (issue #40), and the images go in plate order, as the
+    /// companion reader gives them. False, nothing changed, when the images are not the
+    /// OME-XML's (a series left out, another shape).
+    fn put_plate(&mut self, plan: crate::companion::OwnPlate) -> bool {
+        let series_of = |im: &TImage| im.index.iter().find(|(k, _)| *k == "series").map(|(_, v)| *v as usize);
+        let mut at: HashMap<usize, usize> = HashMap::new();
+        for (k, &m) in self.listed.iter().enumerate() {
+            match series_of(&self.model.images[m]) {
+                Some(s) if !at.contains_key(&s) => { at.insert(s, k); }
+                _ => return false,
+            }
+        }
+        if plan.shapes.iter().any(|(s, shape)| at.get(s).is_none_or(|&k| stored_shape(&self.model.images[self.listed[k]]) != *shape)) {
+            return false;
+        }
+        let mut index: Vec<Option<Vec<(&'static str, i64)>>> = vec![None; self.listed.len()];
+        for (s, ix) in plan.index {
+            index[at[&s]] = Some(ix);
+        }
+        let mut order: Vec<usize> = (0..self.listed.len()).collect();
+        let series: Vec<usize> = self.listed.iter().map(|&m| series_of(&self.model.images[m]).unwrap_or(0)).collect();
+        order.sort_by_key(|&k| (index[k].is_none(), index[k].as_ref().map(|v| v.iter().map(|x| x.1).collect::<Vec<_>>())
+            .unwrap_or_default(), series[k]));
+        self.listed = order.iter().map(|&k| self.listed[k]).collect();
+        self.levels = order.iter().map(|&k| self.levels[k].clone()).collect();
+        self.plate_index = order.iter().map(|&k| index[k].clone()).collect();
+        self.plates = plan.plates;
+        self.early.extend(plan.warnings);
+        true
     }
 
     /// The engine's number of the model's file `k`, opened now if not yet.
@@ -348,12 +406,17 @@ impl FormatFile for TiffFile {
     }
 
     fn images(&self) -> Vec<ImageInfo> {
-        self.listed.iter().zip(&self.levels).map(|(&k, levels)| {
+        self.listed.iter().zip(&self.levels).zip(&self.plate_index).map(|((&k, levels), plate)| {
             let im = &self.model.images[k];
             let dt = crate::dtype_of(im.dtype);
+            // a plate's field: its plate index, the model's "resolution" kept
+            let index = match plate {
+                Some(p) => p.iter().copied().chain(im.index.iter().copied().filter(|(n, _)| *n == "resolution")).collect(),
+                None => im.index.clone(),
+            };
             ImageInfo {
                 name: im.name.clone(),
-                index: im.index.clone(),
+                index,
                 axes: "tczyx".into(),
                 native_axes: im.axes.clone(),
                 samples: samples(im),
@@ -400,6 +463,11 @@ impl FormatFile for TiffFile {
                       // when it reads the metadata)
                       warnings: m.warnings.into_iter().map(|t| crate::Warning::new(crate::Category::User, t)).collect(),
                       ..Default::default() })
+    }
+
+    /// The plate its OME-XML describes (`put_plate`); none otherwise.
+    fn plates(&self) -> Vec<crate::Plate> {
+        self.plates.clone()
     }
 
     /// `_tiff_model._declare_coordinate_systems`: "stage" for an OME-TIFF, "slide" for

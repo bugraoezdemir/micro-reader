@@ -1755,7 +1755,10 @@ def _ome_plate(tif, path: str):
     (backends/companion.py: plates, wells, fields), when that reader can read
     it; else None, and it reads as before, without a plate.  A plane that names no
     file is one of this file's own (as tifffile writes a one-file OME-TIFF; Workplan
-    MR33).  Takes over *tif* (closed) when it returns the file."""
+    MR33).  Takes over *tif* (closed) when it returns the file.  When every plane is
+    the file's own (Harmony's stitched images) it returns the plate only
+    (``companion.OwnPlate``): the TIFF backend makes the images, with the levels the
+    file stores, and ``_put_plate`` places them (issue #40)."""
     if tif.is_micromanager or "<Plate" not in (tif.ome_metadata or ""):
         return None
     from . import companion as ome_set
@@ -1774,6 +1777,16 @@ def _ome_plate(tif, path: str):
             return None                 # XML the companion route cannot read
         if not any(plate["places"] for plate in core.plates()):
             return None
+    plan = ome_set.own_plate(path)
+    if plan is not None:
+        return plan                     # every plane its own: the TIFF's images (_put_plate)
+    return _companion_plate(tif, path)
+
+
+def _companion_plate(tif, path: str):
+    """The plate of an OME-TIFF read as the companion its OME-XML is, or None (it reads
+    without a plate). Takes over *tif* (closed) when it returns the file."""
+    from . import companion as ome_set
     try:
         found = ome_set._CompanionFile(path, plates=True, own_planes=True)
     except ome_set.NotInItsSet:
@@ -1781,6 +1794,50 @@ def _ome_plate(tif, path: str):
     tif.close()
     found.backend, found.format = NAME, "ome-tiff"
     return found
+
+
+def _tczyx(image) -> tuple:
+    sizes = dict(zip(image.axes, image.shape))
+    return tuple(sizes.get(a, 1) for a in "tczyx")
+
+
+def _put_plate(file, plan, path):
+    """*file*, the TIFF backend's images of an OME-TIFF whose every plane is its own,
+    with the plate of its OME-XML (``companion.own_plate``): each image of a field takes
+    its plate index, its resolution levels with it (issue #40), and the images go in
+    plate order as the companion route gives them. When the images do not match the
+    OME-XML's (a series left out, another shape), the file reads as the companion
+    instead, as before."""
+    bases = [im for im in file.images if im.level == 0]
+    by_series = {}
+    for im in bases:
+        n = im.index.get("series")
+        if n is None or n in by_series:
+            by_series = None
+            break
+        by_series[n] = im
+    if by_series is None or any(n not in by_series or _tczyx(by_series[n]) != tuple(shape)
+                                for n, shape in plan.shapes.items()):
+        file.close()
+        from . import companion as ome_set
+        found = ome_set._CompanionFile(path, plates=True, own_planes=True)
+        found.backend, found.format = NAME, "ome-tiff"
+        return found
+    order = {}
+    for n, im in by_series.items():
+        at = plan.index.get(n)
+        order[id(im)] = (0, tuple(at.values()), n) if at is not None else (1, (), n)
+    for n, at in plan.index.items():
+        for level in by_series[n].resolutions:
+            level.index = dict(at, **({"resolution": level.index["resolution"]}
+                                      if "resolution" in level.index else {}))
+    file.images.sort(key=lambda im: (order.get(id(im.resolutions[0]), (2, (), 0)), im.level))
+    for k, im in enumerate(file.images):
+        im._position = k
+    file.plates = list(plan.plates)
+    file._index_resolutions()
+    file._bind_plates()
+    return file
 
 
 def open(path: str, tiles: str = "separate", resolutions: str = "base",  # noqa: A001 - backend protocol
@@ -1815,6 +1872,7 @@ def open_older(path: str, tiles: str, resolutions: str, rename) -> _TiffFile:
 
 def _open(tif, path, tiles, resolutions, rename, companion, multifile, plates=False, model=True) -> _TiffFile:
     """``open`` of an open *tif*; closes it on error."""
+    own_plate = None                    # the plate of an OME-TIFF whose planes are its own
     try:
         _check_complete(tif, path)
         if companion and tif.is_ome:
@@ -1836,7 +1894,9 @@ def _open(tif, path, tiles, resolutions, rename, companion, multifile, plates=Fa
             if view is not None:
                 return view
             plate = _ome_plate(tif, path) if plates and multifile else None
-            if plate is not None:
+            if isinstance(plate, companion.OwnPlate):
+                own_plate = plate               # put on the images made below (_put_plate)
+            elif plate is not None:
                 return plate
         elif companion and multifile:
             # a data file of an older scanR plate (no OME companion): its descriptor
@@ -1851,7 +1911,7 @@ def _open(tif, path, tiles, resolutions, rename, companion, multifile, plates=Fa
             from . import _tiff_model
             found = _tiff_model.open(tif, path, tiles, resolutions, rename)
             if found is not None:
-                return found
+                return found if own_plate is None else _with_plate(found, own_plate, path)
         first = tif.pages[0]
         if first.description.startswith("[ImarisDataSet]") and first.subfiletype & 1:
             # Imaris 3 (.ims before the HDF5 format): an RGB thumbnail (a reduced image),
@@ -1888,4 +1948,14 @@ def _open(tif, path, tiles, resolutions, rename, companion, multifile, plates=Fa
     except BaseException:
         tif.close()
         raise
-    return _TiffFile(path, images, tif)
+    found = _TiffFile(path, images, tif)
+    return found if own_plate is None else _with_plate(found, own_plate, path)
+
+
+def _with_plate(file, plan, path):
+    """``_put_plate``; *file* closed on error."""
+    try:
+        return _put_plate(file, plan, path)
+    except BaseException:
+        file.close()
+        raise
