@@ -21,7 +21,8 @@ the index file: micro-reader reads the plate it describes.
   write): a field missing some reads them as zeros, a field missing all is
   left out, with one ``MissingImagesWarning`` (``_fileset.keep_fields``).
 - Metadata: pixel sizes (``ImageResolutionX/Y``; z from the planes'
-  ``PositionZ``, t from ``MeasurementTimeOffset``), channel names and
+  ``PositionZ``; all three calibrated by the channel's ``OrientationMatrix``,
+  ``_calibration``; t from ``MeasurementTimeOffset``), channel names and
   main excitation / emission wavelengths, and the position of the field's
   first pixel RELATIVE TO ITS WELL'S CENTRE (``_HarmonyImage._field_position``).
 - Coordinate systems: one per well (``well-B2``; plan 4.9), since positions
@@ -38,9 +39,12 @@ the measurement folder and the measurement folder itself are parts of
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import xml.etree.ElementTree as ET
+
+import numpy as np
 
 from .. import _routes
 from .. import _parts
@@ -213,6 +217,36 @@ def _value(e, name, positive=True):
     return quantity(child.text, child.get("Unit"), positive=positive)
 
 
+def _calibration(e) -> tuple:
+    """How much the channel's ``OrientationMatrix`` stretches x, y and z: the
+    length of each of its first three columns (the absolute diagonal for
+    Harmony's ``[[sx,0,0,tx],[0,sy,0,ty],[0,0,sz,tz]]``).  Harmony's stitched
+    images have their pixel sizes calibrated so (micro-reader issue #40, point
+    7: 1.186753 um x 0.997233, a 5 um z step x 1.33).  1 for every axis
+    without a readable matrix."""
+    none = (1.0, 1.0, 1.0)
+    text = None if e is None else _text(e, "OrientationMatrix")
+    if not text:
+        return none
+    try:
+        rows = json.loads(text)
+    except ValueError:
+        return none
+    # the first three cells of the first three rows, as the Rust model reads them
+    if not (isinstance(rows, list) and len(rows) >= 3 and
+            all(isinstance(r, list) and len(r) >= 3 for r in rows[:3])):
+        return none
+    try:
+        s = np.linalg.norm(np.array([r[:3] for r in rows[:3]], dtype=float), axis=0)
+    except (ValueError, TypeError):
+        return none
+    return tuple(float(v) for v in s) if np.all(np.isfinite(s) & (s > 0)) else none
+
+
+def _scaled(q, by):
+    return None if q is None else quantity(q.value * by, q.unit)
+
+
 class _HarmonyImage(PlaneImage):
     """One field; metadata from its planes' ``<Image>`` entries."""
 
@@ -239,11 +273,12 @@ class _HarmonyImage(PlaneImage):
 
     def _read_metadata(self):
         first = self._entry()
-        sizes = {axis: _value(first, name) for axis, name in
-                 (("x", "ImageResolutionX"), ("y", "ImageResolutionY"))}
+        sx, sy, sz = _calibration(first)
+        sizes = {axis: _scaled(_value(first, name), s) for axis, name, s in
+                 (("x", "ImageResolutionX", sx), ("y", "ImageResolutionY", sy))}
         nt, nc, nz = self.shape[:3]
         if nz > 1:
-            sizes["z"] = self._step("PositionZ", (0, 0, 0), (0, 0, 1), True)
+            sizes["z"] = _scaled(self._step("PositionZ", (0, 0, 0), (0, 0, 1), True), sz)
         if nt > 1:
             sizes["t"] = self._step("MeasurementTimeOffset", (0, 0, 0), (1, 0, 0), False)
         channels = []
