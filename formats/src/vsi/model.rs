@@ -41,6 +41,8 @@ const STACK_NAME: i32 = 2030;
 const STACK_TYPE: i32 = 2074;
 const FRAME_SCALE: i32 = 2019;
 const FRAME_UNIT: i32 = 2020;
+/// `RWC_FRAME_ORIGIN` in the stack properties (in a frame, the same tag is `EXTERNAL_FILE`)
+const FRAME_ORIGIN: i32 = 2018;
 const CHANNEL_NAME: i32 = 2419;
 const CHANNEL_WAVELENGTH: i32 = 2417;
 const DISPLAY_COLOR: i32 = 2008;
@@ -193,6 +195,8 @@ impl Volume {
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
     pub scale: Option<Vec<f64>>,
+    /// the stage position of the first pixel, x and y, in `unit`
+    pub origin: Option<Vec<f64>>,
     pub unit: Value,
     /// (dimension, step value, unit value)
     pub steps: Vec<(&'static str, Value, Value)>,
@@ -241,6 +245,7 @@ fn facts(v: &Volume, n_c: i64) -> Facts {
     let props = v.node.child(STACK_PROPERTIES);
     let mut f = Facts {
         scale: props.and_then(|p| p.child(FRAME_SCALE)).and_then(|s| list_f64(&s.value)).filter(|s| s.len() == 2),
+        origin: props.and_then(|p| p.child(FRAME_ORIGIN)).and_then(|s| list_f64(&s.value)).filter(|s| s.len() == 2),
         unit: props.and_then(|p| p.child(FRAME_UNIT)).map(|u| u.value.clone()).unwrap_or(Value::None),
         steps: v.steps.clone(),
         channels: Vec::new(),

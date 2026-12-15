@@ -68,6 +68,26 @@ def test_a_2d_pyramid(tmp_path):
         assert not macro.metadata.pixel_sizes
 
 
+def test_the_stack_origin_is_kept_as_its_stage_position(tmp_path):
+    """The stack's RWC_FRAME_ORIGIN (x, y), as slideio gives it (-47381.66, -64377.37 um on
+    a cellSens file of issue #40, point 9), is ``stage_position`` as recorded on every
+    level: not a position (the stage's directions against the image axes are unchecked)."""
+    levels = _levels((45, 70), 2)
+    path = _simple(tmp_path, levels, origin=(-47381.66, -64377.37))
+    with _native(path) as f:
+        assert f.coordinate_systems == ()
+        for level in f.images[0].resolutions:
+            md = level.metadata
+            assert md.position == {} and md.coordinate_system is None
+            assert set(md.stage_position) == {"x", "y"}
+            assert md.stage_position["x"].value == pytest.approx(-47381.66)
+            assert md.stage_position["y"].value == pytest.approx(-64377.37)
+            assert md.stage_position["x"].unit == "micrometer"
+        assert f.images[1].metadata.stage_position == {}           # the macro picture
+    with _native(_simple(tmp_path / "none", levels)) as f:
+        assert f.images[0].metadata.stage_position == {}
+
+
 def test_z_channels_and_time(tmp_path):
     """Tile coordinates (x, y, c, t, z, level), steps and per-channel properties."""
     levels = _levels((3, 2, 4, 21, 37), 2)                 # c, t, z, rows, cols

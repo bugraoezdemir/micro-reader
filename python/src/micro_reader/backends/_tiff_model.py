@@ -278,7 +278,8 @@ class ModelImage(Image):
             coordinate_system=system_id(system) if system else None,
             channels=tuple(Channel(name=name, color=color, emission_wavelength=q(em), excitation_wavelength=q(ex))
                            for name, color, em, ex in found["channels"]),
-            index_values={n: Quantity(v, u) for n, v, u in found["index_values"]})
+            index_values={n: Quantity(v, u) for n, v, u in found["index_values"]},
+            stage_position={a: Quantity(v, u) for a, v, u in found["stage_position"]})
 
     def _member_paths(self) -> set:
         files = self._file._files
