@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Harmony and Columbus pixel sizes are calibrated by the channel's `OrientationMatrix`**
+  (issue #40, point 7). The index gives each channel a matrix
+  `[[sx,0,0,tx],[0,sy,0,ty],[0,0,sz,tz]]`, and Harmony's stitched images scale the
+  `ImageResolutionX/Y` and the `PositionZ` step by its x, y and z scales. On the data of
+  issue #40 that is 1.186753 µm × 0.997233 = 1.183469 µm in x and y, and a 5 µm step ×
+  1.33 = 6.65 µm in z, as in Harmony's stitched OME-TIFF; before, micro-reader gave
+  1.186753 µm and 5 µm. A field's first pixel moves with its pixel size: its x and y are
+  its centre minus half the field at the calibrated size. Its z stays the first plane's
+  `PositionZ`. An index without a matrix, or with one that is not 3 × 3 or larger, keeps
+  the sizes it gives.
+
 ## 0.7.2 (2026-12-14)
 
 Released with micro-reader-core 0.2.2; micro-reader-codecs is unchanged (0.0.8). Requires

@@ -8,8 +8,9 @@
 //!   acquisition 0, well (the wells with images, row then column), field `FieldID - 1`.
 //! - Harmony 5.2 / 6 keep what a channel's planes share once in `Maps/Map/Entry`; each
 //!   `<Image>` takes the entries of its channel it lacks.
-//! - Metadata: pixel sizes, z and t steps between planes, channel names and wavelengths,
-//!   and the field's first pixel relative to its well's centre (y flipped).
+//! - Metadata: pixel sizes and the z step between planes calibrated by the channel's
+//!   `OrientationMatrix` (as in Harmony's stitched images), the t step, channel names and
+//!   wavelengths, and the field's first pixel relative to its well's centre (y flipped).
 
 use std::path::{Path, PathBuf};
 
@@ -315,14 +316,40 @@ fn path_of<'a, 'i>(root: roxmltree::Node<'a, 'i>, names: &[&'a str]) -> Vec<roxm
     path(root, names)
 }
 
+/// `_calibration`: how much the channel's `OrientationMatrix` stretches x, y and z -- the
+/// length of each of the first three columns (the absolute diagonal for Harmony's
+/// `[[sx,0,0,tx],[0,sy,0,ty],[0,0,sz,tz]]`); 1 for every axis without a readable matrix.
+fn calibration(e: &Entry) -> [f64; 3] {
+    let none = [1.0; 3];
+    let Some(text) = e.text("OrientationMatrix") else { return none };
+    let Ok(serde_json::Value::Array(rows)) = serde_json::from_str::<serde_json::Value>(&text) else { return none };
+    let cell = |i: usize, j: usize| rows.get(i)?.as_array()?.get(j)?.as_f64();
+    let mut s = none;
+    for (j, v) in s.iter_mut().enumerate() {
+        let Some(col) = (0..3).map(|i| cell(i, j)).collect::<Option<Vec<f64>>>() else { return none };
+        *v = col.iter().map(|c| c * c).sum::<f64>().sqrt();
+        if !v.is_finite() || *v <= 0.0 {
+            return none;
+        }
+    }
+    s
+}
+
+fn scaled(q: Option<Quantity>, by: f64) -> Option<Quantity> {
+    q.and_then(|q| units::quantity_of(q.value * by, Some(q.unit), true, None))
+}
+
 /// `_HarmonyImage._read_metadata`.
 fn field_meta(entries: &[((usize, usize, usize), Entry)], shape: (usize, usize, usize, i64, i64)) -> Meta {
     let mut meta = Meta::default();
     let Some(first) = entry_at(entries, None, None, None) else { return meta };
     let (nt, nc, nz, h, w) = shape;
-    let mut sizes: Vec<(&'static str, Option<Quantity>)> = vec![("x", first.value("ImageResolutionX", true)), ("y", first.value("ImageResolutionY", true))];
+    // pixel sizes calibrated by the OrientationMatrix, as Harmony's stitched images have them
+    let [sx, sy, sz] = calibration(first);
+    let mut sizes: Vec<(&'static str, Option<Quantity>)> = vec![("x", scaled(first.value("ImageResolutionX", true), sx)),
+                                                                 ("y", scaled(first.value("ImageResolutionY", true), sy))];
     if nz > 1 {
-        sizes.push(("z", step(entries, "PositionZ", (0, 0, 0), (0, 0, 1), true)));
+        sizes.push(("z", scaled(step(entries, "PositionZ", (0, 0, 0), (0, 0, 1), true), sz)));
     }
     if nt > 1 {
         sizes.push(("t", step(entries, "MeasurementTimeOffset", (0, 0, 0), (1, 0, 0), false)));

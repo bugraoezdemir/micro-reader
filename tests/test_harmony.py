@@ -35,10 +35,11 @@ COMPRESSION = _lzw_or_zlib()
 
 def _write_harmony(folder, wells=((1, 1), (2, 3)), fields=2, channels=2, planes=1,
                    timepoints=1, tp_base=0, version="V4", missing=(), empty=(),
-                   plates=1, flim=(0,), dz=2e-6, compress=False, new_style=False):
+                   plates=1, flim=(0,), dz=2e-6, compress=False, new_style=False, matrix=None):
     """A Harmony plate in *folder*/Images.  *wells*: 1-based (row, col);
     *missing* / *empty*: (row, col, field, tp, ch, pl) planes whose TIFF is
-    not written / whose URL is empty.  *new_style*: as Harmony 5.2 / 6 write
+    not written / whose URL is empty.  *matrix*: every channel's
+    ``OrientationMatrix`` text.  *new_style*: as Harmony 5.2 / 6 write
     their "hs" archives -- per-channel values in ``Maps`` (the first Map holding
     only a flat-field profile), ``images/index.xml``, one folder per well, and
     Harmony 5.2's namespace.  -> (index path, {plane key: array})."""
@@ -74,7 +75,8 @@ def _write_harmony(folder, wells=((1, 1), (2, 3)), fields=2, channels=2, planes=
                                 f'<ImageResolutionY Unit="m">6.5E-7</ImageResolutionY>'
                                 f"<ImageSizeX>{X}</ImageSizeX><ImageSizeY>{Y}</ImageSizeY>"
                                 f'<MainExcitationWavelength Unit="nm">{400 + 100 * ch}</MainExcitationWavelength>'
-                                f'<MainEmissionWavelength Unit="nm">{450 + 100 * ch}</MainEmissionWavelength>')
+                                f'<MainEmissionWavelength Unit="nm">{450 + 100 * ch}</MainEmissionWavelength>'
+                                + ("" if matrix is None else f"<OrientationMatrix>{matrix}</OrientationMatrix>"))
                             maps[ch] = per_channel
                             entries.append(
                                 f"<Image Version=\"1\"><id>{ident}</id><State>Ok</State>"
@@ -239,6 +241,39 @@ def test_field_positions_are_first_pixels_relative_to_the_well(tmp_path):
             assert pos["x"].value == pytest.approx(fd * 100.0 - (X - 1) / 2 * px)
             assert pos["y"].value == pytest.approx(fd * 50.0 - (Y - 1) / 2 * px)
             assert pos["z"].value == pytest.approx(2.0)     # the first plane's PositionZ
+
+
+@pytest.mark.parametrize("new_style", [False, True])
+def test_pixel_sizes_are_calibrated_by_the_orientation_matrix(tmp_path, new_style):
+    """Harmony's stitched images scale the index's ImageResolution and the
+    PositionZ step by the channel's OrientationMatrix (issue #40, point 7: x/y
+    x 0.997233, z x 1.33); the field's first pixel moves with the pixel size.
+    The matrix is in each <Image>, or in the Maps (Harmony 5.2 / 6)."""
+    matrix = "[[0.997233,0,0,-1196.5],[0,-0.997233,0,1171.6],[0,0,1.33]]"  # rows may differ in length
+    index, _ = _write_harmony(str(tmp_path), wells=((1, 1),), fields=2, channels=1, planes=3,
+                              dz=5e-6, new_style=new_style, matrix=matrix)
+    with micro_reader.open(index) as f:
+        px = 0.65 * 0.997233
+        for image in f.images:
+            md, fd = image.metadata, image.index["field"]
+            assert md.pixel_sizes["x"].value == pytest.approx(px)
+            assert md.pixel_sizes["y"].value == pytest.approx(px)
+            assert md.pixel_sizes["z"].value == pytest.approx(5.0 * 1.33)
+            assert md.position["x"].value == pytest.approx(fd * 100.0 - (X - 1) / 2 * px)
+            assert md.position["y"].value == pytest.approx(fd * 50.0 - (Y - 1) / 2 * px)
+            assert md.position["z"].value == pytest.approx(5.0)  # the first plane's PositionZ
+
+
+@pytest.mark.parametrize("matrix", ["", "[[1,0],[0,1]]", "[[0.5,0,0],[0,0.5,0]]", "not a matrix",
+                                    "[[0,0,0],[0,1,0],[0,0,1]]"])
+def test_an_unreadable_orientation_matrix_leaves_the_pixel_sizes(tmp_path, matrix):
+    """A matrix that is not 3 x 3 or more, or flattens an axis: the index's sizes."""
+    index, _ = _write_harmony(str(tmp_path), wells=((1, 1),), fields=1, channels=1, planes=2,
+                              matrix=matrix)
+    with micro_reader.open(index) as f:
+        md = f.images[0].metadata
+        assert md.pixel_sizes["x"] == micro_reader.Quantity(0.65, "micrometer")
+        assert md.pixel_sizes["z"].value == pytest.approx(2.0)
 
 
 def test_one_coordinate_system_per_well(tmp_path, monkeypatch):
