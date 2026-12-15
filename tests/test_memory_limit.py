@@ -95,6 +95,42 @@ def test_sizes_and_the_budget(monkeypatch):
         micro_reader.set_memory_limit(None)
 
 
+def test_a_thread_that_holds_part_of_the_budget_does_not_wait_for_more(monkeypatch):
+    """A second reservation on a thread that already holds one is taken at once, even
+    above the limit (it would wait for room it holds itself); a thread holding nothing
+    still waits. The Rust reader's rule (reader/tests/nested_reserve.rs)."""
+    import threading
+
+    monkeypatch.setattr(_memory, "MINIMUM_LIMIT", 1 << 20)
+    _memory.set_memory_limit("4MB")
+    held, free, got = threading.Event(), threading.Event(), threading.Event()
+
+    def holder():
+        with _memory.reserve(3 << 20, "an outer block"):
+            with _memory.reserve(3 << 20, "an inner block"):
+                held.set()
+                free.wait(10)
+
+    def other():
+        with _memory.reserve(3 << 20, "another block"):
+            got.set()
+
+    try:
+        t = threading.Thread(target=holder, daemon=True)
+        t.start()
+        assert held.wait(10), "the nested reservation waited for room its own thread holds"
+        u = threading.Thread(target=other, daemon=True)
+        u.start()
+        assert not got.wait(0.3), "a thread holding nothing took room the budget does not have"
+        free.set()
+        assert got.wait(10), "the waiting thread never got its room"
+        t.join(10)
+        u.join(10)
+    finally:
+        free.set()
+        _memory.set_memory_limit(None)
+
+
 def _plane(rows=1200, cols=2400, dtype="u2"):   # 5.8 MB: above the 4 MB budget
     data = RNG.integers(0, 40, (rows, cols)) + np.arange(cols)[None, :]
     return data.astype(dtype)

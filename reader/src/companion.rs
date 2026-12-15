@@ -9,13 +9,15 @@
 //!   `field`), its planes stacked to t, c, z from the member TIFFs.
 //! - An OME-TIFF whose own OME-XML holds a `Plate` with placed images, opened with
 //!   `plates` (CQ1's `MeasurementResult.ome.tif`): read as the companion it is, a plane
-//!   that names no file one of this file's own (`tiff._ome_plate`).
+//!   that names no file one of this file's own (`tiff._ome_plate`). When every plane it
+//!   lists is its own (Harmony's stitched images), only the plate is taken from here
+//!   (`own_plate`): the TIFF reader makes the images, with the levels the file stores.
 
 use std::path::Path;
 
 use micro_reader_codecs::decode::HAS_LIBJPEG_TURBO;
 use micro_reader_formats::companion::Plate;
-use micro_reader_formats::companion_files::{parsed, CFile, Companion};
+use micro_reader_formats::companion_files::{parsed, CFile, CPlate, Companion};
 
 use crate::engine::Engine;
 use crate::planes::Planes;
@@ -189,6 +191,57 @@ impl CompanionFile {
     }
 }
 
+/// The plate of an OME-TIFF whose every plane is its own (`own_plate`), for the TIFF
+/// reader's images of the file.
+pub struct OwnPlate {
+    /// (series, its plate index) of each image in a plate, in the companion's order
+    pub index: Vec<(usize, Vec<(&'static str, i64)>)>,
+    /// (series, (t, c, z, y, x)) of every series with planes
+    pub shapes: Vec<(usize, [u64; 5])>,
+    pub plates: Vec<crate::Plate>,
+    pub warnings: Vec<crate::Warning>,
+}
+
+/// `plates` on an OME-TIFF whose own OME-XML has a `Plate` and lists only planes of the
+/// file itself (Harmony's stitched images, tifffile's one-file plates): the plate, for the
+/// TIFF reader's own images of the file, which keep the resolution levels it stores
+/// (issue #40: read as a companion, the plate had one level, and Harmony stores three).
+/// None when a plane is in another file (CQ1's master: read as a companion), no image is
+/// in a plate, or the XML is not one the companion reader reads (Python
+/// `companion.own_plate`).
+pub fn own_plate(path: &Path) -> Result<Option<OwnPlate>> {
+    let source = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let Ok(core) = parsed(&source, true) else { return Ok(None) };
+    if !core.plates.as_ref().is_ok_and(|p| p.iter().any(|x| !x.places.is_empty()))
+        || !core.members.iter().all(|m| crate::folders::same_path(m, &source)) {
+        return Ok(None);
+    }
+    let text = path.to_str().ok_or_else(|| Error::new(ErrorKind::Io,
+        format!("{}: the companion reader needs a path in Unicode", path.display())))?;
+    let companion = Companion::new(core, 4, false, HAS_LIBJPEG_TURBO);
+    let file = companion.file(text, true, None)?;
+    Ok(Some(OwnPlate {
+        index: file.images.iter().filter(|im| im.index.iter().any(|(k, _)| *k == "well"))
+            .map(|im| (im.series, im.index.clone())).collect(),
+        shapes: file.images.iter().map(|im| (im.series, im.shape)).collect(),
+        plates: plates_of(&file.plates),
+        warnings: file.warnings.iter().map(|(k, t)| crate::Warning::of_kind(k, t.clone())).collect(),
+    }))
+}
+
+/// The companion's plates as the API's.
+fn plates_of(plates: &[CPlate]) -> Vec<crate::Plate> {
+    plates.iter().map(|p| crate::Plate {
+        name: p.name.clone(),
+        row_names: p.row_names.clone(),
+        column_names: p.column_names.clone(),
+        wells: p.wells.iter().map(|(r, c, name)| crate::Well { row: *r as usize, column: *c as usize, name: name.clone() })
+            .collect(),
+        acquisitions: p.acquisitions.iter().map(|(k, name)| crate::Acquisition { id: *k as i64, name: name.clone() })
+            .collect(),
+    }).collect()
+}
+
 impl FormatFile for CompanionFile {
     fn named(&self, names: &[(usize, String)]) {
         for (k, name) in names {
@@ -270,15 +323,7 @@ impl FormatFile for CompanionFile {
 
     /// The companion's plates (`companion._rust_plates`).
     fn plates(&self) -> Vec<crate::Plate> {
-        self.file.plates.iter().map(|p| crate::Plate {
-            name: p.name.clone(),
-            row_names: p.row_names.clone(),
-            column_names: p.column_names.clone(),
-            wells: p.wells.iter().map(|(r, c, name)| crate::Well { row: *r as usize, column: *c as usize, name: name.clone() })
-                .collect(),
-            acquisitions: p.acquisitions.iter().map(|(k, name)| crate::Acquisition { id: *k as i64, name: name.clone() })
-                .collect(),
-        }).collect()
+        plates_of(&self.file.plates)
     }
 
     fn close(&self, engine: &Engine) {
