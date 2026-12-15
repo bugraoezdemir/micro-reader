@@ -330,11 +330,12 @@ impl FormatFile for H5File {
 
     /// `_h5_model._declare_coordinate_systems`: BigDataViewer's "global" when an image is
     /// placed in it or has an edge into it, then its estimated twin "global-registered"
-    /// when one has a registration; otherwise "stage" when the images are placed.
+    /// when one has a registration; otherwise "stage" (Luxendo: "sample") when the images
+    /// are placed.
     fn coordinate_systems(&self) -> Vec<crate::CoordinateSystem> {
         use crate::CoordinateSystem;
         let Some(state) = &self.m.bdv else {
-            return if self.m.placed { vec![CoordinateSystem::new("stage")] } else { Vec::new() };
+            return if self.m.placed { vec![CoordinateSystem::new(self.m.system())] } else { Vec::new() };
         };
         let (mut global, mut registered) = (false, false);
         let mut seen = Vec::new();
@@ -360,9 +361,12 @@ impl FormatFile for H5File {
     }
 
     /// BigDataViewer's affine views and registrations: an edge into "global" and one
-    /// into "global-registered" per image that has them.
+    /// into "global-registered" per image that has them. A Luxendo stack that is mirrored
+    /// or turned: its edge into "sample".
     fn edges(&self, image: usize) -> Vec<(usize, [[f64; 4]; 3])> {
-        let Some(state) = &self.m.bdv else { return Vec::new() };
+        let Some(state) = &self.m.bdv else {
+            return self.m.images[self.levels[image][0]].edge.map(|m| vec![(0, [m[0], m[1], m[2]])]).unwrap_or_default();
+        };
         let Ok(p) = state.placement(state.roles[self.levels[image][0]]) else { return Vec::new() };
         let systems = self.coordinate_systems();
         let at = |id: &str| systems.iter().position(|s| s.id == id);

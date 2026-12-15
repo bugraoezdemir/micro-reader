@@ -19,6 +19,17 @@ Changes in micro-reader and in micro-reader-core (the Rust reader).
   equals the companion's own UUID. CQ1's projection TIFFs embed their companion's XML
   and carry its UUID, while the companion lists them under fresh UUIDs; they were
   refused as "not in its set" and now open. The two earlier checks are unchanged.
+- **Luxendo stacks are placed** (micro-reader issue #40, point 2). A stack's place is its
+  JSON's whole `affine_to_sample`, every entry composed in order: the centring, the voxel
+  scale with the stage's translation (x negative for the mirrored second camera of a MuVi
+  SPIM), and the stage's rotation (45 or 90 degrees on a MuVi SPIM). It maps the stack
+  into Luxendo's sample frame, a coordinate system `sample`. A stack the affine only
+  scales and shifts has `metadata.position` there (its first pixel's centre, in
+  micrometres); a turned or mirrored one has an affine edge into `sample` in
+  `coordinate_transformations` instead, as every stack of a MuVi SPIM does. On the files
+  of issue #40 the edges equal the affines of the experiment's own `bdv.xml` (to float32
+  rounding). A `.lux.h5` opened alone (`multifile=False`) is placed the same way. Before,
+  Luxendo files had no position.
 
 ### Faster
 
@@ -27,6 +38,31 @@ Changes in micro-reader and in micro-reader-core (the Rust reader).
   MetaMorph set or a DICOM series rebuilt the facts of every image first. Both are gone.
   The Columbus plate of 10,640 fields opens in 0.83 s instead of 14 s, and microgate's
   first read no longer costs 23 s.
+
+### Breaking changes
+
+- **A Luxendo stack is a `series`, and its grid tiles are `tile`s** (micro-reader issue
+  #40, point 1; decision ZS-6). A Luxendo experiment saved as a grid names its folders
+  `stack_0-x00-y00_…`, `stack_0-x01-y00_…`: one stack, several grid positions. Before,
+  each grid position was read as the same stack again, and the experiment was refused
+  with "channel 0 twice". Now the grid positions of a stack are its tiles, numbered row
+  by row, and the stacks are series. A Luxendo image of several stacks used to index
+  them by `tile`; it now indexes them by `series`, so `select={"tile": 1}` becomes
+  `select={"series": 1}`. `tiles="mosaic"` is refused for a grid for now.
+- **A Luxendo stack file's place comes only from its own metadata.** The stack, grid
+  position, channel, objective, camera and time point of every `.lux.h5` file are read
+  from the JSON the microscope writes into it (`processingInformation`), never from
+  folder or file names. Before, the time point was the number in the file name
+  (`Cam_left_00003.lux.h5`), files were grouped by their folder, and a field the JSON
+  lacked was filled in from the folder name. Now:
+  - Every file's JSON is read when the experiment opens, in parallel on the Rust route.
+  - A file whose JSON does not give its stack, channel, camera or time point is
+    refused, and so are two files whose JSON gives the same place.
+  - A file a link file names but raw/ lacks is left out and counted in a
+    `MissingImagesWarning`, because there is no JSON to place it. Before, it was read
+    as zeros at the place its name gave.
+  - A time point and channel the other files say should be there, but no file gives,
+    still reads as zeros.
 
 ## 0.7.1 (2026-12-11)
 

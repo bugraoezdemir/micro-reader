@@ -150,12 +150,6 @@ def _ndtiff(tmp_path):
     return test_tiff_variants._ndtiff(str(tmp_path / "acq"))[0]
 
 
-def _luxendo(tmp_path):
-    path = tmp_path / "a.lux.h5"
-    _h5py().write_luxendo(path, _u2((4, 16, 16)))
-    return path
-
-
 def _fiji(tmp_path):
     path = tmp_path / "stack.h5"
     _h5py().write_fiji(path, {f"t0/channel{c}": _u2((3, 16, 20)) for c in range(2)})
@@ -211,7 +205,6 @@ CASES = {
     "mrc": (_mrc, ("mrc", "mrc")),
     "tiff": (_tiff, ("tiff", "tiff")),
     "bigtiff": (_bigtiff, ("tiff", "bigtiff")),
-    "luxendo": (_luxendo, ("hdf5", "luxendo")),
     "fiji-hdf5": (_fiji, ("hdf5", "fiji-hdf5")),
     "ilastik": (_ilastik, ("ilastik", "ilastik")),
     "metaxpress": (_metaxpress, ("metaxpress", "metaxpress")),

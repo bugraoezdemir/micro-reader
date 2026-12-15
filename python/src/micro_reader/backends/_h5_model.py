@@ -36,6 +36,8 @@ _WARNINGS = {"missing": MissingImagesWarning, "composite": CompositeWarning}
 
 #: a BigDataViewer dataset's systems (backends/bdv.py: GLOBAL, REGISTERED)
 _BDV_SYSTEMS = {"global": system_id("global"), "registered": system_id("global", "registered")}
+#: the systems a model's edges go into
+_EDGE_SYSTEMS = dict(_BDV_SYSTEMS, sample=system_id("sample"))
 
 
 def available() -> bool:
@@ -257,10 +259,14 @@ class ModelFile(File):
             except ValueError as exc:
                 raise _rust_error.error(exc) from None
             return tuple(CoordinateSystem(_BDV_SYSTEMS[s], estimated=s == "registered") for s in found)
-        return (CoordinateSystem(system_id("stage")),) if self._placed else ()
+        # Luxendo: its affine_to_sample's sample frame
+        system = "sample" if self.format == "luxendo" else "stage"
+        return (CoordinateSystem(system_id(system)),) if self._placed else ()
 
     def _declare_coordinate_transformations(self):
-        if not self.format.startswith("bdv"):
+        # BigDataViewer's views and registrations; a turned or mirrored Luxendo stack's
+        # edge into the sample frame
+        if not (self.format.startswith("bdv") or (self.format == "luxendo" and self._placed)):
             return super()._declare_coordinate_transformations()
         # one edge per image into each system, over the image's axes as they are now
         # (after open(axes=...)); levels share their image's edges
@@ -278,7 +284,7 @@ class ModelFile(File):
             except ValueError as exc:
                 raise _rust_error.error(exc) from None
             for system, edge in found:
-                output = _BDV_SYSTEMS[system]
+                output = _EDGE_SYSTEMS[system]
                 if edge is None:
                     warnings.warn(UserWarning(
                         f"{self.path}: {image.name!r} has no edge into {output!r}: its views "

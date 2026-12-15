@@ -292,7 +292,7 @@ impl H5Files {
         let Some(md) = found else { return Ok(None) };
         let d = PyDict::new(py);
         d.set_item("notes", self.0.images[k].notes.clone())?;
-        let system = if self.0.bdv.is_some() { "global" } else { "stage" };
+        let system = if self.0.bdv.is_some() { "global" } else { self.0.system() };
         d.set_item("system", md.coordinate_system.map(|_| system))?;
         let trip = |l: &Vec<(char, micro_reader_formats::model::Quantity)>| -> Vec<(String, f64, &'static str)> {
             l.iter().map(|(a, q)| (a.to_string(), q.value, q.unit)).collect()
@@ -330,12 +330,16 @@ impl H5Files {
     }
 
     /// Image `k`'s edges over `axes`: [(system, None | (kind, values))], system "global"
-    /// or "registered", kind "translation" (values: [the shift]) or "affine" (rows); None
-    /// when the edge leaves the plane the axes keep.
+    /// or "registered" (BigDataViewer) or "sample" (a turned or mirrored Luxendo stack),
+    /// kind "translation" (values: [the shift]) or "affine" (rows); None when the edge
+    /// leaves the plane the axes keep.
     #[allow(clippy::type_complexity)]
     fn edges(&self, py: Python<'_>, k: usize, axes: &str)
              -> PyResult<Vec<(&'static str, Option<(&'static str, Vec<Vec<f64>>)>)>> {
-        let Some(state) = &self.0.bdv else { return Ok(Vec::new()) };
+        let Some(state) = &self.0.bdv else {
+            let edge = self.0.images.get(k).and_then(|im| im.edge);
+            return Ok(edge.map(|m| vec![(self.0.system(), micro_reader_formats::hdf5::bigdataviewer::edge(&m, axes))]).unwrap_or_default());
+        };
         let p = py.detach(|| state.placement(state.roles[k])).map_err(crate::errors::to_py_err)?;
         let mut out = Vec::new();
         for (m, system) in [(p.nominal, "global"), (p.registered, "registered")] {

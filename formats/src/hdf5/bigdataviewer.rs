@@ -630,7 +630,7 @@ pub fn open(path: &str, mosaic: bool, all_levels: bool, warnings: &mut Vec<(&'st
             pyramid.push(Image {
                 axes: "tczyx".into(), shape, dtype, name: format!("{where_} {label}").trim().to_string(), own_name: None,
                 label: None, index: level_index, read_unit: chunks.map(|c| [1, 1].into_iter().chain(c).collect()),
-                source: Source::Grid { cells: grid }, metadata: None, pyramid: Vec::new(), listed: true, notes: Vec::new(),
+                source: Source::Grid { cells: grid }, metadata: None, pyramid: Vec::new(), listed: true, notes: Vec::new(), edge: None,
             });
         }
         if pyramid.is_empty() {
@@ -834,7 +834,7 @@ fn mosaics(pyramids: Vec<Pyramid>, where_: &str, state: &mut State, all_levels: 
             let im = Image { name: format!("{where_} {label}").trim().to_string(), own_name: None, label: None,
                              index: tile_key(first), shape, axes: first.axes.clone(), dtype: first.dtype.clone(),
                              read_unit: None, source: Source::Mosaic(Vec::new()), metadata: None, pyramid: Vec::new(),
-                             listed: true, notes: Vec::new() };
+                             listed: true, notes: Vec::new(), edge: None };
             levels.push((im, canvas));
         }
         tiles.extend(members);

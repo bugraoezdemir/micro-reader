@@ -162,7 +162,7 @@ fn level(tree: &Tree, path: &str, r: u64, index: Vec<(&'static str, i64)>) -> Re
     let image = Image {
         axes: "tczyx".into(), shape, dtype: numpy, name, own_name: own, label: None, index,
         read_unit: chunks.map(|c| [1, 1].into_iter().chain(c).collect()), source: Source::Grid { cells },
-        metadata: None, pyramid: Vec::new(), listed: true, notes: Vec::new(),
+        metadata: None, pyramid: Vec::new(), listed: true, notes: Vec::new(), edge: None,
     };
     Ok(Level { image, missing, channel_ids: channels, group })
 }

@@ -33,6 +33,7 @@ import numpy as np
 from .._base import File, Image
 from .._errors import CorruptFileError, MissingImagesWarning, UnsupportedFormatError
 from .._metadata import Channel, Metadata, quantity
+from .._spatial import CoordinateSystem, image_key, system_id
 from . import _hdf5
 
 NAME = "hdf5"
@@ -152,13 +153,104 @@ def _luxendo_metadata(h5, ds) -> Metadata:
         name=name, emission_wavelength=emission, excitation_wavelength=excitation),))
 
 
+#: how far a Luxendo scale may be from the pixel size and still be it: the JSON's values
+#: are float32 ones (0.39000002), the file's element size may be read as either
+SAME_SCALE = 1e-6
+
+
+def _number(v):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def luxendo_info(h5) -> dict:
+    """A ``.lux.h5``'s JSON ``metadata`` ({} when absent or not a JSON object)."""
+    try:
+        text = h5["metadata"][()]
+        info = json.loads(text.decode() if isinstance(text, bytes) else text)
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return {}
+    return info if isinstance(info, dict) else {}
+
+
+def luxendo_stage(info: dict):
+    """A stack's affine (4 x 4) from pixel index (x, y, z) into Luxendo's sample frame,
+    in micrometres: its JSON's ``affine_to_sample``, every entry composed in its order
+    (the rule for affines: all of them are read, micro-reader issue #40 point 2).
+    Luxendo writes three: the centring (-1023.5 for 2048 pixels), the voxel scale (x
+    negative for a mirrored camera) with the stage's translation, and the stage's
+    rotation (45 or 90 degrees on a MuVi SPIM, none on others).  The result is the
+    affine Luxendo's own BigDataViewer export (bdv.xml) gives each view.  None when the
+    JSON gives no affine or a malformed one."""
+    process = info.get("processingInformation")
+    entries = process.get("affine_to_sample") if isinstance(process, dict) else None
+    if not isinstance(entries, list) or not entries:
+        return None
+    found = []
+    for e in entries:
+        m = e.get("matrix") if isinstance(e, dict) else None
+        t = e.get("translation") if isinstance(e, dict) else None
+        if not (isinstance(m, list) and isinstance(t, list) and len(m) == 3 and len(t) == 3):
+            return None
+        a = np.eye(4)
+        for r in range(3):
+            if not (isinstance(m[r], list) and len(m[r]) == 3):
+                return None
+            row = [_number(v) for v in m[r]] + [_number(t[r])]
+            if any(v is None for v in row):
+                return None
+            a[r] = row
+        if not np.isfinite(a).all():
+            return None
+        found.append(a)
+    out = np.eye(4)
+    for a in found:
+        out = a @ out
+    return out
+
+
+def luxendo_placement(stage, sizes: dict):
+    """Where a stack lies in the sample frame: ``("position", {axis: Quantity})``, its
+    first pixel's centre, when *stage* only scales by the pixel sizes and shifts; else
+    ``("edge", matrix)``, the affine (4 x 4) from the image's own coordinates (pixel
+    index times pixel size) into the sample frame: a turned stack (the stage's
+    rotation) or a mirrored camera (a negative x scale, the second camera of a MuVi
+    SPIM).  None without x, y and z pixel sizes in micrometres."""
+    px = []
+    for axis in "xyz":
+        q = sizes.get(axis)
+        if q is None or q.unit != "micrometer":
+            return None
+        px.append(q.value)
+    own = np.eye(4)
+    for r in range(3):
+        for c in range(3):
+            v = stage[r, c] / px[c]
+            own[r, c] = np.sign(v) if abs(abs(v) - 1) <= SAME_SCALE else 0.0 if abs(v) <= SAME_SCALE else v
+        own[r, 3] = stage[r, 3] + 0.0
+    if np.array_equal(own[:3, :3], np.eye(3)):
+        position = {a: quantity(own[r, 3], "micrometer", positive=False) for r, a in enumerate("xyz")}
+        return "position", {a: q for a, q in position.items() if q is not None}
+    return "edge", own
+
+
+def luxendo_placed(meta: Metadata, stage):
+    """*meta* placed by *stage* (``luxendo_placement``) and the stack's edge, or None."""
+    found = None if stage is None else luxendo_placement(stage, dict(meta.pixel_sizes))
+    if found is None:
+        return meta, None
+    if found[0] == "edge":
+        return meta, found[1]
+    return Metadata(pixel_sizes=dict(meta.pixel_sizes), channels=meta.channels, position=found[1],
+                    coordinate_system=system_id("sample")), None
+
+
 def _luxendo(h5, path, reader, resolutions) -> list:
     base = h5["Data"]
     if base.ndim != 3:
         raise UnsupportedFormatError(f"{path!r}: Luxendo Data with {base.ndim} axes (z, y, x expected)")
     levels = sorted((n for n in h5 if LEVEL.match(n)),
                     key=lambda n: -int(np.prod(h5[n].shape)))
-    meta = _luxendo_metadata(h5, base)
+    meta, edge = luxendo_placed(_luxendo_metadata(h5, base), luxendo_stage(luxendo_info(h5)))
     listed = resolutions == "all"
     pyramid = []
     for r, name in enumerate(["Data"] + levels):
@@ -171,10 +263,45 @@ def _luxendo(h5, path, reader, resolutions) -> list:
         image._resolutions = pyramid
         if image is not pyramid[0]:
             image._meta = None                           # scaled from level 0 by the base class
+    pyramid[0]._edge, pyramid[0]._placed = edge, edge is not None or meta.coordinate_system is not None
     images = pyramid if listed else pyramid[:1]
     for n, image in enumerate(images):
         image._position = n
     return images
+
+
+def stage_systems(bases) -> tuple:
+    """Luxendo's sample frame, when a Luxendo stack of *bases* (images as opened, full
+    resolution) is placed in it (``_placed``: a position or an edge)."""
+    placed = any(getattr(im, "_placed", False) for im in bases)
+    return (CoordinateSystem(system_id("sample")),) if placed else ()
+
+
+def stage_edges(file, bases) -> tuple:
+    """The edges into the sample frame of *file*'s turned or mirrored Luxendo stacks
+    (``_edge`` of *bases*, the images as opened), over each image's axes as they are
+    now (after ``open(axes=...)``)."""
+    from .bdv import _edge
+    found = {}
+    for base in bases:
+        if getattr(base, "_edge", None) is not None:
+            found.setdefault(image_key(base), base._edge)
+    edges, seen = [], set()
+    for image in file.images:
+        key = image_key(image)
+        matrix = found.get(key)
+        if key in seen or matrix is None:
+            continue
+        seen.add(key)
+        edge = _edge(matrix, image.axes, key, system_id("sample"))
+        if edge is None:
+            warnings.warn(UserWarning(
+                f"{file.path}: {image.name!r} has no edge into 'sample': it leaves the plane its "
+                f"axes {image.axes!r} keep (open it with x, y and z, e.g. squeeze=False, for "
+                "the edge)"), stacklevel=3)
+        else:
+            edges.append(edge)
+    return tuple(edges)
 
 
 # -- Fiji HDF5 (Vibez) ----------------------------------------------------------
@@ -234,9 +361,17 @@ class _Hdf5File(File):
 
     def __init__(self, path, images, h5, reader, fmt):
         self.format = fmt
+        #: the images as opened, full resolution (a Luxendo stack's place: stage_systems)
+        self._bases = [im.resolutions[0] if im.resolutions else im for im in images]
         super().__init__(path, images)
         self._h5 = h5
         self._reader = reader
+
+    def _declare_coordinate_systems(self):
+        return stage_systems(self._bases) if self.format == "luxendo" else ()
+
+    def _declare_coordinate_transformations(self):
+        return stage_edges(self, self._bases) if self.format == "luxendo" else ()
 
     def close(self) -> None:
         super().close()

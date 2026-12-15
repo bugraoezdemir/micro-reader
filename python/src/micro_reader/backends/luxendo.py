@@ -17,28 +17,33 @@ The spec fixes the places, not the names::
   a stack / channel folder, a ``.lux.h5`` or ``.json`` in one, a link file.  The
   walk up stops at the folder holding ``raw/``.  ``multifile=False``: a
   ``.lux.h5`` or a link file reads alone, by its own backend.
-- **Pixels always come from raw/**, found by place: one image per stack,
-  objective and camera, ``tczyx`` -- ``t`` the file number, ``c`` the channels by
-  Luxendo channel number.  Identity from each stack folder's first file's JSON
-  (``stack``, ``channel``, ``channel_description``, ``objective``, ``camera``),
-  else from the folder and file names.  Every file's JSON is checked when it is
-  first read (time point, channel, stack, objective, camera; size and type): a
-  file that does not fit its place raises ``CorruptFileError`` naming it.
-- **Link files say what should exist** -- the time points and channels no raw
-  file knows -- never where pixels come from: the first of ``main_raw.lux.h5``
-  (``main_processed.lux.h5``, ``main.lux.h5``), the experiment folder's ``.ims``
-  files, the ``ims/stacks`` ones, a ``bdv.xml`` with its ``.h5`` that links any
-  raw file.  A file one names that raw/ lacks reads as zeros (one
-  ``MissingImagesWarning``); without one only gaps in the time numbering are
-  found.  A ``bdv.xml`` whose ``.h5`` is missing (BioImage Archive S-BIAD3686)
-  is passed over with a ``CompositeWarning``.
-- Several stacks / objectives / cameras: index ``tile`` (stack) and ``view``
-  (objective and camera), as Luxendo's BigDataViewer XML names them
-  (provisional: no sample with more than one yet).  ``tiles="mosaic"`` is
-  refused: nothing places the stacks.
+- **Pixels always come from raw/**: every ``.lux.h5`` in raw/'s folders.  Each
+  file's place is what its own JSON (the ``metadata`` dataset the microscope writes
+  into it) says: ``stack`` (with its grid position), ``channel``, ``objective``,
+  ``camera`` and ``time_point``.  Folder and file names are never read for it (Bugra,
+  2026-12-14): every file's JSON is read when the experiment opens.  A file whose JSON
+  lacks its stack, channel, camera or time point is refused, and so are two files at
+  one place.  One image per stack, grid position, objective and camera, ``tczyx`` --
+  ``t`` the JSON's time point, ``c`` the channels by Luxendo channel number.  A time
+  point and channel the other files say should be there but no file gives reads as
+  zeros (one ``MissingImagesWarning``).  Every file's JSON is checked again when it is
+  first read (it may have changed since), and its size and type: a file that does not
+  fit its place raises ``CorruptFileError`` naming it.
+- **Link files say what should exist**, never where pixels come from: the first of
+  ``main_raw.lux.h5`` (``main_processed.lux.h5``, ``main.lux.h5``), the experiment
+  folder's ``.ims`` files, the ``ims/stacks`` ones, a ``bdv.xml`` with its ``.h5``
+  that links any raw file.  A file one names that raw/ lacks has no JSON to place it:
+  it is left out and counted in one ``MissingImagesWarning``.  A ``bdv.xml`` whose
+  ``.h5`` is missing (BioImage Archive S-BIAD3686) is passed over with a
+  ``CompositeWarning``.
+- A stack scanned as a grid of tiles states it in its JSON as
+  ``"stack": "<stack>-x<column>-y<row>"`` (``"0-x01-y00"``).  The index (decision
+  ZS-6, Bugra 2026-12-14): ``series`` the stack, ``tile`` its grid position row by
+  row (when a stack has several), ``view`` the objective and camera (when there are
+  several).  ``tiles="mosaic"`` is refused for grid tiles.
 - Pixel sizes, channel names and wavelengths as one ``.lux.h5`` gives them
-  (``hdf5``); the time step from the first and last stack's time stamps.  No
-  position (as ``hdf5``).
+  (``hdf5``); the time step from the first and last stack's time stamps; the place
+  from the JSON's ``affine_to_sample``, all of it, in the system ``sample``.
 - The ``.lux.h5`` files are opened when read, at most ``OPEN_FILES`` at once.
 """
 from __future__ import annotations
@@ -61,20 +66,15 @@ from .._base import File, Image
 from .._errors import CompositeWarning, CorruptFileError, MissingImagesWarning, UnsupportedFormatError
 from .._metadata import Channel, Metadata, quantity
 from . import _hdf5
-from .hdf5 import LEVEL, _luxendo_metadata
+from .._spatial import system_id
+from .hdf5 import SAME_SCALE, LEVEL, _luxendo_metadata, luxendo_placement, luxendo_stage, stage_edges, stage_systems
 from . import _rules
 
 NAME = "luxendo"
 RAW = "raw"
 SUFFIX = ".lux.h5"
-#: a stack file: <camera>_<time point>.lux.h5 (Cam_long_00000.lux.h5)
-STACK_FILE = re.compile(r"^(?P<prefix>.+?)_(?P<t>\d+)\.lux\.h5$", re.IGNORECASE)
-#: the parts of a stack folder's name, each looked for alone (no grammar in the spec:
-#: stack_0-Zstack_channel_0-Cyan_obj_bottom, stack_0_channel_0-Magenta_obj_bottom,
-#: stack_0-x00-y01_channel_0_obj_left)
-FOLDER_STACK = re.compile(r"(?:^|_)stack_(\d+)", re.IGNORECASE)
-FOLDER_CHANNEL = re.compile(r"(?:^|_)channel_(\d+)(?:-([^_]+))?", re.IGNORECASE)
-FOLDER_OBJECTIVE = re.compile(r"(?:^|_)obj_([^_]+)", re.IGNORECASE)
+#: a stack as the JSON states it: "2", or "0-x01-y00" for grid tile (column 1, row 0)
+STATED_STACK = re.compile(r"^\s*(\d+)(?:-x(\d+)-y(\d+))?\s*$", re.IGNORECASE)
 #: the spec's link files in the experiment folder, asked first
 MAIN_FILES = ("main_raw.lux.h5", "main_processed.lux.h5", "main.lux.h5")
 #: link files in the experiment folder (and Imaris ones in ims/stacks/)
@@ -186,7 +186,7 @@ def sniff_folder(path: str) -> bool:
     return experiment_folder(path) == os.path.abspath(path)
 
 
-# -- what the names say ------------------------------------------------------------
+# -- what the JSON says -------------------------------------------------------------
 
 def _int(value) -> Optional[int]:
     try:
@@ -199,20 +199,18 @@ def _text(value) -> Optional[str]:
     return str(value).strip() if value is not None and str(value).strip() else None
 
 
-def _camera(prefix: str) -> str:
-    """``Cam_long`` -> ``long``."""
-    return prefix[4:] if prefix.lower().startswith("cam_") and len(prefix) > 4 else prefix
+def _stack(value) -> tuple:
+    """A stack as the JSON states it -> (stack, grid position (column, row) or None);
+    (None, None) when it says none."""
+    found = STATED_STACK.match(str(value)) if value is not None else None
+    if found is None:
+        return _int(value), None
+    return int(found.group(1)), ((int(found.group(2)), int(found.group(3))) if found.group(2) else None)
 
 
-def _named(folder: str, prefix: str) -> dict:
-    """What a stack folder's and file's names say (None: they do not)."""
-    stack, channel, objective = (FOLDER_STACK.search(folder), FOLDER_CHANNEL.search(folder),
-                                 FOLDER_OBJECTIVE.search(folder))
-    return {"stack": int(stack.group(1)) if stack else None,
-            "channel": int(channel.group(1)) if channel else None,
-            "channel_description": channel.group(2) if channel and channel.group(2) else None,
-            "objective": objective.group(1) if objective else None,
-            "camera": _camera(prefix)}
+def _shown(stack, grid) -> str:
+    """A stack and its grid position as Luxendo names them: ``0``, ``0-x01-y00``."""
+    return f"{stack}-x{grid[0]:02d}-y{grid[1]:02d}" if grid else str(stack)
 
 
 def _same(a, b) -> bool:
@@ -222,27 +220,26 @@ def _same(a, b) -> bool:
 # -- one stack folder's files of one camera -----------------------------------------
 
 class _Group:
-    """The files of one camera in one stack folder: ``files`` {t: path} on disk,
-    ``expected`` the time points a link file names."""
+    """The files of one stack, grid position, objective, camera and channel: ``files``
+    {time point: path}, by what each file's own JSON says."""
 
-    def __init__(self, folder: str, prefix: str):
-        self.folder = folder                         # its name in raw/
-        self.prefix = prefix
+    def __init__(self, folder: str, identity: dict):
+        self.folder = folder                         # its first file's folder in raw/ (messages only)
         self.files: dict = {}
-        self.expected: set = set()
-        self.digits = 5
-        self.identity: dict = {}
+        self.identity = identity
         self.shape = self.dtype = None
         self.levels: dict = {}                       # level name -> shape
         self.chunks: dict = {}                       # dataset name -> its chunks (None: contiguous)
         self.metadata: Optional[Metadata] = None
-
-    def name(self, t: int) -> str:
-        return f"{self.prefix}_{t:0{self.digits}d}{SUFFIX}"
+        #: its first file's affine from pixel index into the sample frame (luxendo_stage)
+        self.stage = None
 
     def key(self) -> tuple:
         i = self.identity
-        return (i["stack"], str(i["objective"]).lower(), str(i["camera"]).lower())
+        return (i["stack"], i.get("grid") or (), str(i["objective"]).lower(), str(i["camera"]).lower())
+
+    def channel(self) -> int:
+        return self.identity["channel"]
 
 
 def _info(h5) -> dict:
@@ -258,34 +255,44 @@ def _info(h5) -> dict:
 def _stated(info: dict) -> dict:
     """What a file's JSON says of its place (missing keys left out)."""
     process = info.get("processingInformation") or {}
-    out = {"time_point": _int(process.get("time_point")), "stack": _int(process.get("stack")),
+    stack, grid = _stack(process.get("stack"))
+    out = {"time_point": _int(process.get("time_point")), "stack": stack,
+           "grid": f"x{grid[0]:02d}-y{grid[1]:02d}" if grid else None,
            "channel": _int(process.get("channel")),
            "channel_description": _text(process.get("channel_description")),
            "objective": _text(process.get("objective")), "camera": _text(process.get("camera"))}
     return {k: v for k, v in out.items() if v is not None}
 
 
+def _place(path: str, info: dict) -> tuple:
+    """A stack file's place, from what its own JSON (the ``metadata`` dataset the
+    microscope writes into it) says, never from its folder's or file's name (Bugra,
+    2026-12-14) -> (time point, identity)."""
+    stated = _stated(info)
+    for key in ("stack", "channel", "camera", "time_point"):
+        if key not in stated:
+            raise UnsupportedFormatError(
+                f"{path!r}: its metadata gives no {key} (processingInformation.{key}): a Luxendo "
+                "stack's place is read from its metadata only")
+    grid = _stack((info.get("processingInformation") or {}).get("stack"))[1]
+    return stated["time_point"], {
+        "stack": stated["stack"], "grid": grid, "channel": stated["channel"],
+        "channel_description": stated.get("channel_description"),
+        # a microscope with one detection objective may name none
+        "objective": stated.get("objective") or "", "camera": stated["camera"]}
+
+
 def _identify(group: _Group, h5) -> None:
-    """The group's place (JSON first, else names) and what its first file holds."""
+    """What a group's first file holds (its place is already read)."""
     path = group.files[min(group.files)]
     if "Data" not in h5 or not hasattr(h5["Data"], "shape") or h5["Data"].ndim != 3:
         raise CorruptFileError(f"{path!r}: not a Luxendo stack (no 3-D Data dataset)")
-    named = _named(group.folder, group.prefix)
-    stated = _stated(_info(h5))
-    for key in ("stack", "channel", "objective", "camera"):
-        if key in stated and named[key] is not None and not _same(stated[key], named[key]):
-            warnings.warn(CompositeWarning(
-                f"{path!r}: its metadata says {key} {stated[key]!r}, its name "
-                f"{named[key]!r}: the metadata is used"), stacklevel=5)
-    identity = {**named, **{k: v for k, v in stated.items() if k != "time_point"}}
-    identity["stack"] = identity["stack"] if identity["stack"] is not None else 0
-    identity["objective"] = identity["objective"] or ""
-    group.identity = identity
     base = h5["Data"]
     group.shape, group.dtype = base.shape, base.dtype.newbyteorder("=")
     group.levels = {n: h5[n].shape for n in h5 if LEVEL.match(n)}
     group.chunks = {n: h5[n].chunks for n in ["Data"] + list(group.levels)}
     group.metadata = _luxendo_metadata(h5, base)
+    group.stage = luxendo_stage(_info(h5))
 
 
 # -- link files: what should exist -------------------------------------------------
@@ -474,6 +481,8 @@ class _ExperimentImage(Image):
             stated = _stated(_info(h5))
             place = {**{k: expected[k] for k in ("stack", "channel", "objective", "camera")
                         if expected.get(k) is not None}, "time_point": t + self._t0}
+            if expected.get("grid"):
+                place["grid"] = "x{:02d}-y{:02d}".format(*expected["grid"])
             for key, value in place.items():
                 if key in stated and not _same(stated[key], value):
                     raise CorruptFileError(
@@ -553,11 +562,19 @@ class _ExperimentFile(File):
     format = "luxendo"
 
     def __init__(self, path, images, files: _Files, reader, links: list):
+        #: the images as opened, full resolution (a stack's place: stage_systems)
+        self._bases = [im.resolutions[0] if im.resolutions else im for im in images]
         super().__init__(path, images)
         self._files = files
         self._reader = reader
         #: the link files that said which files should exist (empty: none)
         self.link_files = list(links)
+
+    def _declare_coordinate_systems(self):
+        return stage_systems(self._bases)
+
+    def _declare_coordinate_transformations(self):
+        return stage_edges(self, self._bases)
 
     def close(self) -> None:
         super().close()
@@ -565,25 +582,17 @@ class _ExperimentFile(File):
         self._reader.close()
 
 
-def _scan(raw: str) -> dict:
-    """(stack folder, camera prefix) lower case -> _Group of the files on disk."""
-    groups = {}
+def _scan(raw: str) -> list:
+    """Every ``.lux.h5`` file in raw/'s folders: [(its folder, its path)]. Where a file
+    lies only finds it; its place is what its own JSON says."""
+    found = []
     with os.scandir(raw) as entries:
         folders = sorted((e.name, e.path) for e in entries if e.is_dir())
     for folder, folder_path in folders:
         with os.scandir(folder_path) as entries:
-            names = sorted(e.name for e in entries if e.is_file())
-        for name in names:
-            m = STACK_FILE.match(name)
-            if not m:
-                continue
-            key = (folder.lower(), m["prefix"].lower())
-            group = groups.get(key)
-            if group is None:
-                group = groups[key] = _Group(folder, m["prefix"])
-                group.digits = len(m["t"])
-            group.files[int(m["t"])] = os.path.join(folder_path, name)
-    return groups
+            names = sorted(e.name for e in entries if e.is_file() and e.name.lower().endswith(SUFFIX))
+        found.extend((folder, os.path.join(folder_path, name)) for name in names)
+    return found
 
 
 def open(path: str, tiles: str = "separate", resolutions: str = "base"):  # noqa: A001
@@ -604,30 +613,55 @@ def open_python(path: str, tiles: str = "separate", resolutions: str = "base") -
         raise UnsupportedFormatError(f"{path!r} is not a part of a Luxendo experiment (a folder "
                                      "holding raw/ with folders of .lux.h5 stacks)")
     raw = os.path.join(root, RAW)
-    groups = _scan(raw)
+    found = _scan(raw)
+    if not found:
+        raise CorruptFileError(f"{root!r}: no stack file of the experiment is there (raw/ "
+                               "holds no .lux.h5)")
+
+    def shown(path):
+        return os.path.relpath(path, root).replace(os.sep, "/")
+
+    # every file's place is what its own JSON says (stack, grid position, channel,
+    # objective, camera, time point), never its folder's or file's name
+    groups: dict = {}
+    for folder, path in found:
+        try:
+            with h5py.File(path, "r") as h5:
+                info = _info(h5)
+        except OSError as exc:
+            raise CorruptFileError(f"{path!r}: {exc}") from exc
+        t, identity = _place(path, info)
+        group = _Group(folder, identity)
+        group = groups.setdefault(group.key() + (group.channel(),), group)
+        if t in group.files:
+            key = group.key()
+            raise UnsupportedFormatError(
+                f"{root!r}: channel {group.channel()} twice for stack {_shown(key[0], key[1])}, "
+                f"objective {key[2]!r}, camera {key[3]!r}, time point {t}: "
+                f"{shown(group.files[t])} and {shown(path)}")
+        group.files[t] = path
+    # the link files say which files should exist; one raw/ lacks has no JSON to say its
+    # place, so it is only counted
     expected, links = _expected(root)
-    for folder, name in expected:
-        m = STACK_FILE.match(name)
-        if not m:
-            continue
-        key = (folder.lower(), m["prefix"].lower())
-        group = groups.get(key)
-        if group is None:
-            group = groups[key] = _Group(folder, m["prefix"])
-            group.digits = len(m["t"])
-        group.expected.add(int(m["t"]))
+    on_disk = {f"{folder}/{os.path.basename(path)}".lower() for folder, path in found}
+    lost = sorted(f"{folder}/{name}" for folder, name in expected
+                  if f"{folder}/{name}".lower() not in on_disk)
+    if lost:
+        warnings.warn(MissingImagesWarning(
+            f"{root!r}: {os.path.basename(links[0])!r} names {len(lost)} stack files that are "
+            f"missing (e.g. {'raw/' + lost[0]!r}): a stack file's place is read from its own "
+            "metadata, so they are left out"), stacklevel=3)
 
     reader = _hdf5.ChunkReader(root)
     try:
-        present = [g for g in groups.values() if g.files]
-        for group in present:
+        for group in groups.values():
             first = group.files[min(group.files)]
             try:
                 with h5py.File(first, "r") as h5:
                     _identify(group, h5)
             except OSError as exc:
                 raise CorruptFileError(f"{first!r}: {exc}") from exc
-        images = _images(root, groups, present, tiles, resolutions, reader)
+        images = _images(root, list(groups.values()), tiles, resolutions, reader)
     except BaseException:
         reader.close()
         raise
@@ -638,84 +672,85 @@ def open_python(path: str, tiles: str = "separate", resolutions: str = "base") -
     return _ExperimentFile(root, images, files, reader, links)
 
 
-def _images(root, groups, present, tiles, resolutions, reader) -> list:
-    if not present:
-        raise CorruptFileError(f"{root!r}: no stack file of the experiment is there (raw/ "
-                               "holds no .lux.h5)")
-    # groups only a link file names take their place from their names
-    for group in groups.values():
-        if not group.files:
-            named = _named(group.folder, group.prefix)
-            named["stack"] = named["stack"] if named["stack"] is not None else 0
-            named["objective"] = named["objective"] or ""
-            group.identity = named
+def _images(root, groups, tiles, resolutions, reader) -> list:
     by_image: dict = {}
-    for group in groups.values():
+    for group in groups:
         by_image.setdefault(group.key(), []).append(group)
-    # an image only a link file names (no file of it in raw/) is left out
-    keys = sorted(k for k in by_image if any(g.files for g in by_image[k]))
+    # a stack's grid tiles row by row, as their tile index counts them
+    keys = sorted(by_image,
+                  key=lambda k: (k[0], k[1][::-1], k[2], k[3]))
     stacks = sorted({k[0] for k in keys})
-    views = sorted({k[1:] for k in keys})
-    if tiles == "mosaic" and len(stacks) > 1:
-        raise UnsupportedFormatError(f"{root!r}: tiles='mosaic': a Luxendo experiment does not "
-                                     "say how its stacks are placed")
+    # per stack its grid positions, row by row
+    tiles_of = {s: sorted({k[1] for k in keys if k[0] == s}, key=lambda g: g[::-1]) for s in stacks}
+    tiled = any(len(t) > 1 for t in tiles_of.values())
+    views = sorted({k[2:] for k in keys})
+    if tiles == "mosaic" and tiled:
+        raise UnsupportedFormatError(f"{root!r}: tiles='mosaic' is not built for Luxendo grid tiles "
+                                     "yet: open them with tiles='separate' and place them by "
+                                     "metadata.position or coordinate_transformations")
     name = os.path.basename(root)
     images, missing, total, example = [], 0, 0, None
     for key in keys:
-        members = by_image[key]
-        on_disk = [g for g in members if g.files]
+        members = sorted(by_image[key], key=lambda g: (g.channel(), g.folder.lower()))
+        on_disk = members
         shapes = {(g.shape, g.dtype) for g in on_disk}
         if len(shapes) != 1:
             raise UnsupportedFormatError(
-                f"{root!r}: the channels of stack {key[0]}, objective {key[1]!r}, camera "
-                f"{key[2]!r} differ in size or type: {sorted(map(str, shapes))}")
+                f"{root!r}: the channels of stack {_shown(key[0], key[1])}, objective {key[2]!r}, "
+                f"camera {key[3]!r} differ in size or type: {sorted(map(str, shapes))}")
         shape, dtype = shapes.pop()
-        members.sort(key=lambda g: (g.identity["channel"] if g.identity["channel"] is not None
-                                    else 1 << 30, g.folder.lower()))
-        seen = {}
-        for g in members:
-            c = g.identity["channel"]
-            if c is not None and c in seen:
-                raise UnsupportedFormatError(
-                    f"{root!r}: channel {c} twice for stack {key[0]}, objective {key[1]!r}, "
-                    f"camera {key[2]!r}: raw/{seen[c]} and raw/{g.folder}")
-            seen[c] = g.folder
         times = set()
         for g in members:
             times.update(g.files)
-            times.update(g.expected)
         t0, t1 = min(times), max(times)
         grid = [[g.files.get(t) for g in members] for t in range(t0, t1 + 1)]
         for t, row in enumerate(grid):
             for g, p in zip(members, row):
                 if p is None:
                     missing += 1
-                    example = example or f"raw/{g.folder}/{g.name(t + t0)}"
+                    example = example or (
+                        f"stack {_shown(key[0], key[1])}, channel {g.channel()}, objective "
+                        f"{key[2]!r}, camera {key[3]!r}, time point {t + t0}")
         total += len(grid) * len(members)
         level_names = set.intersection(*(set(g.levels) for g in on_disk))
         levels = sorted(level_names, key=lambda n: -int(np.prod(on_disk[0].levels[n])))
-        index = {"series": 0}
-        if len(stacks) > 1:
-            index["tile"] = stacks.index(key[0])
+        index = {"series": stacks.index(key[0])}
+        if tiled:
+            index["tile"] = tiles_of[key[0]].index(key[1])
         if len(views) > 1:
-            index["view"] = views.index(key[1:])
+            index["view"] = views.index(key[2:])
         ident = on_disk[0].identity
+        stack = _shown(ident["stack"], ident.get("grid"))
         label = name if len(keys) == 1 else \
-            f"{name} st:{ident['stack']} obj:{ident['objective']} cam:{ident['camera']}"
+            f"{name} st:{stack} obj:{ident['objective']} cam:{ident['camera']}"
         firsts = sorted(on_disk[0].files.items())
         span = (firsts[0][0], firsts[-1][0])
         channels = [dict(g.identity) for g in members]
+        # where the stack lies: its first channel's affine (the others should agree)
+        stage = on_disk[0].stage
+        if stage is not None:
+            for g in on_disk:
+                if g.stage is not None and np.any(np.abs(stage[:3] - g.stage[:3])
+                                                  > SAME_SCALE * np.maximum(np.abs(stage[:3]), 1)):
+                    warnings.warn(CompositeWarning(
+                        f"{root!r}: the channels of stack {_shown(key[0], key[1])}, objective "
+                        f"{key[2]!r}, camera {key[3]!r} are placed differently (raw/{on_disk[0].folder} "
+                        f"and raw/{g.folder}): the first one's place is used"), stacklevel=4)
+                    break
+        place = None if stage is None else luxendo_placement(stage, dict(on_disk[0].metadata.pixel_sizes))
 
-        def metadata(on_disk=on_disk, members=members, firsts=firsts, span=span):
+        def metadata(on_disk=on_disk, members=members, firsts=firsts, span=span, place=place):
             meta = on_disk[0].metadata
             sizes = dict(meta.pixel_sizes)
             if span[1] > span[0]:
                 step = _time_step([firsts[0][1], firsts[-1][1]], span)
                 if step is not None:
                     sizes["t"] = step
+            placed = place is not None and place[0] == "position"
             return Metadata(pixel_sizes=sizes, channels=tuple(
                 g.metadata.channels[0] if g.metadata is not None
-                else Channel(name=g.identity.get("channel_description")) for g in members))
+                else Channel(name=g.identity.get("channel_description")) for g in members),
+                position=place[1] if placed else {}, coordinate_system=system_id("sample") if placed else None)
 
         listed = resolutions == "all"
         pyramid = []
@@ -726,17 +761,17 @@ def _images(root, groups, present, tiles, resolutions, reader) -> list:
                 len(images), label, level_index, grid, channels, t0, level,
                 (len(grid), len(members)) + tuple(level_shape), dtype, None, reader,
                 metadata if r == 0 else None, on_disk[0].chunks.get(level)))
+        pyramid[0]._placed = place is not None
+        pyramid[0]._edge = place[1] if place is not None and place[0] == "edge" else None
         for image in pyramid:
             image._resolutions = pyramid
             # _naming: the files' stack, objective and camera labels tell several apart
-            image._label = (f"st:{ident['stack']} obj:{ident['objective']} "
-                            f"cam:{ident['camera']}")
+            image._label = f"st:{stack} obj:{ident['objective']} cam:{ident['camera']}"
         images.extend(pyramid if listed else pyramid[:1])
     for n, image in enumerate(images):
         image._position = n
     if missing:
-        source = "a link file" if any(g.expected for g in groups.values()) else "the time numbering"
         warnings.warn(MissingImagesWarning(
-            f"{root!r}: {missing} of {total} stack files are missing (e.g. {example!r}, by "
-            f"{source}): read as zeros"), stacklevel=4)
+            f"{root!r}: {missing} of {total} stack files are missing ({example}; the other files' "
+            "time points and channels say it should be there): read as zeros"), stacklevel=4)
     return images

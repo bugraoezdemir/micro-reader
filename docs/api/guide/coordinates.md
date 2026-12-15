@@ -27,6 +27,7 @@ Two images are in the same coordinate system when their `metadata.coordinate_sys
 | SVS, SCN, QPTIFF slides | `slide` |
 | Plates (Harmony, Columbus, CellVoyager, Opera Flex, ImageXpress HCS.ai) | One system per well, such as `well-B2` |
 | BigDataViewer / BigStitcher | `global` or `global-registered` |
+| Luxendo | `sample` (each stack's whole `affine_to_sample`) |
 
 The [reference](../reference/coordinates.md#how-a-position-names-its-system) describes how each format assigns coordinate systems.
 
@@ -64,6 +65,8 @@ with micro_reader.open("HisYFP-SPIM.xml") as f:
 ```
 
 A coordinate system with `estimated=True`, such as `global-registered`, is derived from registration rather than directly recorded by the microscope.
+
+Luxendo stacks are placed by their whole `affine_to_sample`. On a MuVi SPIM it turns every stack by the stage's rotation (45 or 90 degrees) and mirrors the second camera (a negative x scale), so each stack has an affine edge into `sample` instead of a position. A stack the affine only scales and shifts has a position in `sample`.
 
 Other formats do not currently provide coordinate transformations, so `f.coordinate_transformations` is empty for them.
 

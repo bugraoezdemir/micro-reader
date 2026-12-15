@@ -192,7 +192,7 @@ UNPLACED_FORMATS = {
     ("nd2", "nd2-legacy"), ("oir", "oir"), ("vsi", "vsi"), ("vsi", "ets"),
     ("tiff", "bif"), ("tiff", "philips"), ("dv", "dv"), ("mrc", "mrc"),
     ("tiff", "tiff"), ("tiff", "bigtiff"),
-    ("hdf5", "luxendo"), ("hdf5", "fiji-hdf5"), ("ilastik", "ilastik"),
+    ("hdf5", "fiji-hdf5"), ("ilastik", "ilastik"),
     ("metaxpress", "metaxpress"),
     # no position either, and no row of 4.3-4.11 places them
     ("ics", "ics"), ("micromanager", "micromanager-files"),
