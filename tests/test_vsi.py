@@ -84,6 +84,7 @@ def test_the_stack_origin_is_kept_as_its_stage_position(tmp_path):
             assert md.stage_position["y"].value == pytest.approx(-64377.37)
             assert md.stage_position["x"].unit == "micrometer"
         assert f.images[1].metadata.stage_position == {}           # the macro picture
+    (tmp_path / "none").mkdir()
     with _native(_simple(tmp_path / "none", levels)) as f:
         assert f.images[0].metadata.stage_position == {}
 
