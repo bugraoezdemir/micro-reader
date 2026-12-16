@@ -10,7 +10,9 @@
   - VSI: the stack's `RWC_FRAME_ORIGIN` (x, y).
   - Viventis: the position's x, y and z from the acquisition's
     `Settings/STAGE_PositionSettings.json`, found by the name before `_Settings` in the
-    folder name.
+    image's `Name` in the companion OME-XML (`Position 2_Settings 2`), not in the folder
+    name, so a renamed folder keeps its position. The folder only locates the Settings
+    file.
   - An OME-TIFF image with no position of its own (a Harmony stitched image): its
     `WellSample`'s x and y.
 

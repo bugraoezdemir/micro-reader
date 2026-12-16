@@ -15,7 +15,7 @@ OME-TIFFs: each ``TiffData`` says which file (``UUID FileName``), which pages
   comes from ``PhysicalSizeZ``, else the planes' even ``PositionZ`` steps,
   else the members. Positions (``Plane`` PositionX / Y) are in the set's one
   ``stage`` system (plan 4.6), also for a member opened on its own.  A
-  Viventis position folder (``Position 1_Settings 1``) without them keeps the
+  Viventis image (``Name="Position 1_Settings 1"``) without them keeps the
   acquisition's ``Settings/STAGE_PositionSettings.json`` entry as recorded in
   ``stage_position`` (``_viventis_stage``).
 - Matching: a member belongs to the set when its own OME UUID is the one the
@@ -149,7 +149,7 @@ class _Series:
                                           lambda: self.annotations(core))
                 meta = meta or Metadata.unknown(self.sizes["c"])
                 if not meta.position and not meta.stage_position:
-                    stage = _viventis_stage(core.path)
+                    stage = _viventis_stage(core.path, self.element.get("Name"))
                     if stage:
                         meta = replace(meta, stage_position=stage)
                 if "z" not in meta.pixel_sizes and self.sizes["z"] > 1:
@@ -811,17 +811,20 @@ def _well_sample(core, element):
 VIVENTIS_STAGE = os.path.join("Settings", "STAGE_PositionSettings.json")
 
 
-def _viventis_stage(path: str) -> dict:
-    """The stage position Viventis records for the companion at *path*, as recorded
-    (micrometres; which point of the field it is, is not stated): its folder is
-    ``<Name>_Settings <k>`` (``Position 1_Settings 1``), and the acquisition's
-    ``Settings/STAGE_PositionSettings.json`` lists ``{"Name", "PositionX", "PositionY",
-    "PositionZ"}`` per position (micro-reader issue #40, point 9).  {} without the file or
-    an entry of that name (Rust: ``companion_files::viventis_stage``)."""
-    folder = os.path.dirname(os.path.abspath(path))
-    head, found, _ = os.path.basename(folder).partition("_Settings")
-    if not found:
+def _viventis_stage(path: str, image_name) -> dict:
+    """The stage position Viventis records for the image named *image_name* of the
+    companion at *path*, as recorded (micrometres; which point of the field it is, is not
+    stated).  Viventis names the image ``<Name>_Settings <k>`` (``Position 1_Settings 1``)
+    in the companion's OME-XML, and the acquisition's ``Settings/STAGE_PositionSettings.json``
+    lists ``{"Name", "PositionX", "PositionY", "PositionZ"}`` per position (micro-reader
+    issue #40, point 9).  The name comes from the OME-XML, not from the folder, so a renamed
+    folder keeps its position; the folder only locates the Settings file (its parent's, else
+    its own).  {} without such a name, the file or an entry of that name (Rust:
+    ``companion_files::viventis_stage``)."""
+    head, found, _ = (image_name or "").partition("_Settings")
+    if not found or not head.strip():
         return {}
+    folder = os.path.dirname(os.path.abspath(path))
     for where in (os.path.dirname(folder), folder):         # the first file that reads
         try:
             with builtins.open(os.path.join(where, VIVENTIS_STAGE), encoding="utf-8") as fh:

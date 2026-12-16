@@ -42,7 +42,7 @@ def _write(folder, *, T=2, C=2, Z=3, order="XYZCT", layout="planes", images=1, o
            points_to="this", list_uuids=True, physical_z=True, positions_z=None, skip=(),
            name="set.companion.ome", absolute=False, member_shape=None, time=True,
            channel_info=True, metadata_file="set.companion.ome", dpi96=False,
-           positions_xy=None):
+           positions_xy=None, image_name=None):
     """A companion set in *folder*. *layout*: "planes" (one file per plane) or
     "stacks" (one file per timepoint, its planes in DimensionOrder; T must be
     slowest). *time* / *channel_info*: the companion gives a TimeIncrement /
@@ -54,6 +54,7 @@ def _write(folder, *, T=2, C=2, Z=3, order="XYZCT", layout="planes", images=1, o
     *positions_xy*: {t: (x, y)} in um, the PositionX / Y of every plane of that
     timepoint (the field's centre), each image 1000 um further in x; every
     plane gets a Plane element, the other timepoints' without a position.
+    *image_name*: the Image's Name (default ``series <n>``).
     -> (companion path, {(image, t, c, z): plane})."""
     os.makedirs(folder, exist_ok=True)
     this = "urn:uuid:companion-0"
@@ -121,7 +122,7 @@ def _write(folder, *, T=2, C=2, Z=3, order="XYZCT", layout="planes", images=1, o
         pz = ' PhysicalSizeZ="2.5" PhysicalSizeZUnit="µm"' if physical_z else ""
         tinc = ' TimeIncrement="60" TimeIncrementUnit="s"' if time else ""
         xml_images.append(
-            f'<Image ID="Image:{im}" Name="series {im}"><Pixels ID="Pixels:{im}" '
+            f'<Image ID="Image:{im}" Name="{image_name or f"series {im}"}"><Pixels ID="Pixels:{im}" '
             f'DimensionOrder="{order}" Type="uint16" SizeX="{X}" SizeY="{Y}" SizeZ="{Z}" '
             f'SizeC="{C}" SizeT="{T}" PhysicalSizeX="0.5" PhysicalSizeY="0.5"{pz} '
             f'{tinc}>{chans}{"".join(tiffdata)}{planes}'
@@ -1219,10 +1220,12 @@ def test_a_stitched_image_keeps_its_well_sample_position_as_recorded(tmp_path, p
 def test_a_viventis_position_keeps_its_stage_position_as_recorded(tmp_path):
     """Issue #40, point 9: Viventis records each position's stage coordinates only in
     the acquisition's Settings/STAGE_PositionSettings.json, by the name before
-    ``_Settings`` of its folder (as on a ViventisTraining acquisition: Position 2 at
-    -10802.158, -400.101, -1017.977 um). Kept as ``stage_position``, as recorded (centre
-    or corner is not stated); a folder the file does not list, or without the file, has
-    none."""
+    ``_Settings`` of the companion's Image Name (``Position 2_Settings 2``, as on a
+    ViventisTraining acquisition: Position 2 at -10802.158, -400.101, -1017.977 um).
+    Kept as ``stage_position``, as recorded (centre or corner is not stated). The name
+    comes from the OME-XML, never the folder: a renamed folder keeps its position, and a
+    folder named like a position whose image is not gets none. A name the file does not
+    list, or no file, gives none."""
     acquisition = tmp_path / "20250506_111154_Training"
     (acquisition / "Settings").mkdir(parents=True)
     (acquisition / "Settings" / "STAGE_PositionSettings.json").write_text(
@@ -1230,15 +1233,18 @@ def test_a_viventis_position_keeps_its_stage_position_as_recorded(tmp_path):
         '"Name": "Position 1"}, {"PositionX": -10802.158, "PositionY": -400.101, "PositionZ": -1017.977, '
         '"SkipPosition": false, "Name": "Position 2"}]', encoding="utf-8")
     um = "micrometer"
-    for folder, want in (("Position 2_Settings 2", {"x": (-10802.158, um), "y": (-400.101, um),
-                                                    "z": (-1017.977, um)}),
-                         ("Position 7_Settings 1", {})):
-        path, _ = _write(str(acquisition / folder))
+    two = {"x": (-10802.158, um), "y": (-400.101, um), "z": (-1017.977, um)}
+    for folder, name, want in (("Position 2_Settings 2", "Position 2_Settings 2", two),
+                               ("renamed by hand", "Position 2_Settings 2", two),
+                               ("Position 1_Settings 1", "Position 7_Settings 1", {}),
+                               ("Position 2_Settings 2b", None, {})):     # Name "series 0"
+        path, _ = _write(str(acquisition / folder), image_name=name)
         with _native(path) as f:
             md = f.images[0].metadata
             assert md.position == {} and md.coordinate_system is None
-            assert {a: (q.value, q.unit) for a, q in md.stage_position.items()} == want
-    path, _ = _write(str(tmp_path / "elsewhere" / "Position 1_Settings 1"))
+            assert {a: (q.value, q.unit) for a, q in md.stage_position.items()} == want, folder
+    path, _ = _write(str(tmp_path / "elsewhere" / "Position 1_Settings 1"),
+                     image_name="Position 1_Settings 1")
     with _native(path) as f:
         assert f.images[0].metadata.stage_position == {}
 
