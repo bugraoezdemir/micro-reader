@@ -793,3 +793,121 @@ def test_label_and_preview_are_unplaced_and_their_file_declares_nothing(tmp_path
 def test_czi_is_checked_strictly_by_the_session():
     import conftest
     assert "czi" not in conftest.POSITIONS_WITHOUT_A_SYSTEM
+
+
+def _time_series(activated="true", value="60"):
+    """The experiment's ``TimeSeriesSetup`` as ZEN writes it (``DefaultUnitFormat`` is
+    the unit ZEN shows it in; the value is in seconds)."""
+    return ("<Experiment><ExperimentBlocks><AcquisitionBlock><SubDimensionSetups>"
+            f'<TimeSeriesSetup IsActivated="{activated}"><Interval><TimeSpan>'
+            f"<Value>{value}</Value><DefaultUnitFormat>min</DefaultUnitFormat>"
+            "</TimeSpan></Interval></TimeSeriesSetup>"
+            "</SubDimensionSetups></AcquisitionBlock></ExperimentBlocks></Experiment>")
+
+
+def _timepoints(n=2):
+    a = np.zeros((8, 10), np.uint16)
+    return [dict(series=0, plane={"C": 0, "T": t}, x=0, y=0, height=8, width=10, dtype="u2",
+                 compression=0, payload=raw_payload(a)) for t in range(n)]
+
+
+@pytest.mark.parametrize("metadata, step", [
+    (_time_series(), 60.0),                                # a tile scan: the experiment's
+    (_time_series(activated="false"), None),               # no time series
+    (_time_series(value="0"), None),
+    ("<Information><Image><Dimensions><T><Positions><Interval><Increment>59.8273273"
+     "</Increment></Interval></Positions></T></Dimensions></Image></Information>"
+     + _time_series(), 59.8273273),                         # stitched: the measured one wins
+])
+def test_a_tile_scan_takes_its_time_step_from_the_time_series_setup(tmp_path, metadata, step):
+    """Issue #40, point 10: ZEN's tile scans record the time step only as the interval
+    of the experiment's ``TimeSeriesSetup`` (60 s, shown as 1 min); the same data
+    stitched in ZEN records the measured ``Increment``, which is kept.  A setup that is
+    not activated is no time series."""
+    path = str(tmp_path / "timelapse.czi")
+    write_raw(path, _timepoints(), SCALING + metadata)
+    with _native(path) as f:
+        sizes = f.images[0].metadata.pixel_sizes
+        if step is None:
+            assert "t" not in sizes
+        else:
+            assert sizes["t"] == micro_reader.Quantity(step, "second")
+
+
+def _scene_centre(x, y):
+    return ("<Information><Image><Dimensions><S><Scenes>"
+            f'<Scene Index="0" Name="TR1"><CenterPosition>{x},{y}</CenterPosition></Scene>'
+            "</Scenes></S></Dimensions></Image></Information>")
+
+
+def test_a_scene_stitched_in_zen_is_placed_by_its_center_position(tmp_path):
+    """Issue #40, point 9: a scene stitched in ZEN has no stage tags; its XML keeps
+    ``Scene/CenterPosition``, the centre of the whole scene (the tiles' centre in the
+    tile scan it came from), so its first pixel's centre is that minus half the scene."""
+    a = np.zeros((8, 10), np.uint16)
+    tile = dict(series=0, plane={"C": 0}, x=0, y=0, height=8, width=10, dtype="u2",
+                compression=0, payload=raw_payload(a))
+    path = str(tmp_path / "stitched.czi")
+    write_raw(path, [tile], SCALING + _scene_centre(-100.5, 200.25))
+    with _native(path) as f:
+        md = f.images[0].metadata
+        assert md.coordinate_system == "stage"
+        assert {a: q.value for a, q in md.position.items()} == \
+            pytest.approx({"x": -100.5 - 5 + 0.5, "y": 200.25 - 4 + 0.5})
+    write_raw(path, [tile], SCALING)                       # neither: unplaced, as before
+    with _native(path) as f:
+        assert f.images[0].metadata.position == {}
+
+
+def test_the_focus_of_the_first_plane_is_the_z_position(tmp_path):
+    """Issue #40, point 6: every subblock records its ``FocusPosition``; the image's z
+    is that of its first subblock, the first plane, with x and y from the stage tags or
+    the scene.  An unplaced image gets no z either."""
+    um = "micrometer"
+    a = np.zeros((8, 10), np.uint16)
+
+    def plane(z, tags):
+        return dict(series=0, plane={"C": 0, "Z": z}, x=0, y=0, height=8, width=10, dtype="u2",
+                    compression=0, payload=raw_payload(a), tags=tags)
+    path = str(tmp_path / "focus.czi")
+    stage = {"StageXPosition": 105.0, "StageYPosition": 204.0}
+    write_raw(path, [plane(0, {**stage, "FocusPosition": 7835.711}),
+                     plane(1, {**stage, "FocusPosition": 7845.711})], SCALING)
+    with _native(path) as f:
+        position = f.images[0].metadata.position
+        assert {a: q.unit for a, q in position.items()} == {"x": um, "y": um, "z": um}
+        assert {a: q.value for a, q in position.items()} == \
+            pytest.approx({"x": 100.5, "y": 200.5, "z": 7835.711})
+    write_raw(path, [plane(0, {"FocusPosition": 7835.711})], SCALING + _scene_centre(105.0, 204.0))
+    with _native(path) as f:                              # stitched in ZEN: x, y from the scene
+        assert f.images[0].metadata.position["z"] == micro_reader.Quantity(7835.711, um)
+    write_raw(path, [plane(0, {"FocusPosition": 7835.711})], SCALING)
+    with _native(path) as f:                              # unplaced: no z alone
+        assert f.images[0].metadata.position == {}
+    write_raw(path, [plane(0, stage)], SCALING)
+    with _native(path) as f:                              # no focus recorded: x and y only
+        assert set(f.images[0].metadata.position) == {"x", "y"}
+
+
+def test_a_stack_whose_first_plane_is_missing_takes_its_focus_down(tmp_path):
+    """Issue #40, point 6: a scene stitched in ZEN can lack a plane (here z 0 of the
+    first scene): its first subblock is z 1, 10 um above, so the image's z is its focus
+    less one z step.  Without a z step the z is not known."""
+    a = np.zeros((8, 10), np.uint16)
+    stage = {"StageXPosition": 105.0, "StageYPosition": 204.0}
+
+    def tile(series, z, focus):
+        return dict(series=series, plane={"C": 0, "Z": z}, x=100 * series, y=0, height=8, width=10,
+                    dtype="u2", compression=0, payload=raw_payload(a),
+                    tags={**stage, "FocusPosition": focus})
+    tiles = [tile(1, 0, 7835.711), tile(1, 1, 7845.711), tile(0, 1, 7845.711)]
+    step = '<Distance Id="Z"><Value>1E-05</Value></Distance>'
+    path = str(tmp_path / "missing_plane.czi")
+    write_raw(path, tiles, SCALING.replace("</Items>", step + "</Items>"))
+    with _native(path) as f:
+        zs = {im.index["series"]: im.metadata.position["z"].value for im in f.images}
+        assert zs == pytest.approx({0: 7835.711, 1: 7835.711})
+    write_raw(path, tiles, SCALING)
+    with _native(path) as f:
+        found = {im.index["series"]: set(im.metadata.position) for im in f.images}
+        assert found == {0: {"x", "y"}, 1: {"x", "y", "z"}}

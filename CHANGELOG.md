@@ -16,6 +16,19 @@
   - An OME-TIFF image with no position of its own (a Harmony stitched image): its
     `WellSample`'s x and y.
 
+- **CZI: the time step, the stitched scene's position and the focus as z** (issue #40,
+  points 10, 9 and 6), where micro-reader had none.
+  - Time step: a tile scan records no `Dimensions/T/.../Increment`; the interval of the
+    experiment's activated `TimeSeriesSetup` is taken instead (in seconds, though ZEN
+    shows 60 as 1 min). A measured `Increment` still comes first; a setup that is not
+    activated (every ZEN file has one) gives none.
+  - A scene stitched in ZEN has no stage tags; its `Scene/CenterPosition` places it,
+    as the centre of the whole scene, after `Positions/Position`. On the data of issue
+    #40 that is the centre of the two tiles of the tile scan it was stitched from.
+  - z: the focus of the image's first plane, on every placed image: the `FocusPosition`
+    of its first subblock, less one z step per plane that subblock lies below the first
+    (a stitched scene can lack its first plane). An unplaced image gets no z.
+
 ### Fixed
 
 - **Harmony and Columbus pixel sizes are calibrated by the channel's `OrientationMatrix`**

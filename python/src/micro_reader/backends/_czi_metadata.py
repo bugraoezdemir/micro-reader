@@ -5,7 +5,9 @@ segment (``ZISRAWMETADATA``) and the first subblock's own metadata.
   metres; given in the file's display unit (``DefaultUnitFormat``, normally
   µm) when OME-Zarr has a name for it, else micrometres.
 - Time step: ``Information/Image/Dimensions/T/Positions/Interval/Increment``
-  (seconds).
+  (seconds), else the interval of the experiment's activated ``TimeSeriesSetup``
+  (``Interval/TimeSpan/Value``, seconds, whatever its ``DefaultUnitFormat``: that is
+  the unit ZEN shows it in), as ZEN's tile scans record only that (issue #40, point 10).
 - Channels: ``Information/Image/Dimensions/Channels/Channel`` (Name, Color,
   Excitation / EmissionWavelength in nm), colours missing there from
   ``DisplaySetting/Channels``.
@@ -13,7 +15,11 @@ segment (``ZISRAWMETADATA``) and the first subblock's own metadata.
   from ``StageXPosition`` / ``StageYPosition`` (µm) of the image's first
   subblock, which Zeiss records for the centre of that field of view
   (Bio-Formats reports it as is: the centre); files without it: the
-  scene's ``Positions/Position`` in the XML, taken as the image's centre.
+  scene's ``Positions/Position`` in the XML, else its ``CenterPosition``
+  (``x,y``; a scene stitched in ZEN records only that: issue #40, point 9),
+  taken as the centre of the whole scene.  z: the focus of the image's first
+  plane, the ``FocusPosition`` (µm) of its first subblock less the planes that
+  subblock lies below the first (issue #40, point 6).
   Every position of a file is in one stage space, coordinate system
   ``stage`` (plan 4.3): check 4.13 found the series of a file in one space
   on every file that could answer (slide scans from two Zeiss scanner
@@ -91,10 +97,24 @@ def pixel_sizes(root) -> dict:
             shown_q = q
         sizes[axis] = quantity(shown_q.value, shown_q.unit)
     increment = root.findtext("Metadata/Information/Image/Dimensions/T/Positions/Interval/Increment")
-    q = quantity(increment, "second")
+    q = quantity(increment, "second") or time_series_interval(root)
     if q:
         sizes["t"] = q
     return sizes
+
+
+def time_series_interval(root):
+    """The interval of the experiment's activated ``TimeSeriesSetup`` (seconds), or
+    None.  Every ZEN experiment has one; a file without a time series has it
+    ``IsActivated="false"``, often with 0.  ``DefaultUnitFormat`` is only the unit ZEN
+    shows it in (``min`` for 60)."""
+    experiment = root.find("Metadata/Experiment")
+    for e in experiment.iter("TimeSeriesSetup") if experiment is not None else ():
+        if (e.get("IsActivated") or "").strip().lower() == "true":
+            q = quantity(e.findtext("Interval/TimeSpan/Value"), "second")
+            if q:
+                return q
+    return None
 
 
 def channels(root, c_start: int, n: int) -> tuple:
@@ -129,7 +149,8 @@ def channels(root, c_start: int, n: int) -> tuple:
 
 
 def scene_position(root, scene: int) -> dict:
-    """The scene's stage position in the XML (µm): ``Positions/Position``."""
+    """The scene's stage position in the XML (µm): ``Positions/Position``, else its
+    ``CenterPosition`` (``x,y``), which a scene stitched in ZEN keeps."""
     if root is None:
         return {}
     for e in root.findall("Metadata/Information/Image/Dimensions/S/Scenes/Scene"):
@@ -138,6 +159,11 @@ def scene_position(root, scene: int) -> dict:
             if p is not None:
                 out = {a: quantity(p.get(a.upper()), "micrometer", positive=False)
                        for a in ("x", "y")}
+                return {a: q for a, q in out.items() if q}
+            parts = (e.findtext("CenterPosition") or "").split(",")
+            if len(parts) == 2:
+                out = {a: quantity(v.strip(), "micrometer", positive=False)
+                       for a, v in zip("xy", parts)}
                 return {a: q for a, q in out.items() if q}
     return {}
 
@@ -234,6 +260,24 @@ def first_pixel_position(image, centre: dict, s, sizes: dict) -> dict:
     return out
 
 
+def first_plane_focus(image, s, tags: dict, sizes: dict):
+    """The focus (µm) of *image*'s first plane, from the ``FocusPosition`` of its first
+    subblock *s*: that subblock may lie further down the stack (a plane missing in a
+    stitched scene), so its planes above the image's first are taken off at the z step.
+    None without a focus, or without a z step when one is needed."""
+    focus = quantity(tags.get("FocusPosition"), "micrometer", positive=False)
+    if focus is None:
+        return None
+    start = image._czi._dim_starts.get("Z", 0)
+    below = s.plane.get("Z", start) - start
+    if not below:
+        return focus
+    step = sizes.get("z")
+    if step is None:
+        return None
+    return Quantity(focus.value - below * step.to(focus.unit).value, focus.unit)
+
+
 def czi_metadata(image, fh, root) -> Metadata:
     """*image*'s Metadata; *fh* an open handle of its file, *root* the
     file's XML metadata (or None)."""
@@ -243,8 +287,10 @@ def czi_metadata(image, fh, root) -> Metadata:
     # the first subblock drawn of the first plane
     first = image._planes[min(image._planes)].subblocks[0] if image._planes else None
     position = {}
+    tags = {}
     if first is not None and first.position >= 0:
-        centre = position_from_tags(subblock_tags(fh, first.position))
+        tags = subblock_tags(fh, first.position)
+        centre = position_from_tags(tags)
         position = first_pixel_position(image, centre, first, sizes)
     if not position and first is not None:
         # no stage position per subblock: the scene's, taken as the centre of
@@ -255,6 +301,9 @@ def czi_metadata(image, fh, root) -> Metadata:
         y1 = max(e.y + e.height for e in tiles)
         whole = replace(first, x=x0, y=y0, width=x1 - x0, height=y1 - y0)
         position = first_pixel_position(image, scene_position(root, first.series), whole, sizes)
+    focus = first_plane_focus(image, first, tags, sizes)
+    if position and focus is not None:
+        position["z"] = focus
     ids = getattr(image, "_channel_ids", None)           # a part: the file's channels it holds
     if ids is not None:
         every = channels(root, 0, max(ids) + 1)

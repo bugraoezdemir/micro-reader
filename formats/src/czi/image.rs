@@ -20,7 +20,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::meta::{position_from_tags, subblock_tags, Xml};
+use super::meta::{focus_from_tags, position_from_tags, subblock_tags, Xml};
 use super::structure::{self, data_range, Damage, Entry, View};
 use crate::error::{Error, ErrorKind, Result};
 use crate::model::{Channel, CodecSpec, DType, Level, Metadata, Placed, PlacedTile, PlanePlacement,
@@ -402,8 +402,10 @@ impl Czi {
         if let Some(first) = rd.first {
             let s = &self.sources[first].entry;
             let view = View { f: &self.file, base: info.base, len: info.len };
+            let mut tags = Vec::new();
             if s.position >= 0 {
-                let centre = position_from_tags(&subblock_tags(&view, s.position));
+                tags = subblock_tags(&view, s.position);
+                let centre = position_from_tags(&tags);
                 position = first_pixel_position(rd.origin, &centre, (s.x, s.y, s.width, s.height), &sizes);
             }
             if position.is_empty() {
@@ -417,6 +419,21 @@ impl Czi {
                     let centre = xml.map(|x| x.scene_position(s.series as i64)).unwrap_or_default();
                     position = first_pixel_position(rd.origin, &centre, (x0, y0, x1 - x0, y1 - y0), &sizes);
                 }
+            }
+            // the focus of the first plane: the first subblock may lie further down the
+            // stack (a plane missing in a stitched scene), its planes above taken off
+            let start = *info.dim_starts.get("Z").unwrap_or(&0);
+            let below = (*s.plane.get("Z").unwrap_or(&start) - start) as f64;
+            let focus = focus_from_tags(&tags).and_then(|f| {
+                if below == 0.0 {
+                    return Some(f);
+                }
+                let (_, step) = sizes.iter().find(|(a, _)| *a == 'z')?;
+                let step = units::to(*step, f.unit)?.value;
+                Some(Quantity { value: f.value - below * step, unit: f.unit })
+            });
+            if let Some(z) = focus.filter(|_| !position.is_empty()) {
+                position.push(('z', z));
             }
         }
         let channels: Vec<Channel> = match (&rd.channel_ids, xml) {

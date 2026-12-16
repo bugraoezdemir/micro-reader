@@ -4,13 +4,17 @@
 //!
 //! - Pixel sizes: `Metadata/Scaling/Items/Distance` X / Y / Z, in metres in the
 //!   file, given in its display unit (`DefaultUnitFormat`) when that names a length,
-//!   micrometres otherwise; the time step from `.../T/Positions/Interval/Increment`.
+//!   micrometres otherwise; the time step from `.../T/Positions/Interval/Increment`,
+//!   else the interval of the experiment's activated `TimeSeriesSetup` (seconds).
+//!   ZEN's tile scans record only that one (issue #40, point 10).
 //! - Channels: `Information/Image/Dimensions/Channels/Channel` (Name, Color,
 //!   wavelengths), colours missing there from `DisplaySetting/Channels`.
-//! - Scenes: names, positions and the wells they lie in; the plate from the sample
-//!   holder's template.
+//! - Scenes: names, positions (`Positions/Position`, else `CenterPosition`, which a
+//!   scene stitched in ZEN keeps: issue #40, point 9) and the wells they lie in; the
+//!   plate from the sample holder's template.
 //! - Stage position of a subblock's field of view: its `StageXPosition` /
-//!   `StageYPosition` tags (micrometres).
+//!   `StageYPosition` tags (micrometres); its focus: `FocusPosition` (issue #40,
+//!   point 6).
 
 use roxmltree::{Document, Node};
 
@@ -126,7 +130,7 @@ impl Xml {
                 }
             }
             let increment = findtext(root, "Metadata/Information/Image/Dimensions/T/Positions/Interval/Increment");
-            if let Some(q) = quantity(increment, Some("second"), true, None) {
+            if let Some(q) = quantity(increment, Some("second"), true, None).or_else(|| time_series_interval(root)) {
                 out.push(('t', q));
             }
             out
@@ -169,6 +173,13 @@ impl Xml {
                             }
                         }
                         return out;
+                    }
+                    let text = findtext(e, "CenterPosition").unwrap_or("");
+                    let parts: Vec<&str> = text.split(',').collect();
+                    if parts.len() == 2 {
+                        return ['x', 'y'].into_iter().zip(parts)
+                            .filter_map(|(a, v)| quantity(Some(v.trim()), Some("micrometer"), false, None).map(|q| (a, q)))
+                            .collect();
                     }
                 }
             }
@@ -291,6 +302,24 @@ pub fn subblock_tags(v: &View, position: i64) -> Vec<(String, String)> {
     tags.children().filter(|c| c.is_element())
         .map(|c| (c.tag_name().name().to_string(), c.text().unwrap_or("").trim().to_string()))
         .collect()
+}
+
+/// `time_series_interval`: the interval of the experiment's activated `TimeSeriesSetup`
+/// (seconds), or None. Every ZEN experiment has one; a file without a time series has it
+/// `IsActivated="false"`, often with 0. `DefaultUnitFormat` is only the unit ZEN shows it
+/// in (`min` for 60).
+fn time_series_interval(root: Node) -> Option<Quantity> {
+    find(root, "Metadata/Experiment")?.descendants()
+        .filter(|e| e.is_element() && e.tag_name().name() == "TimeSeriesSetup")
+        .filter(|e| e.attribute("IsActivated").map(|v| v.trim().eq_ignore_ascii_case("true")).unwrap_or(false))
+        .find_map(|e| quantity(findtext(e, "Interval/TimeSpan/Value"), Some("second"), true, None))
+}
+
+/// The focus (micrometres) a subblock's tags record: `FocusPosition`, the last of a
+/// repeated tag.
+pub fn focus_from_tags(tags: &[(String, String)]) -> Option<Quantity> {
+    let text = tags.iter().rev().find(|(k, _)| k == "FocusPosition").map(|(_, v)| v.as_str());
+    quantity(text, Some("micrometer"), false, None)
 }
 
 /// The stage position (micrometres) a subblock's tags record for its field's centre.
