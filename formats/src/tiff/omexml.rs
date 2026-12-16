@@ -2,7 +2,7 @@
 //! (Workplan MR25, stage 4; the OME-XML parser RP5's plates will share): per
 //! `Image`, the pages its `TiffData` elements place, its annotation references and
 //! the parts of `Pixels` the metadata comes from (pixel sizes and time increment,
-//! channels, the first plane's position, the planes' time stamps); and the Modulo
+//! channels, the first plane's position and each timepoint's, the planes' time stamps); and the Modulo
 //! descriptions of the `XMLAnnotation` elements.
 //!
 //! As micro-reader's Python reader (backends/_tiff_metadata.py, on ElementTree)
@@ -52,6 +52,9 @@ pub struct OmePixels {
     pub channels: Vec<Attrs>,
     /// the first plane by (TheT, TheZ, TheC), the first of equals: its position
     pub first_plane: Option<Attrs>,
+    /// (TheT, its first plane by (TheZ, TheC), the first of equals: its position), by
+    /// TheT; only when the planes list more than one TheT
+    pub timepoints: Vec<(i64, Attrs)>,
     /// (TheT, DeltaT, DeltaTUnit) of the planes at TheZ = TheC = 0 with a DeltaT, in order
     pub stamps: Vec<(i64, String, Option<String>)>,
 }
@@ -113,11 +116,17 @@ pub fn summary(xml: &str) -> Result<OmeSummary, String> {
             Some(p) => {
                 let channels = children(&p, "Channel").map(|c| attrs(&c, &CHANNEL_ATTRS)).collect();
                 let mut first: Option<((i64, i64, i64), Node)> = None;
+                let mut per_t: std::collections::BTreeMap<i64, ((i64, i64), Node)> = std::collections::BTreeMap::new();
                 let mut stamps = Vec::new();
                 for plane in children(&p, "Plane") {
                     let key = (index(&plane, "TheT")?, index(&plane, "TheZ")?, index(&plane, "TheC")?);
                     if first.as_ref().is_none_or(|(k, _)| key < *k) {
                         first = Some((key, plane));
+                    }
+                    let at = (key.1, key.2);
+                    match per_t.get(&key.0) {
+                        Some((k, _)) if *k <= at => {}
+                        _ => { per_t.insert(key.0, (at, plane)); }
                     }
                     if key.1 == 0 && key.2 == 0 {
                         if let Some(dt) = plane.attribute("DeltaT").filter(|v| !v.is_empty()) {
@@ -128,6 +137,9 @@ pub fn summary(xml: &str) -> Result<OmeSummary, String> {
                 Some(OmePixels {
                     attrs: attrs(&p, &PIXELS_ATTRS), channels,
                     first_plane: first.map(|(_, n)| attrs(&n, &PLANE_ATTRS)), stamps,
+                    timepoints: if per_t.len() < 2 { Vec::new() } else {
+                        per_t.into_iter().map(|(t, (_, n))| (t, attrs(&n, &PLANE_ATTRS))).collect()
+                    },
                 })
             }
         };
@@ -177,6 +189,7 @@ mod tests {
         let p = im.pixels.as_ref().unwrap();
         assert_eq!(p.attrs, vec![("PhysicalSizeX", "0.5".into()), ("PhysicalSizeXUnit", "nm".into())]);
         assert_eq!(p.first_plane, Some(vec![("PositionX", "3".to_string())]));
+        assert_eq!(p.timepoints, vec![(0, vec![("PositionX", "3".to_string())]), (1, vec![("PositionX", "7".to_string())])]);
         assert_eq!(p.stamps, vec![(1, "2.5".into(), None), (0, "0.5".into(), Some("s".into()))]);
         assert_eq!(s.annotations[0].1[0][0], ("Type", "lambda".to_string()));
         assert_eq!(im.well_sample, None);

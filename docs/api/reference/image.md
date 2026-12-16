@@ -132,6 +132,8 @@ Image.plane_positions() -> PlanePositions | None
 Where the first pixel of each plane lies, for a file that records a position per plane and not only per image. It returns `None` when `metadata.position` holds for every plane, as far as the format reads. It is read on the first call, which can read a little of the file per plane, and kept. Every resolution level, part and view of an image has the image's. New in 0.8.0 (issue #40, point 6). Formats that fill it:
 
 - **CZI**: each timepoint's position, from the stage tags (`StageXPosition`, `StageYPosition`) and the focus (`FocusPosition`, as z) of the first subblock of its first plane, over `(t, c, z)` with `c` and `z` of size 1. A tile whose stage moved between timepoints gets the stage's moves; a scene read as a mosaic keeps ZEN's one canvas, so its timepoints lie where the canvas does.
+- **Harmony and Columbus**: each timepoint's field position, over `(t, c, z)` with `c` and `z` of size 1: `PositionX` / `PositionY` of the timepoint's first plane and `PositionZ` of its plane (c 0, z 0), relative to the well centre as `metadata.position`. The autofocus can move z from one timepoint to the next.
+- **OME-TIFF and OME companion sets**: each timepoint's x and y, over `(t, c, z)` with `c` and `z` of size 1: `PositionX` / `PositionY` of the timepoint's first `Plane` (lowest `TheZ`, then `TheC`), moved from the field's centre to the first pixel as `metadata.position` is. `PositionZ` stays out, as it does of `metadata.position`. A member file opened on its own takes its timepoints from its own planes.
 
 See [`PlanePositions`](metadata.md#planepositions).
 

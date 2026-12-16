@@ -92,6 +92,10 @@ fn child_of<'a, 'i: 'a>(n: roxmltree::Node<'a, 'i>) -> Child<'a> {
 pub struct Meta {
     pub pixel_sizes: Vec<(&'static str, Quantity)>,
     pub position: Vec<(&'static str, Quantity)>,
+    /// the position of each timepoint's first plane, as `position` is the field's
+    /// (issue #40, point 6: autofocus moves z from one timepoint to the next); empty
+    /// when no timepoint lies elsewhere
+    pub timepoints: Vec<Vec<(&'static str, Quantity)>>,
     /// name, emission, excitation
     pub channels: Vec<(Option<String>, Option<Quantity>, Option<Quantity>)>,
 }
@@ -367,20 +371,38 @@ fn field_meta(entries: &[((usize, usize, usize), &Entry<'_, '_>)], shape: (usize
                         e.value("MainExcitationWavelength", true)),
         });
     }
-    // the first pixel's centre, relative to the well's centre (y up in the index)
-    for (axis, name, sign, n) in [("x", "PositionX", 1.0, w), ("y", "PositionY", -1.0, h)] {
-        let (Some(q), Some(Some(px))) = (first.value(name, false), sizes.iter().find(|(a, _)| *a == axis).map(|(_, v)| *v)) else { continue };
-        let Some(px) = units::to(px, q.unit) else { continue };
-        if let Some(v) = units::quantity_of(sign * q.value - (n - 1) as f64 / 2.0 * px.value, Some(q.unit), false, None) {
-            meta.position.push((axis, v));
+    meta.position = field_position(first, entry_at(entries, Some(0), Some(0), Some(0)).unwrap_or(first), &sizes, h, w);
+    // each timepoint's: its first plane's x and y, its plane (c 0, z 0)'s z
+    if nt > 1 {
+        let timepoints: Vec<Vec<(&'static str, Quantity)>> = (0..nt).map(|t| match entry_at(entries, Some(t), None, None) {
+            None => Vec::new(),
+            Some(e) => field_position(e, entry_at(entries, Some(t), Some(0), Some(0)).unwrap_or(e), &sizes, h, w),
+        }).collect();
+        if timepoints.iter().any(|p| !p.is_empty() && *p != meta.position) {
+            meta.timepoints = timepoints;
         }
-    }
-    let plane0 = entry_at(entries, Some(0), Some(0), Some(0)).unwrap_or(first);
-    if let Some(z) = plane0.value("PositionZ", false) {
-        meta.position.push(("z", z));
     }
     meta.pixel_sizes = sizes.into_iter().filter_map(|(a, q)| q.map(|q| (a, q))).collect();
     meta
+}
+
+/// `_HarmonyImage._field_position`: the centre of the first pixel of the field whose
+/// plane `e` gives x and y and whose plane `z0` gives z, relative to the well's centre
+/// (y up in the index).
+fn field_position(e: &Entry<'_, '_>, z0: &Entry<'_, '_>, sizes: &[(&'static str, Option<Quantity>)], h: i64, w: i64)
+                  -> Vec<(&'static str, Quantity)> {
+    let mut out = Vec::new();
+    for (axis, name, sign, n) in [("x", "PositionX", 1.0, w), ("y", "PositionY", -1.0, h)] {
+        let (Some(q), Some(Some(px))) = (e.value(name, false), sizes.iter().find(|(a, _)| *a == axis).map(|(_, v)| *v)) else { continue };
+        let Some(px) = units::to(px, q.unit) else { continue };
+        if let Some(v) = units::quantity_of(sign * q.value - (n - 1) as f64 / 2.0 * px.value, Some(q.unit), false, None) {
+            out.push((axis, v));
+        }
+    }
+    if let Some(z) = z0.value("PositionZ", false) {
+        out.push(("z", z));
+    }
+    out
 }
 
 impl Harmony {

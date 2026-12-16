@@ -1269,6 +1269,10 @@ class _TiffImage(Image):
         n = self.shape[self.axes.index("c")] if "c" in self.axes else 1
         return tiff_metadata(self, n, self._meta_cache)
 
+    def _read_plane_positions(self):
+        from ._tiff_metadata import tiff_plane_positions
+        return tiff_plane_positions(self, self._meta_cache)
+
     def close(self) -> None:
         """This image is unusable afterwards; the file handles it shares with
         the other images of its series close with the file."""

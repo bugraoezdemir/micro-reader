@@ -312,6 +312,16 @@ class _EtImage:
         return min(planes, key=lambda e: (int(e.get("TheT", 0)), int(e.get("TheZ", 0)),
                                           int(e.get("TheC", 0))))
 
+    def timepoint_planes(self) -> dict:
+        """TheT -> its first plane by (TheZ, TheC), the first of equals, when the planes
+        list more than one TheT; {} otherwise."""
+        found = {}
+        for e in _children(self._pixels, "Plane"):
+            t, at = int(e.get("TheT", 0)), (int(e.get("TheZ", 0)), int(e.get("TheC", 0)))
+            if t not in found or at < found[t][0]:
+                found[t] = (at, e)
+        return {t: e for t, (_at, e) in found.items()} if len(found) > 1 else {}
+
     def stamped(self, n_t: int):
         return _stamped_time_step(self._pixels, n_t)
 
@@ -336,6 +346,9 @@ class _RustImage:
 
     def first_plane(self):
         return self._px[2]
+
+    def timepoint_planes(self) -> dict:
+        return dict(self._px[4]) if len(self._px) > 4 else {}
 
     def stamped(self, n_t: int):
         """``_stamped_time_step`` from the planes' stamps the summary lists."""
@@ -583,7 +596,7 @@ def ome_plane_position(plane, sizes: dict, shape: dict) -> dict:
     from its PositionX / Y, which Bio-Formats writes as the field's centre
     (checked: an OME-TIFF it converted from a CZI gives the CZI's first pixel
     this way); unknown without a pixel size or a length unit (OME's
-    "reference frame")."""
+    "reference frame").  PositionZ is no part of it (spatial plan 4.6)."""
     position = {}
     for axis, q in ome_xy(plane).items():
         size = sizes.get(axis)
@@ -591,6 +604,37 @@ def ome_plane_position(plane, sizes: dict, shape: dict) -> dict:
             step = size.to(q.unit).value
             position[axis] = Quantity(q.value - (shape[axis] / 2 - 0.5) * step, q.unit)
     return position
+
+
+def ome_timepoints(im, sizes: dict, shape: dict) -> list:
+    """Each timepoint's position (``ome_plane_position`` of its first plane, {} where
+    none is listed) when the planes list more than one timepoint, [] otherwise (issue
+    #40, point 6); *im*: an ``_EtImage`` or ``_RustImage``.  Rust: in ``ome_image``."""
+    nt = shape.get("t", 1)
+    planes = im.timepoint_planes() if nt > 1 else {}
+    if not planes:
+        return []
+    found = [{} for _ in range(nt)]
+    for t, plane in planes.items():
+        if 0 <= t < nt:
+            found[t] = ome_plane_position(plane, sizes, shape)
+    return found
+
+
+def tiff_plane_positions(image, cache: dict):
+    """``PlanePositions`` per timepoint of an OME-TIFF image, from each timepoint's
+    first plane; None for other TIFFs, or when no timepoint lies elsewhere."""
+    from .._metadata import per_timepoint
+    if not image._tif.is_ome:
+        return None
+    element = _ome_image(image, cache)
+    if element is None:
+        return None
+    im = element if isinstance(element, (_EtImage, _RustImage)) else _EtImage(element)
+    if not im.has_pixels:
+        return None
+    meta = image.metadata
+    return per_timepoint(meta, ome_timepoints(im, meta.pixel_sizes, dict(zip(image.axes, image.shape))))
 
 
 def ome_xy(element) -> dict:

@@ -341,9 +341,9 @@ def plane_position(image, fh, root, key, sizes: dict, scene=None) -> tuple:
 def plane_positions(image, fh, root):
     """Where each timepoint's first plane lies (issue #40, point 6): *image*'s position
     per timepoint, a ``PlanePositions`` over (t, c, z) with c and z of size 1; None for
-    an image without a position.  Reads one subblock's tags per timepoint."""
-    import numpy as np
-    from .._metadata import PlanePositions
+    an image without a position, or whose timepoints all lie at it.  Reads one
+    subblock's tags per timepoint."""
+    from .._metadata import per_timepoint
     md = image.metadata
     if not md.position or not image._planes:
         return None
@@ -352,20 +352,14 @@ def plane_positions(image, fh, root):
     # as the first timepoint was placed: by its stage tags, or by the scene
     staged = bool(plane_position(image, fh, root, first, sizes, scene=False)[0])
     t = image._plane_dims.index("T")
-    coordinates = tuple(md.position)
-    values = np.full((image.shape[t], 1, 1, len(coordinates)), np.nan)
     firsts: dict = {}
     for key in sorted(image._planes):
         firsts.setdefault(key[t], key)
+    timepoints = [{} for _ in range(image.shape[t])]
     for at, key in firsts.items():
-        position = md.position if key == first else \
+        timepoints[at] = md.position if key == first else \
             plane_position(image, fh, root, key, sizes, scene=not staged)[0]
-        for k, a in enumerate(coordinates):
-            q = position.get(a)
-            if q is not None:
-                values[at, 0, 0, k] = q.to(md.position[a].unit).value
-    return PlanePositions("tcz", "".join(coordinates), tuple(q.unit for q in md.position.values()),
-                          values, md.coordinate_system)
+    return per_timepoint(md, timepoints)
 
 
 def czi_metadata(image, fh, root) -> Metadata:

@@ -74,12 +74,13 @@ from .. import _parts
 from .._base import File
 from .._errors import CompanionWarning, CorruptFileError, UnsupportedFormatError
 from .._fileset import Members, PlaneImage, keep_fields, missing_warning
-from .._metadata import Metadata, quantity
+from .._metadata import Metadata, Quantity, quantity
 from .._plate import Acquisition, Plate, Well, layout, row_label
 from .._spatial import CoordinateSystem
 from .tiff import PLAIN_PAGES
-from ._tiff_metadata import (OME_DEFAULT_LENGTH, STAGE, _children, _EtImage, _local, ome_annotations,
-                             ome_image_metadata, ome_plane_position, ome_well_samples, tiff_metadata)
+from ._tiff_metadata import (OME_DEFAULT_LENGTH, STAGE, _children, _EtImage, _local, _RustImage, ome_annotations,
+                             ome_image_metadata, ome_plane_position, ome_timepoints, ome_well_samples,
+                             tiff_metadata)
 from . import _rules
 
 NAME = "companion"
@@ -689,6 +690,15 @@ class _RustCompanionImage(PlaneImage):
                            int(self.shape[1]) if self._member else None, planes)
         return _rust_metadata(found)
 
+    def _read_plane_positions(self):
+        """Each timepoint's position, from the companion's planes (the crate's)."""
+        from .._metadata import per_timepoint
+        found = _rust_call(self._companion.metadata, self._number, self._start,
+                           int(self.shape[1]) if self._member else None, None)
+        nt = int(self.shape[0])
+        timepoints = [{a: Quantity(v, u) for a, v, u in p} for p in found.get("timepoints", ())]
+        return per_timepoint(self.metadata, (timepoints + [{} for _ in range(nt)])[:nt])
+
 
 def _rust_images(cf, found, members, member: bool = False) -> list:
     images = []
@@ -733,6 +743,10 @@ class _CompanionImage(PlaneImage):
         return _series_metadata(self._core, self._series_info, self.index,
                                 members=self._members_sizes)
 
+    def _read_plane_positions(self):
+        return _series_plane_positions(self._core, self._series_info, self.metadata,
+                                       getattr(self, "_start", (0, 0, 0)), int(self.shape[0]))
+
     def _members_sizes(self, axes: list) -> tuple:
         """({axis: size} the first readable member's own metadata gives for
         *axes*, that member's path); never the bare resolution tags."""
@@ -762,6 +776,30 @@ class _CompanionImage(PlaneImage):
             _MEMBER_SIZES[key] = found
             return found
         return {}, None
+
+
+def _series_plane_positions(core: Core, s: _Series, metadata, start, nt: int):
+    """Each timepoint's position of series *s* as an image beginning at *start* (t, c,
+    z) with *nt* timepoints (issue #40, point 6), in *metadata*'s coordinates: from each
+    timepoint's first plane, or, for a block beginning elsewhere, its plane at the
+    block's first channel and z; None when no timepoint lies elsewhere.  The companion's
+    own (the members fill sizes, never positions); Rust: ``companion_files``."""
+    from .._metadata import per_timepoint
+    if nt < 2:
+        return None
+    element = s.element
+    im = element if isinstance(element, (_EtImage, _RustImage)) else _EtImage(element)
+    sizes = s.companion_metadata(core).pixel_sizes
+    found = ome_timepoints(im, sizes, dict(s.sizes))
+    start = tuple(start)
+    if found and start != (0, 0, 0):
+        found = [{} for _ in range(max(s.sizes["t"] - start[0], 0))]
+        for plane in s.plane_elements():
+            t, c, z = (int(plane.get(k, 0)) for k in ("TheT", "TheC", "TheZ"))
+            if (c, z) == start[1:] and 0 <= t - start[0] < len(found) and not found[t - start[0]]:
+                found[t - start[0]] = ome_plane_position(plane, sizes, s.sizes)
+    found = (found + [{} for _ in range(nt)])[:nt]
+    return per_timepoint(metadata, found)
 
 
 def _series_metadata(core: Core, s: _Series, index: dict, *, members=None, start=(0, 0, 0),

@@ -47,6 +47,11 @@ class RustHarmonyImage(PlaneImage):
                         channels=tuple(Channel(name=n, emission_wavelength=_q(em), excitation_wavelength=_q(ex))
                                        for n, em, ex in f["channels"]))
 
+    def _read_plane_positions(self):
+        from .._metadata import per_timepoint
+        found = self._facts.get("timepoints") or []
+        return per_timepoint(self.metadata, [{a: _q(v) for a, v in p.items()} for p in found])
+
 
 def build(file: File, path: str, columbus: bool) -> None:
     """Fill ``_HarmonyFile`` *file* from the model."""

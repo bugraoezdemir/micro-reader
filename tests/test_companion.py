@@ -723,6 +723,27 @@ def test_a_sets_positions_are_in_its_one_stage_system(tmp_path, monkeypatch):
         check_invariants(f)
 
 
+def test_a_set_whose_stage_moves_between_timepoints_has_plane_positions(tmp_path):
+    """Issue #40, point 6: each timepoint's position, from its first plane, in the stage
+    system; None when no timepoint lies elsewhere, and for a member opened on its own
+    (one timepoint here), whose position is its own plane's."""
+    moves = {0: (100.0, 50.0), 1: (103.0, 50.0), 2: (103.0, 54.0)}
+    path, _data = _write(str(tmp_path / "moving"), T=3, positions_xy=moves)
+    x0, y0 = 100.0 - (X / 2 - 0.5) * 0.5, 50.0 - (Y / 2 - 0.5) * 0.5
+    with _native(path) as f:
+        p = f.images[0].plane_positions()
+        assert (p.axes, p.coordinates, p.coordinate_system) == ("tcz", "xy", "stage")
+        np.testing.assert_allclose(p.values[:, 0, 0], [[x0, y0], [x0 + 3, y0], [x0 + 3, y0 + 4]])
+        assert p.at(t=0) == f.images[0].metadata.position
+    # planes are files, t slowest (XYZCT, 2 channels x 3 z): file 6 is t 1, c 0, z 0
+    with _native(_member(str(tmp_path / "moving"), 6), multifile=False) as f:
+        assert f.images[0].metadata.position["x"].value == pytest.approx(x0 + 3)
+        assert f.images[0].plane_positions() is None
+    path, _data = _write(str(tmp_path / "still"), T=3, positions_xy={t: (100.0, 50.0) for t in range(3)})
+    with _native(path) as f:
+        assert f.images[0].plane_positions() is None
+
+
 def test_a_set_without_positions_is_unplaced(tmp_path):
     from micro_reader._spatial import check_invariants
     path, _data = _write(str(tmp_path))

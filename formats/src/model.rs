@@ -220,6 +220,33 @@ pub struct PlanePositions {
 }
 
 impl PlanePositions {
+    /// Positions per timepoint (over (t, c, z), c and z of size 1) from each timepoint's
+    /// position (empty: none recorded), in the coordinates and units of the image's
+    /// `position`. None when the image has no position, or when no timepoint lies
+    /// elsewhere: `position` then holds for every plane. `coordinate_system` is left
+    /// None, for the caller.
+    pub fn per_timepoint(position: &[(char, Quantity)], timepoints: &[Vec<(char, Quantity)>]) -> Option<Self> {
+        if position.is_empty() || timepoints.len() < 2 {
+            return None;
+        }
+        let coordinates: Vec<(char, &'static str)> = position.iter().map(|(a, q)| (*a, q.unit)).collect();
+        let mut values = vec![f64::NAN; timepoints.len() * coordinates.len()];
+        for (t, found) in timepoints.iter().enumerate() {
+            for (k, (a, unit)) in coordinates.iter().enumerate() {
+                if let Some(v) = found.iter().find(|(b, _)| b == a).and_then(|(_, q)| crate::units::to(*q, unit)) {
+                    values[t * coordinates.len() + k] = v.value;
+                }
+            }
+        }
+        let first: Vec<f64> = coordinates.iter().map(|(a, unit)| position.iter().find(|(b, _)| b == a)
+            .and_then(|(_, q)| crate::units::to(*q, unit)).map_or(f64::NAN, |q| q.value)).collect();
+        if values.chunks(coordinates.len()).all(|row| row.iter().zip(&first).all(|(v, f)| v == f || v.is_nan())) {
+            return None;
+        }
+        Some(PlanePositions { axes: "tcz".to_string(), shape: vec![timepoints.len(), 1, 1], coordinates, values,
+                              coordinate_system: None })
+    }
+
     /// The positions of plane `at` (an index along each of `axes`; along an axis of
     /// size 1 any index is that one entry).
     pub fn at(&self, at: &[usize]) -> Vec<(char, Quantity)> {

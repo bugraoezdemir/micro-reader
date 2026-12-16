@@ -536,7 +536,8 @@ impl Czi {
 
     /// Where each timepoint's first plane lies (issue #40, point 6): `metadata(r)`'s
     /// position per timepoint, over (t, c, z) with c and z of size 1. None for an image
-    /// without a position. Reads one subblock's tags per timepoint.
+    /// without a position, or whose timepoints all lie at it. Reads one subblock's tags
+    /// per timepoint.
     pub fn plane_positions(&self, r: usize) -> Option<PlanePositions> {
         let rd = &self.readables[r];
         let md = self.metadata(r);
@@ -547,27 +548,13 @@ impl Czi {
         // as the first timepoint was placed: by its stage tags, or by the scene
         let first = rd.first?;
         let staged = !self.plane_position(rd, first, rd.origin, &sizes, Some(false)).0.is_empty();
-        let coordinates: Vec<(char, &'static str)> = md.position.iter().map(|(a, q)| (*a, q.unit)).collect();
-        let mut values = vec![f64::NAN; rd.timepoints.len() * coordinates.len()];
-        for (t, found) in rd.timepoints.iter().enumerate() {
-            let Some((src, origin)) = *found else { continue };
-            let (position, _) = if src == first {
-                (md.position.clone(), Vec::new())
-            } else {
-                self.plane_position(rd, src, origin, &sizes, Some(!staged))
-            };
-            for (k, (a, unit)) in coordinates.iter().enumerate() {
-                if let Some((_, q)) = position.iter().find(|(b, _)| b == a) {
-                    if let Some(v) = units::to(*q, unit) {
-                        values[t * coordinates.len() + k] = v.value;
-                    }
-                }
-            }
-        }
-        Some(PlanePositions {
-            axes: "tcz".to_string(), shape: vec![rd.timepoints.len(), 1, 1], coordinates, values,
-            coordinate_system: md.coordinate_system,
-        })
+        let timepoints: Vec<Vec<(char, Quantity)>> = rd.timepoints.iter().map(|found| match *found {
+            None => Vec::new(),
+            Some((src, _)) if src == first => md.position.clone(),
+            Some((src, origin)) => self.plane_position(rd, src, origin, &sizes, Some(!staged)).0,
+        }).collect();
+        PlanePositions::per_timepoint(&md.position, &timepoints)
+            .map(|p| PlanePositions { coordinate_system: md.coordinate_system, ..p })
     }
 
     /// `canvas(**key)`: every full-resolution subblock of the main file with these

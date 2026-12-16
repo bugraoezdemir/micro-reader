@@ -757,7 +757,7 @@ impl TiffModel {
     /// "channels": [(name, colour, emission (value, unit) or None, excitation)],
     /// "position": [(axis, value, unit)], "system": "stage" | "slide" | None,
     /// "index_values": [(index, value, unit)], "stage_position": [(axis, value, unit)],
-    /// "warnings": [text]}.
+    /// "warnings": [text], "timepoints": [[(axis, value, unit)] per timepoint]}.
     #[pyo3(signature = (k, resolution_tags=true))]
     fn image_metadata<'py>(&self, py: Python<'py>, k: usize, resolution_tags: bool) -> PyResult<Option<Bound<'py, PyDict>>> {
         let model = self.model.lock().unwrap().clone()
@@ -776,6 +776,8 @@ impl TiffModel {
         d.set_item("channels", m.channels.iter().map(|c| (c.name.clone(), c.color.clone(), c.emission.as_ref().map(q),
                                                          c.excitation.as_ref().map(q))).collect::<Vec<_>>())?;
         d.set_item("warnings", m.warnings.clone())?;
+        d.set_item("timepoints", m.timepoints.iter().map(|p| p.iter().map(|(a, x)| (a.to_string(), x.value, x.unit))
+            .collect::<Vec<_>>()).collect::<Vec<_>>())?;
         Ok(Some(d))
     }
 
@@ -848,7 +850,7 @@ impl TiffModel {
 /// What micro-reader's OME metadata reads of the OME-XML `xml` (formats' tiff::omexml):
 /// ([(starts [(FileName or None, [IFD])], refs [ID], pixels None or (attrs {name:
 /// value}, channels [{name: value}], first plane {name: value} or None, stamps [(TheT,
-/// DeltaT, DeltaTUnit)]), the Image's {ID, Name}, its WellSample's {PositionX, ...} or
+/// DeltaT, DeltaTUnit)], timepoints [(TheT, its first plane {name: value})]), the Image's {ID, Name}, its WellSample's {PositionX, ...} or
 /// None)], {annotation ID: [{name: value} per ModuloAlong]}); None
 /// where the Python reader must read it (it does not parse here, or Python raises).
 #[pyfunction]
@@ -879,7 +881,11 @@ fn ome_summary<'py>(py: Python<'py>, xml: &str) -> PyResult<Option<Bound<'py, py
                     None => py.None().into_bound(py),
                     Some(a) => dict(a)?.into_any(),
                 };
-                (dict(&p.attrs)?, channels, first, p.stamps.clone()).into_pyobject(py)?.into_any()
+                let timepoints = PyList::empty(py);
+                for (t, a) in &p.timepoints {
+                    timepoints.append((*t, dict(a)?))?;
+                }
+                (dict(&p.attrs)?, channels, first, p.stamps.clone(), timepoints).into_pyobject(py)?.into_any()
             }
         };
         let well_sample = match &im.well_sample {
@@ -1046,6 +1052,8 @@ fn meta_dict<'py>(py: Python<'py>, m: &micro_reader_formats::tiff::metadata::Ima
     d.set_item("channels", m.channels.iter().map(|c| (c.name.clone(), c.color.clone(), c.emission.as_ref().map(quantity_py),
                                                      c.excitation.as_ref().map(quantity_py))).collect::<Vec<_>>())?;
     d.set_item("warnings", warnings.to_vec())?;
+    d.set_item("timepoints", m.timepoints.iter().map(|p| p.iter().map(|(a, x)| (a.to_string(), x.value, x.unit))
+        .collect::<Vec<_>>()).collect::<Vec<_>>())?;
     Ok(d)
 }
 

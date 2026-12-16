@@ -33,6 +33,9 @@ pub struct ImageMeta {
     pub stage_position: Vec<(char, Quantity)>,
     /// what the user should hear of when the metadata is read
     pub warnings: Vec<String>,
+    /// each timepoint's position, as `position` (empty: none recorded there), when the
+    /// OME planes list more than one timepoint; empty otherwise
+    pub timepoints: Vec<Vec<(char, Quantity)>>,
 }
 
 /// Per OME Image: its first IFD in this file, and (file name, IFD) where its TiffData start.
@@ -232,6 +235,23 @@ fn ome_xy(a: &[(&'static str, String)]) -> Vec<(char, Quantity)> {
     [('x', "PositionX"), ('y', "PositionY")].into_iter()
         .filter_map(|(axis, n)| quantity(attr(a, n), attr(a, &format!("{n}Unit")), false, None).map(|q| (axis, q)))
         .collect()
+}
+
+/// `_tiff_metadata.ome_plane_position`: the stage position of an OME Plane's first
+/// pixel: x / y from its PositionX / Y, the field's centre as Bio-Formats writes them,
+/// moved by half the field; unknown without a pixel size or a length unit (OME's
+/// "reference frame"). PositionZ is no part of it (spatial plan 4.6).
+pub fn ome_plane_position(plane: &[(&'static str, String)], sizes: &[(char, Quantity)],
+                          size_of: impl Fn(char) -> Option<u64>) -> Vec<(char, Quantity)> {
+    let mut position = Vec::new();
+    for (axis, q) in ome_xy(plane) {
+        if let (Some(size), Some(count)) = (get(sizes, axis), size_of(axis)) {
+            if let Some(step) = to(size, q.unit) {
+                position.push((axis, Quantity { value: q.value - (count as f64 / 2.0 - 0.5) * step.value, unit: q.unit }));
+            }
+        }
+    }
+    position
 }
 
 impl ImageModel {
@@ -570,13 +590,15 @@ pub fn ome_image(e: &super::omexml::OmeImage, annotations: &[(Option<String>, Ve
             extra: Vec::new(),
         }
     }).collect();
-    let mut position = Vec::new();
-    if let Some(plane) = &px.first_plane {
-        for (axis, q) in ome_xy(plane) {
-            if let (Some(size), Some(count)) = (get(&sizes, axis), size_of(axis)) {
-                if let Some(step) = to(size, q.unit) {
-                    position.push((axis, Quantity { value: q.value - (count as f64 / 2.0 - 0.5) * step.value, unit: q.unit }));
-                }
+    let position = px.first_plane.as_ref().map(|p| ome_plane_position(p, &sizes, size_of)).unwrap_or_default();
+    // each timepoint's, when the planes list more than one (issue #40, point 6)
+    let nt = size_of('t').unwrap_or(1);
+    let mut timepoints = Vec::new();
+    if nt >= 2 && !px.timepoints.is_empty() {
+        timepoints = vec![Vec::new(); nt as usize];
+        for (t, p) in &px.timepoints {
+            if let Some(slot) = usize::try_from(*t).ok().and_then(|t| timepoints.get_mut(t)) {
+                *slot = ome_plane_position(p, &sizes, size_of);
             }
         }
     }
@@ -609,7 +631,7 @@ pub fn ome_image(e: &super::omexml::OmeImage, annotations: &[(Option<String>, Ve
         _ => Vec::new(),
     };
     Some(ImageMeta { system: (!position.is_empty()).then_some("stage"), pixel_sizes: sizes, position,
-                     channels: channels(found, n), index_values, warnings, stage_position })
+                     channels: channels(found, n), index_values, warnings, stage_position, timepoints })
 }
 
 /// The first ImageDescription of an IFD as tifffile decodes it.

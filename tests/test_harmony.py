@@ -35,11 +35,13 @@ COMPRESSION = _lzw_or_zlib()
 
 def _write_harmony(folder, wells=((1, 1), (2, 3)), fields=2, channels=2, planes=1,
                    timepoints=1, tp_base=0, version="V4", missing=(), empty=(),
-                   plates=1, flim=(0,), dz=2e-6, compress=False, new_style=False, matrix=None):
+                   plates=1, flim=(0,), dz=2e-6, compress=False, new_style=False, matrix=None,
+                   drift=(0.0, 0.0)):
     """A Harmony plate in *folder*/Images.  *wells*: 1-based (row, col);
     *missing* / *empty*: (row, col, field, tp, ch, pl) planes whose TIFF is
     not written / whose URL is empty.  *matrix*: every channel's
-    ``OrientationMatrix`` text.  *new_style*: as Harmony 5.2 / 6 write
+    ``OrientationMatrix`` text.  *drift*: (x, z) moved per timepoint (m), as autofocus
+    moves z between timepoints.  *new_style*: as Harmony 5.2 / 6 write
     their "hs" archives -- per-channel values in ``Maps`` (the first Map holding
     only a flat-field profile), ``images/index.xml``, one folder per well, and
     Harmony 5.2's namespace.  -> (index path, {plane key: array})."""
@@ -85,9 +87,9 @@ def _write_harmony(folder, wells=((1, 1), (2, 3)), fields=2, channels=2, planes=
                                 f"<PlaneID>{p}</PlaneID><TimepointID>{t}</TimepointID>"
                                 f"<ChannelID>{ch}</ChannelID><FlimID>{fl}</FlimID>"
                                 + ("" if new_style else per_channel) +
-                                f'<PositionX Unit="m">{(f - 1) * 1e-4}</PositionX>'
+                                f'<PositionX Unit="m">{(f - 1) * 1e-4 + (t - tp_base) * drift[0]}</PositionX>'
                                 f'<PositionY Unit="m">{(f - 1) * -5e-5}</PositionY>'
-                                f'<PositionZ Unit="m">{p * dz}</PositionZ>'
+                                f'<PositionZ Unit="m">{p * dz + (t - tp_base) * drift[1]}</PositionZ>'
                                 f'<MeasurementTimeOffset Unit="s">{(t - tp_base) * 30}</MeasurementTimeOffset>'
                                 "</Image>")
         well_xml.append(f"<Well><id>{r:02d}{c:02d}</id><Row>{r}</Row><Col>{c}</Col>"
@@ -411,3 +413,26 @@ def test_a_tiff_named_like_a_plane_that_the_index_does_not_list_opens_as_itself(
     with micro_reader.open(os.path.join(images, listed)) as f:      # a listed plane: the plate
         assert f.backend == "harmony"
     assert micro_reader.group_files(str(tmp_path)).singles == [stray]
+
+
+def test_a_field_that_moves_between_timepoints_has_plane_positions(tmp_path):
+    """Issue #40, point 6, for Harmony: each plane's ``<Image>`` records its position, and
+    autofocus moves z from one timepoint to the next.  ``plane_positions()`` gives each
+    timepoint's: its first plane's x and y, its first plane's z; the field's position
+    stays the first timepoint's.  A field that stays has none."""
+    index, _ = _write_harmony(str(tmp_path), wells=((1, 1),), fields=1, channels=2, planes=2,
+                              timepoints=3, drift=(1e-6, 0.5e-6))
+    with micro_reader.open(index) as f:
+        (image,) = f.images
+        md = image.metadata
+        found = image.plane_positions()
+        assert (found.axes, found.coordinates, found.units) == ("tcz", "xyz", ("micrometer",) * 3)
+        assert found.coordinate_system == md.coordinate_system
+        x0, y0 = md.position["x"].value, md.position["y"].value
+        np.testing.assert_allclose(found.values[:, 0, 0], [[x0, y0, 2.0], [x0 + 1, y0, 2.5],
+                                                           [x0 + 2, y0, 3.0]])
+        assert found.at() == md.position
+    still, _ = _write_harmony(str(tmp_path / "still"), wells=((1, 1),), fields=1, channels=1, planes=2,
+                              timepoints=3)
+    with micro_reader.open(still) as f:
+        assert f.images[0].plane_positions() is None

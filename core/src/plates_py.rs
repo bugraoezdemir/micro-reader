@@ -64,6 +64,16 @@ fn harmony_plate<'py>(py: Python<'py>, path: &str, columbus: bool) -> PyResult<B
             position.set_item(a, q(v))?;
         }
         e.set_item("position", position)?;
+        // each timepoint's position when one lies elsewhere (`plane_positions`), else empty
+        let timepoints = PyList::empty(py);
+        for p in &f.meta.timepoints {
+            let at = PyDict::new(py);
+            for (a, v) in p {
+                at.set_item(a, q(v))?;
+            }
+            timepoints.append(at)?;
+        }
+        e.set_item("timepoints", timepoints)?;
         let channels = PyList::empty(py);
         for (name, em, ex) in &f.meta.channels {
             channels.append((name.clone(), em.as_ref().map(q), ex.as_ref().map(q)))?;
