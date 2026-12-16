@@ -94,6 +94,9 @@ thread_local! {
     /// folder could not be listed.
     static LISTINGS: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, Option<std::sync::Arc<Listing>>>>> =
         const { std::cell::RefCell::new(None) };
+    /// The threads a check of a listing may use within the scope (`ListingScope::enter`);
+    /// 1 outside one.
+    static LISTING_THREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
 }
 
 /// Within one `open`: each folder is listed once, however many owner rules and existence
@@ -106,7 +109,9 @@ pub struct ListingScope {
 }
 
 impl ListingScope {
-    pub fn enter() -> Self {
+    /// `threads`: the most threads a check of a listing may use within the scope (the
+    /// reader's own setting, `Reader::threads`); a nested scope keeps the outermost's.
+    pub fn enter(threads: usize) -> Self {
         let outermost = LISTINGS.with(|l| {
             let mut l = l.borrow_mut();
             let first = l.is_none();
@@ -115,6 +120,9 @@ impl ListingScope {
             }
             first
         });
+        if outermost {
+            LISTING_THREADS.with(|t| t.set(threads.max(1)));
+        }
         Self { outermost }
     }
 }
@@ -123,8 +131,15 @@ impl Drop for ListingScope {
     fn drop(&mut self) {
         if self.outermost {
             LISTINGS.with(|l| *l.borrow_mut() = None);
+            LISTING_THREADS.with(|t| t.set(1));
         }
     }
+}
+
+/// The most threads a check of a listing may use: the outermost `ListingScope`'s, 1
+/// outside one.
+pub fn listing_threads() -> usize {
+    LISTING_THREADS.with(std::cell::Cell::get)
 }
 
 /// `folder`'s entries (`""`: the current folder), None when it cannot be listed: listed
@@ -425,4 +440,51 @@ pub fn iso_micros(v: &str) -> Option<i64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
     Some(((days * 86400 + secs - off) * 1_000_000) + micros)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    fn names(folder: &Path) -> BTreeSet<String> {
+        listing(folder).expect("listed").iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// Within a scope a folder is listed once, nested scopes share the outermost one (its
+    /// threads too), and after the scope it is listed again; outside one, every time.
+    #[test]
+    fn a_folder_is_listed_once_within_a_scope() {
+        let dir = std::env::temp_dir().join(format!("mr-listing-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let add = |name: &str| std::fs::write(dir.join(name), b"x").unwrap();
+        add("a");
+        assert_eq!(listing_threads(), 1);
+        assert_eq!(names(&dir), set(&["a"]));
+        add("b");
+        assert_eq!(names(&dir), set(&["a", "b"]), "outside a scope: listed every time");
+        {
+            let _outer = ListingScope::enter(4);
+            assert_eq!(listing_threads(), 4);
+            let first = listing(&dir).unwrap();
+            add("c");
+            {
+                let _inner = ListingScope::enter(2);
+                assert_eq!(listing_threads(), 4, "a nested scope keeps the outermost's threads");
+                assert!(Arc::ptr_eq(&first, &listing(&dir).unwrap()), "a nested scope shares the listing");
+            }
+            assert!(Arc::ptr_eq(&first, &listing(&dir).unwrap()), "the outer scope outlives the nested one");
+            assert_eq!(names(&dir), set(&["a", "b"]), "within the scope: listed once");
+            assert!(listing(&dir.join("missing")).is_none());
+        }
+        assert_eq!(listing_threads(), 1);
+        assert_eq!(names(&dir), set(&["a", "b", "c"]), "after the scope: listed again");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

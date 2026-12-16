@@ -578,7 +578,8 @@ impl Reader {
         let options = if options.independent_files { OpenOptions { multifile: false, ..options } } else { options };
         let _heads = HeadScope::enter();
         // each folder listed once: the owner rules and the format's checks share it
-        let _listings = micro_reader_formats::text::ListingScope::enter();
+        // (a large folder's file types are read on at most the reader's threads)
+        let _listings = micro_reader_formats::text::ListingScope::enter(self.threads);
         let mut said = folders::Said::new();
         let main = match &options.backend {
             Some(_) => given.to_path_buf(),
