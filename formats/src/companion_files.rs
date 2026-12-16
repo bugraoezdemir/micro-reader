@@ -33,6 +33,32 @@ fn corrupt(m: String) -> Error {
     Error::new(ErrorKind::Malformed, m)
 }
 
+/// Where Viventis keeps the stage positions of an acquisition, next to its position folders.
+pub const VIVENTIS_STAGE: &str = "Settings/STAGE_PositionSettings.json";
+
+/// `companion._viventis_stage`: the stage position Viventis records for the image named
+/// `image_name` of the companion at `path`, as recorded (micrometres; which point of the
+/// field it is, is not stated). Viventis names the image `<Name>_Settings <k>`
+/// (`Position 1_Settings 1`) in the companion's OME-XML, and the acquisition's
+/// `Settings/STAGE_PositionSettings.json` lists `{"Name", "PositionX", "PositionY",
+/// "PositionZ"}` per position (micro-reader issue #40, point 9). The name comes from the
+/// OME-XML, not from the folder, so a renamed folder keeps its position; the folder only
+/// locates the Settings file (its parent's, else its own). Empty without such a name, the
+/// file or an entry of that name.
+pub fn viventis_stage(path: &Path, image_name: Option<&str>) -> Vec<(char, Quantity)> {
+    let Some(name) = image_name.and_then(|n| n.split_once("_Settings")).map(|(head, _)| head.trim().to_string())
+        .filter(|n| !n.is_empty()) else { return Vec::new() };
+    let Some(folder) = path.parent() else { return Vec::new() };
+    let Some(text) = folder.parent().into_iter().chain([folder])
+        .find_map(|f| std::fs::read_to_string(f.join(VIVENTIS_STAGE)).ok()) else { return Vec::new() };
+    let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(&text) else { return Vec::new() };
+    let Some(entry) = entries.iter().find(|e| e.get("Name").and_then(|n| n.as_str()).map(str::trim) == Some(name.as_str()))
+        else { return Vec::new() };
+    [('x', "PositionX"), ('y', "PositionY"), ('z', "PositionZ")].into_iter()
+        .filter_map(|(axis, key)| entry.get(key)?.as_f64().and_then(|v| quantity_of(v, Some("micrometer"), false, None)).map(|q| (axis, q)))
+        .collect()
+}
+
 fn unsupported(m: String) -> Error {
     Error::new(ErrorKind::Unsupported, m)
 }
@@ -304,6 +330,9 @@ impl Companion {
                     "{} image {number}: no PhysicalSizeZ; the z step {} {} is taken from the planes' PositionZ",
                     self.core_text(), fmt_g(step.value), step.unit)));
             }
+        }
+        if meta.position.is_empty() && meta.stage_position.is_empty() {
+            meta.stage_position = viventis_stage(&self.core.path, s.name_attr.as_deref());
         }
         self.meta.lock().unwrap().insert(number, meta.clone());
         meta

@@ -66,6 +66,9 @@ pub struct OmeImage {
     /// the IDs of its AnnotationRef children (None: no ID)
     pub refs: Vec<Option<String>>,
     pub pixels: Option<OmePixels>,
+    /// the position of the plate's WellSample whose ImageRef names this Image (Harmony's
+    /// stitched images: their only position), None when no WellSample names it
+    pub well_sample: Option<Attrs>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +85,13 @@ pub struct OmeSummary {
 pub fn summary(xml: &str) -> Result<OmeSummary, String> {
     let doc = Document::parse(xml).map_err(|e| e.to_string())?;
     let root = doc.root_element();
+    // Image ID -> its WellSample's position (the first WellSample naming it)
+    let mut well_samples: std::collections::HashMap<&str, Attrs> = std::collections::HashMap::new();
+    for ws in root.descendants().filter(|n| n.is_element() && local(n) == "WellSample") {
+        if let Some(id) = children(&ws, "ImageRef").next().and_then(|r| r.attribute("ID")) {
+            well_samples.entry(id).or_insert_with(|| attrs(&ws, &PLANE_ATTRS));
+        }
+    }
     let mut images = Vec::new();
     for element in root.children().filter(|n| n.is_element() && local(n) == "Image") {
         let mut starts: Vec<(Option<String>, Vec<i64>)> = Vec::new();
@@ -121,7 +131,8 @@ pub fn summary(xml: &str) -> Result<OmeSummary, String> {
                 })
             }
         };
-        images.push(OmeImage { attrs: attrs(&element, &IMAGE_ATTRS), starts, refs, pixels });
+        let well_sample = element.attribute("ID").and_then(|id| well_samples.get(id)).cloned();
+        images.push(OmeImage { attrs: attrs(&element, &IMAGE_ATTRS), starts, refs, pixels, well_sample });
     }
     let mut annotations: Vec<(Option<String>, Vec<Attrs>)> = Vec::new();
     for a in root.descendants().filter(|n| n.is_element() && local(n) == "XMLAnnotation") {
@@ -168,6 +179,17 @@ mod tests {
         assert_eq!(p.first_plane, Some(vec![("PositionX", "3".to_string())]));
         assert_eq!(p.stamps, vec![(1, "2.5".into(), None), (0, "0.5".into(), Some("s".into()))]);
         assert_eq!(s.annotations[0].1[0][0], ("Type", "lambda".to_string()));
+        assert_eq!(im.well_sample, None);
+    }
+
+    #[test]
+    fn reads_the_well_sample_that_names_an_image() {
+        let xml = XML.replace("<StructuredAnnotations>", r#"<Plate ID="Plate:0"><Well ID="Well:0" Row="5" Column="4">
+            <WellSample ID="WellSample:0:2" Index="2" PositionX="1281.693" PositionXUnit="µm" PositionY="0" PositionYUnit="µm">
+            <ImageRef ID="Image:0"/></WellSample></Well></Plate><StructuredAnnotations>"#);
+        let s = summary(&xml).unwrap();
+        assert_eq!(s.images[0].well_sample, Some(vec![("PositionX", "1281.693".to_string()), ("PositionXUnit", "µm".into()),
+                                                      ("PositionY", "0".into()), ("PositionYUnit", "µm".into())]));
     }
 
     #[test]

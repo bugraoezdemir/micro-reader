@@ -42,7 +42,7 @@ def _write(folder, *, T=2, C=2, Z=3, order="XYZCT", layout="planes", images=1, o
            points_to="this", list_uuids=True, physical_z=True, positions_z=None, skip=(),
            name="set.companion.ome", absolute=False, member_shape=None, time=True,
            channel_info=True, metadata_file="set.companion.ome", dpi96=False,
-           positions_xy=None):
+           positions_xy=None, image_name=None):
     """A companion set in *folder*. *layout*: "planes" (one file per plane) or
     "stacks" (one file per timepoint, its planes in DimensionOrder; T must be
     slowest). *time* / *channel_info*: the companion gives a TimeIncrement /
@@ -54,6 +54,7 @@ def _write(folder, *, T=2, C=2, Z=3, order="XYZCT", layout="planes", images=1, o
     *positions_xy*: {t: (x, y)} in um, the PositionX / Y of every plane of that
     timepoint (the field's centre), each image 1000 um further in x; every
     plane gets a Plane element, the other timepoints' without a position.
+    *image_name*: the Image's Name (default ``series <n>``).
     -> (companion path, {(image, t, c, z): plane})."""
     os.makedirs(folder, exist_ok=True)
     this = "urn:uuid:companion-0"
@@ -121,7 +122,7 @@ def _write(folder, *, T=2, C=2, Z=3, order="XYZCT", layout="planes", images=1, o
         pz = ' PhysicalSizeZ="2.5" PhysicalSizeZUnit="µm"' if physical_z else ""
         tinc = ' TimeIncrement="60" TimeIncrementUnit="s"' if time else ""
         xml_images.append(
-            f'<Image ID="Image:{im}" Name="series {im}"><Pixels ID="Pixels:{im}" '
+            f'<Image ID="Image:{im}" Name="{image_name or f"series {im}"}"><Pixels ID="Pixels:{im}" '
             f'DimensionOrder="{order}" Type="uint16" SizeX="{X}" SizeY="{Y}" SizeZ="{Z}" '
             f'SizeC="{C}" SizeT="{T}" PhysicalSizeX="0.5" PhysicalSizeY="0.5"{pz} '
             f'{tinc}>{chans}{"".join(tiffdata)}{planes}'
@@ -1141,18 +1142,22 @@ def test_a_one_file_ome_tiff_plate_whose_planes_name_no_file_is_a_plate(tmp_path
             np.testing.assert_array_equal(np.asarray(field.image[...]).reshape(Y, X), want)
 
 
-def _stitched(path, planes=3, uuid="urn:uuid:stitched", written_as=None, size=(2 * Y, 2 * X)):
+def _stitched(path, planes=3, uuid="urn:uuid:stitched", written_as=None, size=(2 * Y, 2 * X),
+              position=None):
     """A one-file OME-TIFF plate as Harmony writes a stitched image (issue #40): one
     image of well G5 with a ``<Plate>``, every TiffData naming the file itself
     (*written_as*: the name it was written under) with the root's UUID, and a level of
-    half size in each page's SubIFD. -> (full planes, half planes)."""
+    half size in each page's SubIFD; *position*: the WellSample's (x, y) in um, its only
+    position (no Plane has one). -> (full planes, half planes)."""
     name = written_as or os.path.basename(path)
+    at = "" if position is None else (f' PositionX="{position[0]}" PositionXUnit="µm" '
+                                      f'PositionY="{position[1]}" PositionYUnit="µm"')
     full = [RNG.integers(0, 4000, size).astype("u2") for _ in range(planes)]
     half = [p[::2, ::2].copy() for p in full]
     tiffdata = "".join(f'<TiffData IFD="{z}" FirstZ="{z}" PlaneCount="1"><UUID FileName="{name}">{uuid}'
                        f'</UUID></TiffData>' for z in range(planes))
     xml = (f'<OME xmlns="{NS}" UUID="{uuid}"><Plate ID="Plate:0" Name="stitched" Rows="8" Columns="12">'
-           f'<Well ID="Well:0" Row="6" Column="4"><WellSample ID="WellSample:0:1" Index="1">'
+           f'<Well ID="Well:0" Row="6" Column="4"><WellSample ID="WellSample:0:1" Index="1"{at}>'
            f'<ImageRef ID="Image:0"/></WellSample></Well></Plate><Image ID="Image:0"><Pixels ID="Pixels:0" '
            f'DimensionOrder="XYZCT" Type="uint16" SizeX="{size[1]}" SizeY="{size[0]}" SizeZ="{planes}" SizeC="1" '
            f'SizeT="1" PhysicalSizeX="0.5" PhysicalSizeY="0.5"><Channel ID="Channel:0:0" '
@@ -1189,6 +1194,59 @@ def test_a_one_file_ome_tiff_plate_keeps_the_levels_it_stores(tmp_path):
         assert image.metadata.pixel_sizes == alone.metadata.pixel_sizes
         np.testing.assert_array_equal(np.asarray(image[...]).reshape(-1, 2 * Y, 2 * X), np.stack(full))
         np.testing.assert_array_equal(np.asarray(image.resolutions[1][...]).reshape(-1, Y, X), np.stack(half))
+
+
+@pytest.mark.parametrize("plates", [True, False])
+def test_a_stitched_image_keeps_its_well_sample_position_as_recorded(tmp_path, plates):
+    """Issue #40, point 9: a stitched Harmony image's only position is its WellSample's
+    (1281.693 um for the second field of a well): kept as ``stage_position``, as
+    recorded, not a position (which point of the image, and y's direction, are not
+    stated); with or without plates. A WellSample without one gives none."""
+    path = str(tmp_path / "G5_F2.ome.tiff")
+    _stitched(path, position=(1281.693, 0))
+    with micro_reader.open(path, plates=plates) as f:
+        image = _stitched_well(f) if plates else f.images[0]
+        for level in image.resolutions:
+            md = level.metadata
+            assert md.position == {} and md.coordinate_system is None
+            assert md.stage_position == {"x": micro_reader.Quantity(1281.693, "micrometer"),
+                                         "y": micro_reader.Quantity(0.0, "micrometer")}
+    bare = str(tmp_path / "G5_F1.ome.tiff")
+    _stitched(bare)
+    with micro_reader.open(bare, plates=plates) as f:
+        assert (_stitched_well(f) if plates else f.images[0]).metadata.stage_position == {}
+
+
+def test_a_viventis_position_keeps_its_stage_position_as_recorded(tmp_path):
+    """Issue #40, point 9: Viventis records each position's stage coordinates only in
+    the acquisition's Settings/STAGE_PositionSettings.json, by the name before
+    ``_Settings`` of the companion's Image Name (``Position 2_Settings 2``, as on a
+    ViventisTraining acquisition: Position 2 at -10802.158, -400.101, -1017.977 um).
+    Kept as ``stage_position``, as recorded (centre or corner is not stated). The name
+    comes from the OME-XML, never the folder: a renamed folder keeps its position, and a
+    folder named like a position whose image is not gets none. A name the file does not
+    list, or no file, gives none."""
+    acquisition = tmp_path / "20250506_111154_Training"
+    (acquisition / "Settings").mkdir(parents=True)
+    (acquisition / "Settings" / "STAGE_PositionSettings.json").write_text(
+        '[{"PositionX": -6151.224, "PositionY": -249.994, "PositionZ": -818.075, "SkipPosition": false, '
+        '"Name": "Position 1"}, {"PositionX": -10802.158, "PositionY": -400.101, "PositionZ": -1017.977, '
+        '"SkipPosition": false, "Name": "Position 2"}]', encoding="utf-8")
+    um = "micrometer"
+    two = {"x": (-10802.158, um), "y": (-400.101, um), "z": (-1017.977, um)}
+    for folder, name, want in (("Position 2_Settings 2", "Position 2_Settings 2", two),
+                               ("renamed by hand", "Position 2_Settings 2", two),
+                               ("Position 1_Settings 1", "Position 7_Settings 1", {}),
+                               ("Position 2_Settings 2b", None, {})):     # Name "series 0"
+        path, _ = _write(str(acquisition / folder), image_name=name)
+        with _native(path) as f:
+            md = f.images[0].metadata
+            assert md.position == {} and md.coordinate_system is None
+            assert {a: (q.value, q.unit) for a, q in md.stage_position.items()} == want, folder
+    path, _ = _write(str(tmp_path / "elsewhere" / "Position 1_Settings 1"),
+                     image_name="Position 1_Settings 1")
+    with _native(path) as f:
+        assert f.images[0].metadata.stage_position == {}
 
 
 def test_a_renamed_one_file_plate_opens_by_its_own_uuid(tmp_path):

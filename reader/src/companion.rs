@@ -299,7 +299,7 @@ impl FormatFile for CompanionFile {
         // the stage, the one system declared
         let coordinate_system = m.system.map(|_| 0);
         Ok(Metadata { pixel_sizes: m.pixel_sizes, channels: m.channels, position: m.position,
-                      index_values: m.index_values, coordinate_system,
+                      index_values: m.index_values, coordinate_system, stage_position: m.stage_position,
                       // the planes' time stamps against the declared step, a companion's
                       // metadata taken from elsewhere: as Python warns them on reading it
                       warnings: said.into_iter().map(|(k, text)| crate::Warning::of_kind(k, text)).collect(),

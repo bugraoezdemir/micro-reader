@@ -87,7 +87,7 @@ class RustCore(companion.Core):
         summary = _core.ome_summary(model.xml) if hasattr(_core, "ome_summary") else None
         if summary is not None:
             images, annotations = summary
-            elements = [_RustImage(refs, pixels, attrs) for _starts, refs, pixels, attrs in images]
+            elements = [_RustImage(refs, pixels, attrs, well) for _starts, refs, pixels, attrs, well in images]
             self.root = _Root(model.uuid)
         else:                                          # the summary refused: ElementTree's elements
             self.root = ET.fromstring(model.xml)

@@ -29,6 +29,8 @@ pub struct ImageMeta {
     pub position: Vec<(char, Quantity)>,
     pub system: Option<&'static str>,
     pub index_values: Vec<(&'static str, Quantity)>,
+    /// stage coordinates the file records whose convention is not verified (no system)
+    pub stage_position: Vec<(char, Quantity)>,
     /// what the user should hear of when the metadata is read
     pub warnings: Vec<String>,
 }
@@ -222,6 +224,14 @@ fn ome_color(value: Option<&str>, argb: bool) -> Option<String> {
 
 fn attr<'a>(a: &'a [(&'static str, String)], name: &str) -> Option<&'a str> {
     a.iter().find(|(k, _)| *k == name).map(|(_, v)| v.as_str())
+}
+
+/// `_tiff_metadata.ome_xy`: x / y as an OME Plane's or WellSample's PositionX / Y (with
+/// their units) record them.
+fn ome_xy(a: &[(&'static str, String)]) -> Vec<(char, Quantity)> {
+    [('x', "PositionX"), ('y', "PositionY")].into_iter()
+        .filter_map(|(axis, n)| quantity(attr(a, n), attr(a, &format!("{n}Unit")), false, None).map(|q| (axis, q)))
+        .collect()
 }
 
 impl ImageModel {
@@ -562,9 +572,8 @@ pub fn ome_image(e: &super::omexml::OmeImage, annotations: &[(Option<String>, Ve
     }).collect();
     let mut position = Vec::new();
     if let Some(plane) = &px.first_plane {
-        for (axis, a) in [('x', "PositionX"), ('y', "PositionY")] {
-            let q = quantity(attr(plane, a), attr(plane, &format!("{a}Unit")), false, None);
-            if let (Some(q), Some(size), Some(count)) = (q, get(&sizes, axis), size_of(axis)) {
+        for (axis, q) in ome_xy(plane) {
+            if let (Some(size), Some(count)) = (get(&sizes, axis), size_of(axis)) {
                 if let Some(step) = to(size, q.unit) {
                     position.push((axis, Quantity { value: q.value - (count as f64 / 2.0 - 0.5) * step.value, unit: q.unit }));
                 }
@@ -593,8 +602,14 @@ pub fn ome_image(e: &super::omexml::OmeImage, annotations: &[(Option<String>, Ve
             }
         }
     }
+    // without a plane position: its plate WellSample's, as recorded (Harmony's stitched
+    // images; which point of the image it is, and the y direction, are not stated)
+    let stage_position = match (position.is_empty(), &e.well_sample) {
+        (true, Some(ws)) => ome_xy(ws),
+        _ => Vec::new(),
+    };
     Some(ImageMeta { system: (!position.is_empty()).then_some("stage"), pixel_sizes: sizes, position,
-                     channels: channels(found, n), index_values, warnings })
+                     channels: channels(found, n), index_values, warnings, stage_position })
 }
 
 /// The first ImageDescription of an IFD as tifffile decodes it.

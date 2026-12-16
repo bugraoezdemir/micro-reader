@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### New
+
+- **Stage coordinates kept as recorded for VSI, Viventis and Harmony stitched images**
+  (issue #40, point 9), in `Metadata.stage_position`: they have no position and no
+  coordinate system, because the formats don't say which point of the image they give.
+  - VSI: the stack's `RWC_FRAME_ORIGIN` (x, y).
+  - Viventis: the position's x, y and z from the acquisition's
+    `Settings/STAGE_PositionSettings.json`, found by the name before `_Settings` in the
+    image's `Name` in the companion OME-XML (`Position 2_Settings 2`), not in the folder
+    name, so a renamed folder keeps its position. The folder only locates the Settings
+    file.
+  - An OME-TIFF image with no position of its own (a Harmony stitched image): its
+    `WellSample`'s x and y.
+
 ### Fixed
 
 - **Harmony and Columbus pixel sizes are calibrated by the channel's `OrientationMatrix`**

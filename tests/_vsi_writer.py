@@ -76,12 +76,15 @@ def channel(name=None, wavelength=None, color=None) -> dict:
 
 
 def image_volume(stack, size, *, name="image", stack_type=64, pixel=(0.5, 0.25),
-                 pixel_unit="10^-6m^1", dims=(), channels=(), stack_channel=None):
+                 pixel_unit="10^-6m^1", dims=(), channels=(), stack_channel=None, origin=None):
     """A ``MULTIDIM_IMAGE_VOLUME``.  *size* (rows, cols) or None (no image: a
     focus map); *dims*: (DIMENSION_INDEX, step, step unit) per tile coordinate
-    after the tile row, in order; *channels*: per channel of a C dimension."""
+    after the tile row, in order; *channels*: per channel of a C dimension;
+    *origin*: the stack's ``RWC_FRAME_ORIGIN`` (x, y) in *pixel_unit*."""
     props = [value(2030, STRING, name), value(2074, INT32, stack_type),
              value(2019, DOUBLE_LIST, list(pixel)), value(2020, STRING, pixel_unit)]
+    if origin is not None:
+        props.append(value(2018, DOUBLE_LIST, list(origin)))
     if stack_channel is not None:
         props.append(value(2419, STRING, stack_channel))
     children = [volume(2005, props)]
