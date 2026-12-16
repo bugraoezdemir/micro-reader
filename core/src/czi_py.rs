@@ -130,6 +130,12 @@ impl PyCziModel {
         self.inner.lock().unwrap().warnings.clone()
     }
 
+    /// The warning for damage a read found (the directory did not match the file
+    /// where a subblock was read), the first time it is asked for; else None.
+    fn take_late_warning(&self) -> Option<String> {
+        self.inner.lock().unwrap().take_late_warning()
+    }
+
     /// The index names besides "series" ("tile", "rotation", ...).
     #[getter]
     fn levels(&self) -> Vec<&'static str> {
@@ -146,11 +152,11 @@ impl PyCziModel {
         Ok(d)
     }
 
-    /// The damage report of a damaged file, or None.
+    /// The damage report of a damaged file, or None: found at open, or by a read (a
+    /// large file is checked on a sample at open, and each subblock when it is read).
     #[getter]
     fn damage<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let czi = self.inner.lock().unwrap();
-        let Some(dmg) = &czi.damage else { return Ok(None) };
+        let Some(dmg) = self.inner.lock().unwrap().damage() else { return Ok(None) };
         let d = PyDict::new(py);
         d.set_item("first_bad_offset", dmg.first_bad_offset)?;
         d.set_item("misplaced", dmg.misplaced)?;

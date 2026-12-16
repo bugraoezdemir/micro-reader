@@ -19,10 +19,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use super::meta::{focus_from_tags, position_from_tags, subblock_tags, time_from_tags, Xml};
-use super::structure::{self, data_range, Damage, Entry, View};
+use super::structure::{self, Damage, Entry, View};
 use crate::error::{Error, ErrorKind, Result};
 use crate::model::{Channel, CodecSpec, DType, Level, Metadata, Placed, PlacedTile, PlanePlacement,
                    Quantity, Resolved, Storage};
@@ -177,7 +178,8 @@ pub struct Czi {
     pub sources: Vec<Source>,
     pub readables: Vec<Readable>,
     pub images: Vec<CziImage>,
-    pub damage: Option<Damage>,
+    /// the damage the check at open found (`damage()` adds what reads found)
+    damage_at_open: Option<Damage>,
     pub plate: Option<PlateModel>,
     /// separate tiles: series -> resolution levels its mosaic has (summary hint)
     pub mosaic_series: Vec<(i32, usize)>,
@@ -185,7 +187,40 @@ pub struct Czi {
     pub levels: Vec<&'static str>,
     pub warnings: Vec<String>,
     offsets: Vec<OnceLock<(u64, u64)>>,
+    /// per view: the recovery a read ran on finding a subblock that is not its entry's
+    /// (a large file is only checked on a sample at open: `structure::check`)
+    late: Vec<OnceLock<std::result::Result<Recovery, String>>>,
+    /// the warning for damage found by a read was given
+    late_told: AtomicBool,
     file: File,
+}
+
+/// What `recover` found when a read met a subblock that is not its entry's: the damage,
+/// and the real position of each full-resolution entry (by `order`; -1: not found).
+struct Recovery {
+    damage: Option<Damage>,
+    positions: HashMap<usize, i64>,
+}
+
+fn recover_view(view: &View, level0: &[Entry]) -> std::result::Result<Recovery, String> {
+    let mut entries = level0.to_vec();
+    let damage = structure::recover(view, &mut entries).map_err(|e| e.message)?;
+    Ok(Recovery { damage, positions: entries.iter().map(|e| (e.order, e.position)).collect() })
+}
+
+/// The warning for a damaged file (`n` full-resolution subblocks).
+fn damage_warning(path: &Path, d: &Damage, n: usize) -> String {
+    let lost = if d.unrecoverable > 0 {
+        format!("; {} subblocks could NOT be found (series {:?}) and cannot be read", d.unrecoverable, d.series_unreadable)
+    } else {
+        String::new()
+    };
+    format!(
+        "DAMAGED CZI FILE: {:?}. Its subblock directory does not match the data from byte {} on ({} of {} \
+         subblocks misplaced, series {:?}). micro-reader recovered the real position of {} of them (shift {:?} \
+         bytes), each verified against the subblock's own header{lost}. Other readers (pylibCZIrw, aicspylibczi, \
+         Bio-Formats) fail or return wrong pixels on this file: check the file or copy it again.",
+        path.display().to_string(), d.first_bad_offset, d.misplaced, n, d.series_affected, d.recovered, d.shifts)
 }
 
 struct Builder<'a> {
@@ -360,24 +395,63 @@ impl Czi {
             }
         }
         let offsets = (0..b.sources.len()).map(|_| OnceLock::new()).collect();
-        Ok(Czi { path: path.to_path_buf(), views, sources: b.sources, readables: b.readables, images, damage, plate,
-                 mosaic_series, levels, warnings, offsets, file })
+        let late = (0..views.len()).map(|_| OnceLock::new()).collect();
+        Ok(Czi { path: path.to_path_buf(), views, sources: b.sources, readables: b.readables, images,
+                 damage_at_open: damage, plate, mosaic_series, levels, warnings, offsets, late,
+                 late_told: AtomicBool::new(false), file })
     }
 
-    /// The subblock's pixel data (offset in the file, size), read on first use.
+    /// The damage report of a damaged file, or None: found at open, or by a read (a
+    /// large file is checked on a sample at open, and each subblock when it is read).
+    pub fn damage(&self) -> Option<Damage> {
+        self.damage_at_open.clone().or_else(|| self.late_damage().map(|(_, d)| d.clone()))
+    }
+
+    fn late_damage(&self) -> Option<(usize, &Damage)> {
+        self.late.iter().enumerate()
+            .find_map(|(v, l)| l.get().and_then(|r| r.as_ref().ok()).and_then(|r| r.damage.as_ref()).map(|d| (v, d)))
+    }
+
+    /// The warning for damage a read found, the first time it is asked for.
+    pub fn take_late_warning(&self) -> Option<String> {
+        let (v, d) = self.late_damage()?;
+        if self.late_told.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        Some(damage_warning(&self.path, d, self.views[v].level0.len()))
+    }
+
+    /// The subblock's pixel data (offset in the file, size), read on first use. The
+    /// read checks that the subblock there is the entry's; when it is not, the view's
+    /// directory is recovered (once) and the subblock read where it really is.
     pub fn data(&self, source: usize) -> Result<(u64, u64)> {
         if let Some(r) = self.offsets[source].get() {
             return Ok(*r);
         }
         let s = &self.sources[source];
         let v = &self.views[s.view];
+        let path = self.path.display().to_string();
+        let lost = || Error::new(ErrorKind::Malformed, format!(
+            "{path:?} is damaged: the subblock for series {}, tile {}, plane {:?} could not be found",
+            s.entry.series, s.entry.mosaic, s.entry.plane));
         if s.entry.position < 0 {
-            return Err(Error::new(ErrorKind::Malformed, format!(
-                "{:?} is damaged: the subblock for series {}, tile {}, plane {:?} could not be found",
-                self.path.display().to_string(), s.entry.series, s.entry.mosaic, s.entry.plane)));
+            return Err(lost());
         }
-        let (offset, size) = data_range(&View { f: &self.file, base: v.base, len: v.len }, s.entry.position)
-            .map_err(|e| Error::new(e.kind, format!("{:?}: {}", self.path.display().to_string(), e.message)))?;
+        let view = View { f: &self.file, base: v.base, len: v.len };
+        let named = |e: Error| Error::new(e.kind, format!("{path:?}: {}", e.message));
+        let mut found = structure::checked_data_range(&view, s.entry.position, &s.entry.key).map_err(named)?;
+        if found.is_none() && v.level0.iter().any(|e| e.order == s.entry.order) {
+            let rec = self.late[s.view].get_or_init(|| recover_view(&view, &v.level0)).as_ref()
+                .map_err(|m| Error::new(ErrorKind::Malformed, format!("{path:?}: {m}")))?;
+            match rec.positions.get(&s.entry.order) {
+                Some(&p) if p >= 0 => found = structure::checked_data_range(&view, p, &s.entry.key).map_err(named)?,
+                Some(_) => return Err(lost()),
+                None => {}
+            }
+        }
+        let (offset, size) = found.ok_or_else(|| Error::new(ErrorKind::Malformed, format!(
+            "{path:?} is damaged: no subblock for series {}, tile {}, plane {:?} at byte {}, where its directory \
+             says it is", s.entry.series, s.entry.mosaic, s.entry.plane, s.entry.position)))?;
         let r = (v.base + offset, size);
         let _ = self.offsets[source].set(r);
         Ok(r)
@@ -539,18 +613,7 @@ fn open_view(file: &File, b: &mut Builder, views: &mut Vec<ViewInfo>, base: u64,
     let level0: Vec<Entry> = st.entries.iter().filter(|e| !any0 || e.level0).cloned().collect();
     let pyramid: Vec<Entry> = if any0 { st.entries.iter().filter(|e| !e.level0).cloned().collect() } else { Vec::new() };
     if let Some(d) = &st.damage {
-        let lost = if d.unrecoverable > 0 {
-            format!("; {} subblocks could NOT be found (series {:?}) and cannot be read", d.unrecoverable, d.series_unreadable)
-        } else {
-            String::new()
-        };
-        warnings.push(format!(
-            "DAMAGED CZI FILE: {:?}. Its subblock directory does not match the data from byte {} on ({} of {} \
-             subblocks misplaced, series {:?}). micro-reader recovered the real position of {} of them (shift {:?} \
-             bytes), each verified against the subblock's own header{lost}. Other readers (pylibCZIrw, aicspylibczi, \
-             Bio-Formats) fail or return wrong pixels on this file: check the file or copy it again.",
-            b.path.display().to_string(), d.first_bad_offset, d.misplaced, level0.len(), d.series_affected, d.recovered,
-            d.shifts));
+        warnings.push(damage_warning(b.path, d, level0.len()));
     }
     let (dim_starts, dim_sizes) = dims_of(&level0);
     let xml = Xml::read(&view);

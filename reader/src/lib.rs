@@ -325,6 +325,11 @@ pub trait FormatFile: Send + Sync {
     fn file_facts(&self) -> FileFacts {
         FileFacts::default()
     }
+    /// What reads found since the last call that warns, once (a CZI whose directory a
+    /// read found damaged: a large one is checked on a sample at open). None by default.
+    fn late_warnings(&self) -> Vec<crate::Warning> {
+        Vec::new()
+    }
 }
 
 /// A tiled level's read unit (the slide formats' rule in micro-reader's Python
@@ -1537,6 +1542,11 @@ impl File {
     /// report, an HDF5 file's link files).
     pub fn file_facts(&self) -> FileFacts {
         self.inner.file_facts()
+    }
+
+    /// What reads found that warns, once (`FormatFile::late_warnings`): said after reads.
+    pub fn late_warnings(&self) -> Vec<Warning> {
+        self.inner.late_warnings()
     }
 
     /// Where the rectangle of `height` x `width` pixels at (`y`, `x`) in the file's own

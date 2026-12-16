@@ -107,7 +107,12 @@ impl FormatFile for CziFile {
 
     /// `_RustCziFile.damage`: the damage report, empty for a sound file.
     fn file_facts(&self) -> crate::FileFacts {
-        crate::FileFacts { damage: Some(self.czi.damage.clone()), ..Default::default() }
+        crate::FileFacts { damage: Some(self.czi.damage()), ..Default::default() }
+    }
+
+    /// Damage a read found (the file was only checked on a sample at open), once.
+    fn late_warnings(&self) -> Vec<crate::Warning> {
+        self.czi.take_late_warning().map(|t| crate::Warning::new(crate::Category::DamagedFile, t)).into_iter().collect()
     }
 
     fn images(&self) -> Vec<ImageInfo> {
