@@ -409,7 +409,8 @@ pub(crate) fn cv7000(path: &Path) -> Result<PlateFile> {
     // the instrument's correction files (`_Cv7000File._side_files`: SC_ shading, DC_ dark
     // current, OTF_ optical transfer): parts of the plate, images on their own when opened
     let folder = std::path::absolute(path).ok().and_then(|a| a.parent().map(Path::to_path_buf)).unwrap_or_default();
-    let sides = std::fs::read_dir(&folder).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned())
+    // (the listing the check of the plate's planes made: `text::listing`)
+    let sides = micro_reader_formats::text::listing(&folder).map(|d| d.iter().map(|(n, _)| n)
         .filter(|n| ["SC_", "DC_", "OTF_"].iter().any(|p| n.to_uppercase().starts_with(p)))
         .map(|n| folder.join(n)).collect()).unwrap_or_default();
     Ok(PlateFile::new("cv7000", false, &m.first, hint, fields, m.warnings.iter().map(|(k, t)| crate::Warning::of_kind(k, t.clone())).collect())?
