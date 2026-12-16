@@ -114,8 +114,8 @@ impl Folders {
     /// The lower-case names in `folder` (none when it cannot be listed).
     pub fn names(&mut self, folder: &Path) -> &HashSet<String> {
         self.names.entry(folder.to_path_buf()).or_insert_with(|| {
-            std::fs::read_dir(folder).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_lowercase())
-                .collect()).unwrap_or_default()
+            micro_reader_formats::text::listing(folder)
+                .map(|l| l.iter().map(|(name, _)| name.to_lowercase()).collect()).unwrap_or_default()
         })
     }
 
@@ -178,16 +178,24 @@ fn join(a: &str, b: &str) -> String {
 }
 
 /// Every file of a folder `root` (as given) and its sub-folders, top-down, names sorted
-/// (`os.walk`): (key, file).
+/// (`os.walk`): (key, file). Each folder's listing is the one the opens of its index
+/// files use (`text::listing` in `group_files`' `ListingScope`); an entry's type comes
+/// from it, and only a link is followed to what it points to (a `stat` per entry asked
+/// the server for each of a Harmony export's 776 161 planes).
 fn walk(root: &str, out: &mut Vec<(String, Given)>) {
-    let Ok(dir) = std::fs::read_dir(root) else { return };
+    let Some(dir) = micro_reader_formats::text::listing(Path::new(root)) else { return };
     let (mut files, mut dirs) = (Vec::new(), Vec::new());
-    for e in dir.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let is_dir = std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir());
+    for (name, e) in dir.iter() {
+        let name = name.clone();
+        let kind = e.file_type().ok();
+        let link = kind.is_some_and(|t| t.is_symlink());
+        let is_dir = match kind {
+            Some(t) if !link => t.is_dir(),
+            _ => std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir()),
+        };
         if is_dir {
             // a link to a folder is listed but not walked into (followlinks=False)
-            if !e.file_type().is_ok_and(|t| t.is_symlink()) {
+            if !link {
                 dirs.push(name);
             }
         } else {
@@ -253,6 +261,9 @@ impl Reader {
     /// them, so that a set that is a plate only then (a NIS-Elements well-plate run: a
     /// folder of ND2 files) is one group (micro-reader's Python `group_files`).
     pub fn group_files<P: AsRef<Path>>(&self, paths: &[P], plates: bool) -> Result<Grouping> {
+        // each folder listed once: the walk, the owner rules' name checks and the opens of
+        // the index files (whose own scopes share this one) ask about the same folders
+        let _listings = micro_reader_formats::text::ListingScope::enter(self.threads());
         let files = expand(paths)?;
         let at: HashMap<&str, usize> = files.iter().enumerate().map(|(k, (key, _))| (key.as_str(), k)).collect();
         let rank = |b: &str| BACKENDS.iter().position(|x| *x == b).unwrap_or(usize::MAX);
@@ -403,5 +414,40 @@ impl Reader {
             g.parts = sorted(std::mem::take(&mut g.parts));
         }
         Ok(Grouping { groups, singles: sorted(singles), warnings })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `walk` lists a folder as `group_files`' `ListingScope` listed it first, as the opens
+    /// of its index files see it; outside one, as it is now. Files of sub-folders follow
+    /// their folder's, names sorted; a link to a folder is not walked into.
+    #[test]
+    fn the_walk_shares_the_listings_of_its_scope() {
+        let dir = std::env::temp_dir().join(format!("micro-reader-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("b.tif"), b"x").unwrap();
+        std::fs::write(dir.join("a.tif"), b"x").unwrap();
+        std::fs::write(dir.join("sub").join("c.tif"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("sub"), dir.join("link")).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+        let names = || {
+            let mut out = Vec::new();
+            walk(&root, &mut out);
+            out.into_iter().map(|(_, g)| g.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(), ["a.tif", "b.tif", "c.tif"]);
+        {
+            let _scope = micro_reader_formats::text::ListingScope::enter(1);
+            assert_eq!(names(), ["a.tif", "b.tif", "c.tif"]);
+            std::fs::write(dir.join("sub").join("d.tif"), b"x").unwrap();
+            assert_eq!(names(), ["a.tif", "b.tif", "c.tif"], "within the scope: listed once");
+        }
+        assert_eq!(names(), ["a.tif", "b.tif", "c.tif", "d.tif"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

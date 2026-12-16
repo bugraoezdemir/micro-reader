@@ -60,6 +60,18 @@
     `Maps` values are looked up instead of copied into each of its planes, and fields and
     planes are found through hash maps.
 
+- **`group_files` and opening a folder list each folder once too** (`ListingScope`).
+  - `group_files` keeps one scope for the whole call: its walk, the owner rules' name
+    checks and the opens of the index files it finds share each folder's listing.
+    Before, a Harmony export's `Images` folder was listed by the walk and again by each
+    index file opened over it.
+  - The walk takes an entry's type from the listing and follows only links to what they
+    point to: it asked the server for every file (a `stat` each, 776 161 for that
+    export).
+  - Opening a folder lists it once for its own files and for the owner rules and the
+    format's checks that follow; a CV7000 plate finds its correction files in the
+    listing its plane check made.
+
 ## 0.7.2 (2026-12-14)
 
 Released with micro-reader-core 0.2.2; micro-reader-codecs is unchanged (0.0.8). Requires
