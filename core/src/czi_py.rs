@@ -296,6 +296,17 @@ impl PyCziModel {
         Ok(m)
     }
 
+    /// Readable `r`'s positions per timepoint (`PlanePositions`, its system named
+    /// `system`), or None for an image without a position.
+    fn plane_positions(&self, py: Python<'_>, r: usize, system: &str)
+                       -> PyResult<Option<Py<crate::api_values::PlanePositions>>> {
+        let found = py.detach(|| self.inner.lock().unwrap().plane_positions(r));
+        found.map(|p| {
+            let named = p.coordinate_system.map(|_| system);
+            Py::new(py, crate::api_values::PlanePositions::of(py, &p, named)?)
+        }).transpose()
+    }
+
     /// `canvas(**key)`: a new readable of every full-resolution subblock with these
     /// values of rotation, view, illumination, phase and block.
     fn canvas(&self, py: Python<'_>, key: Vec<(String, i32)>) -> PyResult<usize> {

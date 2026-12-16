@@ -31,6 +31,27 @@
     of its first subblock, less one z step per plane that subblock lies below the first
     (a stitched scene can lack its first plane). An unplaced image gets no z.
 
+- **`Image.plane_positions()`: where each plane lies, for a file that records a position
+  per plane** (issue #40, point 6). It gives a `PlanePositions`: one read-only float64
+  array over the image's plane axes, each of size 1 where the positions do not change
+  along it, then x, y and z, with their units and coordinate system. It is read only
+  when asked, and kept; `metadata.position` stays the first plane's. `None` for every
+  format but CZI so far.
+  - CZI: each timepoint's position, from the stage tags and the focus of the first
+    subblock of its first plane (one small read per timepoint). On the tile scan of issue
+    #40, tile 0 lies 0.5 µm further left at its second timepoint.
+
+### Changed
+
+- **CZI: a tile whose stage moved between timepoints keeps its size** (issue #40, point 6).
+  An image whose every plane is one subblock (a camera frame), at different places in the
+  file's pixel coordinates, reads each plane in its own box, as large as the largest. Before,
+  one box around all planes grew by the stage's moves and filled the rest with 0: tile 0
+  of the tile scan of issue #40 was 1024 × 1026, and is now 1024 × 1024, as Bio-Formats
+  reads it. Its `origin`, `read_region` and `metadata.position` are the first plane's;
+  `plane_positions()` gives the others. A scene read as a mosaic keeps ZEN's one canvas,
+  and so do images with resolution levels.
+
 ### Fixed
 
 - **Harmony and Columbus pixel sizes are calibrated by the channel's `OrientationMatrix`**

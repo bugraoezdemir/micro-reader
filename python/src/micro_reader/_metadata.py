@@ -15,7 +15,7 @@ import re
 from typing import Optional
 
 # the classes are Rust's (micro-reader-core, api_values.rs), one set for both routes
-from micro_reader_core import Channel, Metadata, Quantity  # noqa: F401
+from micro_reader_core import Channel, Metadata, PlanePositions, Quantity  # noqa: F401
 
 
 #: OME-Zarr's units (UDUNITS-2 names), with each one's size in metres or

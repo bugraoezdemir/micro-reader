@@ -32,6 +32,27 @@ The metadata of one image, from `Image.metadata`. Anything the file does not say
 | `unplaced() -> Metadata` | Returns a copy without a position. `position` is empty and `coordinate_system` is `None`, and the rest is kept. |
 | `Metadata.unknown(n_channels=1) -> Metadata` | Class method that returns empty metadata with `n_channels` empty channels. |
 
+## PlanePositions
+
+```python
+PlanePositions(axes, coordinates, units, values, coordinate_system=None)
+```
+
+Where the first pixel of each plane of an image lies, from [`Image.plane_positions()`](image.md#plane_positions). It is `Metadata.position` per plane, in one array: compact, and read only when asked.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `axes` | `str` | The plane axes the array is over, in the order of the image's own axes, for example `"tcz"`. A view of the image (`as_axes`, `squeeze`) keeps these names. |
+| `coordinates` | `str` | The coordinates, as the keys of `Metadata.position`, for example `"xyz"`. |
+| `units` | `tuple[str, ...]` | The unit of each coordinate. |
+| `values` | `numpy.ndarray` | A read-only `float64` array of shape `(*sizes, len(coordinates))`. Along each plane axis the size is the image's, or 1 where the positions do not change along it, so it lines up with the image's planes by broadcasting. A CZI tile scan of 10 000 timepoints holds 10 000 × 1 × 1 × 3 values (240 KB). `NaN` where a plane records no value. The planes at index 0 hold `Metadata.position`. |
+| `coordinate_system` | `str` or `None` | The coordinate system, as `Metadata.coordinate_system`. |
+
+| Method | Description |
+| --- | --- |
+| `at(**plane) -> dict[str, Quantity]` | The position of one plane, as `Metadata.position` gives it: `at(t=5)`. An axis not named is index 0, and along an axis of size 1 any index is that one entry. A coordinate the plane does not record is absent. An unknown axis raises `KeyError`, an index outside the image `IndexError`. |
+| `positions[coordinate] -> numpy.ndarray` | The values of one coordinate (`"x"`) over the plane axes. |
+
 ## Channel
 
 ```python

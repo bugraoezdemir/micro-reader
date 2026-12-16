@@ -197,6 +197,42 @@ pub struct Metadata {
     pub warnings: Vec<Warning>,
 }
 
+/// Where each plane's first pixel lies (issue #40, point 6): `Metadata::position` per
+/// plane, for a file that records a position per plane, not only per image (a CZI
+/// tile whose stage moves between timepoints). Read only when asked: it may cost a
+/// read per plane.
+///
+/// One array over the image's plane axes (those before y and x), each of size 1 where
+/// the positions do not change along it, then the coordinates: a tile scan's T x 1 x 1
+/// x 3. The planes at index 0 hold `Metadata::position`; NaN where a plane records none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanePositions {
+    /// the plane axes, in the image's order ("tcz")
+    pub axes: String,
+    /// along each of `axes`: the image's size, or 1 where the positions do not change
+    pub shape: Vec<usize>,
+    /// the coordinates, as `Metadata::position` has them, with their units
+    pub coordinates: Vec<(char, &'static str)>,
+    /// C order over `shape`, then `coordinates`
+    pub values: Vec<f64>,
+    /// as `Metadata::coordinate_system`
+    pub coordinate_system: Option<usize>,
+}
+
+impl PlanePositions {
+    /// The positions of plane `at` (an index along each of `axes`; along an axis of
+    /// size 1 any index is that one entry).
+    pub fn at(&self, at: &[usize]) -> Vec<(char, Quantity)> {
+        let mut k = 0;
+        for (n, i) in self.shape.iter().zip(at) {
+            k = k * n + if *n == 1 { 0 } else { (*i).min(n - 1) };
+        }
+        let m = self.coordinates.len();
+        self.coordinates.iter().zip(&self.values[k * m..k * m + m])
+            .map(|(&(a, unit), &value)| (a, Quantity { value, unit })).collect()
+    }
+}
+
 /// An affine from the image's own coordinates (pixel index times pixel size along
 /// x, y and z, in the pixel sizes' unit) into a shared coordinate system: rows x, y,
 /// z of a 3 x 4 matrix, the shift last.
