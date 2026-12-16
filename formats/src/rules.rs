@@ -484,14 +484,20 @@ fn harmony_plane(name: &str) -> bool {
 fn harmony_spelled(path: &Path) -> PathBuf {
     let (folder, name) = (parts::dirname(path), basename(path));
     let (measurement, images) = (parts::dirname(&folder), basename(&folder));
-    let listed = |dir: &Path| -> Option<Vec<String>> {
-        Some(std::fs::read_dir(dir).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+    // `dir`'s entry named `name` apart from letter case, as stored (`name` when there is
+    // none); None when `dir` cannot be listed. Listed once per open (`text::listing`):
+    // `Images` also holds every plane
+    let stored = |dir: &Path, name: String| -> Option<String> {
+        if dir.as_os_str().is_empty() {
+            return None; // `os.listdir("")` fails
+        }
+        let lower = name.to_lowercase();
+        let entries = crate::text::listing(dir)?;
+        Some(entries.iter().find(|(e, _)| e.to_lowercase() == lower).map_or(name, |(e, _)| e.clone()))
     };
-    let Some(m) = listed(&measurement) else { return folder.join(name) };
-    let images = m.into_iter().find(|e| e.to_lowercase() == images.to_lowercase()).unwrap_or(images);
+    let Some(images) = stored(&measurement, images) else { return folder.join(name) };
     let folder = measurement.join(images);
-    let Some(f) = listed(&folder) else { return folder.join(name) };
-    let name = f.into_iter().find(|e| e.to_lowercase() == name.to_lowercase()).unwrap_or(name);
+    let Some(name) = stored(&folder, name.clone()) else { return folder.join(name) };
     folder.join(name)
 }
 

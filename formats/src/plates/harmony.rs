@@ -12,6 +12,8 @@
 //!   `OrientationMatrix` (as in Harmony's stitched images), the t step, channel names and
 //!   wavelengths, and the field's first pixel relative to its well's centre (y flipped).
 
+use std::collections::hash_map::Entry as Slot;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, ErrorKind, Result};
@@ -28,29 +30,32 @@ fn unsupported(m: impl Into<String>) -> Error {
     Error::new(ErrorKind::Unsupported, m)
 }
 
-/// One child of an `<Image>`: its text and its `Unit` / `BufferNo` attributes.
-#[derive(Debug, Clone)]
-struct Child {
-    name: String,
-    text: Option<String>,
-    unit: Option<String>,
-    buffer: Option<String>,
+/// One child of an `<Image>`: its text and its `Unit` / `BufferNo` attributes, borrowed
+/// from the parsed index (which lists every plane: hundreds of thousands in a plate).
+#[derive(Debug, Clone, Copy)]
+struct Child<'a> {
+    name: &'a str,
+    text: Option<&'a str>,
+    unit: Option<&'a str>,
+    buffer: Option<&'a str>,
 }
 
-/// An `<Image>` (with what the Maps add).
-#[derive(Debug, Clone, Default)]
-struct Entry {
-    children: Vec<Child>,
+/// An `<Image>`, with what the Maps give its channel (`inherited`): a child it lacks is
+/// looked up there.
+#[derive(Debug, Default)]
+struct Entry<'a, 'm> {
+    children: Vec<Child<'a>>,
+    inherited: &'m [Child<'a>],
 }
 
-impl Entry {
-    fn find(&self, name: &str) -> Option<&Child> {
-        self.children.iter().find(|c| c.name == name)
+impl<'a> Entry<'a, '_> {
+    fn find(&self, name: &str) -> Option<&Child<'a>> {
+        self.children.iter().find(|c| c.name == name).or_else(|| self.inherited.iter().find(|c| c.name == name))
     }
 
     /// `_text`: the stripped text, or None.
-    fn text(&self, name: &str) -> Option<String> {
-        self.find(name).and_then(|c| c.text.as_ref()).map(|t| t.trim().to_string())
+    fn text(&self, name: &str) -> Option<&'a str> {
+        self.find(name).and_then(|c| c.text).map(str::trim)
     }
 
     fn int(&self, name: &str) -> Result<i64> {
@@ -61,12 +66,8 @@ impl Entry {
     /// `_value`: a length / time / wavelength with its `Unit`.
     fn value(&self, name: &str, positive: bool) -> Option<Quantity> {
         let c = self.find(name)?;
-        units::quantity(c.text.as_deref(), c.unit.as_deref(), positive, None)
+        units::quantity(c.text, c.unit, positive, None)
     }
-}
-
-fn local(n: &roxmltree::Node) -> String {
-    n.tag_name().name().to_string()
 }
 
 fn elements<'a, 'i>(n: roxmltree::Node<'a, 'i>, name: &'a str) -> impl Iterator<Item = roxmltree::Node<'a, 'i>> + 'a {
@@ -82,9 +83,8 @@ fn path<'a, 'i>(root: roxmltree::Node<'a, 'i>, names: &[&'a str]) -> Vec<roxmltr
     nodes
 }
 
-fn child_of(n: roxmltree::Node) -> Child {
-    Child { name: local(&n), text: n.text().map(str::to_string), unit: n.attribute("Unit").map(str::to_string),
-            buffer: n.attribute("BufferNo").map(str::to_string) }
+fn child_of<'a, 'i: 'a>(n: roxmltree::Node<'a, 'i>) -> Child<'a> {
+    Child { name: n.tag_name().name(), text: n.text(), unit: n.attribute("Unit"), buffer: n.attribute("BufferNo") }
 }
 
 /// Field metadata, as quantities.
@@ -123,12 +123,14 @@ pub struct Harmony {
     pub fields: Vec<Field>,
 }
 
-fn decode(data: &[u8]) -> String {
+/// The index's text, a UTF-8 byte order mark kept (`open` skips it): valid UTF-8 is not
+/// copied (an index can be over half a gigabyte).
+fn decode(data: Vec<u8>) -> String {
     if data.starts_with(&[0xFF, 0xFE]) {
         let units: Vec<u16> = data[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         return String::from_utf16_lossy(&units);
     }
-    String::from_utf8_lossy(data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data)).into_owned()
+    String::from_utf8(data).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// `_measurement_name`: the folder above `Images`, or the folder itself.
@@ -146,12 +148,13 @@ type Key = (i64, i64, i64);
 type Listed = Vec<(Plane, Option<Member>)>;
 
 /// `_entry(t, c, z)`: the first listed plane (by position) matching.
-fn entry_at(entries: &[((usize, usize, usize), Entry)], t: Option<usize>, c: Option<usize>, z: Option<usize>) -> Option<&Entry> {
+fn entry_at<'e, 'a, 'm>(entries: &[((usize, usize, usize), &'e Entry<'a, 'm>)], t: Option<usize>, c: Option<usize>,
+                        z: Option<usize>) -> Option<&'e Entry<'a, 'm>> {
     entries.iter().find(|((tt, cc, zz), _)| t.is_none_or(|v| v == *tt) && c.is_none_or(|v| v == *cc) && z.is_none_or(|v| v == *zz))
-        .map(|(_, e)| e)
+        .map(|(_, e)| *e)
 }
 
-fn step(entries: &[((usize, usize, usize), Entry)], name: &str, a: (usize, usize, usize), b: (usize, usize, usize), absolute: bool) -> Option<Quantity> {
+fn step(entries: &[((usize, usize, usize), &Entry<'_, '_>)], name: &str, a: (usize, usize, usize), b: (usize, usize, usize), absolute: bool) -> Option<Quantity> {
     let qa = entry_at(entries, Some(a.0), Some(a.1), Some(a.2))?.value(name, false)?;
     let qb = entry_at(entries, Some(b.0), Some(b.1), Some(b.2))?.value(name, false)?;
     if qa.unit != qb.unit {
@@ -163,14 +166,15 @@ fn step(entries: &[((usize, usize, usize), Entry)], name: &str, a: (usize, usize
 
 pub fn open(path: &Path, columbus: bool) -> Result<Harmony> {
     let at = quoted(path);
-    let text = decode(&std::fs::read(path)?);
+    let text = decode(std::fs::read(path)?);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let opt = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
-    let doc = roxmltree::Document::parse_with_options(&text, opt).map_err(|e| corrupt(format!("{at}: not readable XML ({e})")))?;
+    let doc = roxmltree::Document::parse_with_options(text, opt).map_err(|e| corrupt(format!("{at}: not readable XML ({e})")))?;
     let root = doc.root_element();
     // Maps: what a channel's planes share (the first value of each name)
-    let mut per_channel: Vec<(Option<String>, Vec<Child>)> = Vec::new();
+    let mut per_channel: Vec<(Option<&str>, Vec<Child>)> = Vec::new();
     for entry in path_of(root, &["Maps", "Map", "Entry"]) {
-        let id = entry.attribute("ChannelID").map(str::to_string);
+        let id = entry.attribute("ChannelID");
         let k = match per_channel.iter().position(|(c, _)| *c == id) {
             Some(k) => k,
             None => {
@@ -186,12 +190,11 @@ pub fn open(path: &Path, columbus: bool) -> Result<Harmony> {
         }
     }
     let images: Vec<Entry> = path_of(root, &["Images", "Image"]).into_iter().map(|e| {
-        let mut entry = Entry { children: e.children().filter(|c| c.is_element()).map(child_of).collect() };
+        let mut entry = Entry { children: e.children().filter(|c| c.is_element()).map(child_of).collect(), inherited: &[] };
         if !per_channel.is_empty() {
             let ch = entry.text("ChannelID");
             if let Some((_, values)) = per_channel.iter().find(|(id, _)| *id == ch) {
-                let have: Vec<String> = entry.children.iter().map(|c| c.name.clone()).collect();
-                entry.children.extend(values.iter().filter(|v| !have.contains(&v.name)).cloned());
+                entry.inherited = values;
             }
         }
         entry
@@ -208,25 +211,28 @@ pub fn open(path: &Path, columbus: bool) -> Result<Harmony> {
     if plates.len() != 1 {
         return Err(unsupported(format!("{at}: {} plates in one Harmony index; micro-reader reads one plate per index file for now", plates.len())));
     }
-    let plate = Entry { children: plates[0].children().filter(|c| c.is_element()).map(child_of).collect() };
+    let plate = Entry { children: plates[0].children().filter(|c| c.is_element()).map(child_of).collect(), inherited: &[] };
     let (rows, columns) = (plate.int("PlateRows")?, plate.int("PlateColumns")?);
     let folder = std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
     // the planes listed per field, in index order
     let mut listed: Vec<(Key, Vec<(Plane, usize)>)> = Vec::new();
-    let mut flims: Vec<Option<String>> = Vec::new();
+    // where each field is in `listed`, and each plane in its field's list
+    let mut field_at: HashMap<Key, usize> = HashMap::new();
+    let mut plane_at: HashMap<(Key, Plane), usize> = HashMap::new();
+    let mut flims: Vec<Option<&str>> = Vec::new();
     for (i, e) in images.iter().enumerate() {
         let key = (e.int("Row")? - 1, e.int("Col")? - 1, e.int("FieldID")?);
         let plane = (e.int("TimepointID")?, e.int("ChannelID")?, e.int("PlaneID")?);
-        let k = match listed.iter().position(|(k, _)| *k == key) {
-            Some(k) => k,
-            None => {
-                listed.push((key, Vec::new()));
-                listed.len() - 1
+        let k = *field_at.entry(key).or_insert_with(|| {
+            listed.push((key, Vec::new()));
+            listed.len() - 1
+        });
+        match plane_at.entry((key, plane)) {
+            Slot::Occupied(at) => listed[k].1[*at.get()].1 = i,
+            Slot::Vacant(at) => {
+                at.insert(listed[k].1.len());
+                listed[k].1.push((plane, i));
             }
-        };
-        match listed[k].1.iter_mut().find(|(p, _)| *p == plane) {
-            Some(slot) => slot.1 = i,
-            None => listed[k].1.push((plane, i)),
         }
         let f = e.text("FlimID");
         if !flims.contains(&f) {
@@ -256,11 +262,11 @@ pub fn open(path: &Path, columbus: bool) -> Result<Harmony> {
     }
     let url = |e: &Entry| -> Result<Option<Member>> {
         let Some(u) = e.text("URL").filter(|u| !u.is_empty()) else { return Ok(None) };
-        let p = folder.join(&u);
+        let p = folder.join(u);
         if !pages {
             return Ok(Some(Member { path: p, page: None }));
         }
-        let b = e.find("URL").and_then(|c| c.buffer.clone()).filter(|s| !s.is_empty());
+        let b = e.find("URL").and_then(|c| c.buffer).filter(|s| !s.is_empty());
         let page = match b {
             None => 0,
             Some(s) => s.trim().parse::<u64>().map_err(|_| corrupt(format!("{at}: a URL BufferNo is not a whole number")))?,
@@ -276,7 +282,7 @@ pub fn open(path: &Path, columbus: bool) -> Result<Harmony> {
     wells_rc.dedup();
     let first_key = kept[0].0;
     let first_plane = kept[0].1[0].0;
-    let first_listed = &listed.iter().find(|(k, _)| *k == first_key).unwrap().1;
+    let first_listed = &listed[field_at[&first_key]].1;
     let first_e = &images[first_listed.iter().find(|(p, _)| *p == first_plane).unwrap().1];
     let shape_yx = (first_e.int("ImageSizeY")?, first_e.int("ImageSizeX")?);
     let first = kept[0].1[0].1.clone();
@@ -284,7 +290,7 @@ pub fn open(path: &Path, columbus: bool) -> Result<Harmony> {
     let index = |p: &Plane| (tps.binary_search(&p.0).unwrap(), chs.binary_search(&p.1).unwrap(), pls.binary_search(&p.2).unwrap());
     let plate_name = plate.text("Name").filter(|s| !s.is_empty())
         .or_else(|| plate.text("PlateID").filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| measurement_name(&folder));
+        .map_or_else(|| measurement_name(&folder), str::to_string);
     let base = if plate_name.is_empty() { path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { plate_name.clone() };
     let ((rows_l, cols_l), layout_warning) = layout(rows as u64, columns as u64, &wells_rc, &at);
     let mut warnings: Vec<(&'static str, String)> = Vec::new();
@@ -296,9 +302,9 @@ pub fn open(path: &Path, columbus: bool) -> Result<Harmony> {
     let mut out = Vec::new();
     for (key, planes) in order {
         let (r, c, f) = *key;
-        let entries: Vec<((usize, usize, usize), Entry)> = {
-            let mut v: Vec<((usize, usize, usize), Entry)> = listed.iter().find(|(k, _)| k == key).unwrap().1.iter()
-                .map(|(p, i)| (index(p), images[*i].clone())).collect();
+        let entries: Vec<((usize, usize, usize), &Entry)> = {
+            let mut v: Vec<((usize, usize, usize), &Entry)> = listed[field_at[key]].1.iter()
+                .map(|(p, i)| (index(p), &images[*i])).collect();
             v.sort_by_key(|(p, _)| *p);
             v
         };
@@ -319,10 +325,10 @@ fn path_of<'a, 'i>(root: roxmltree::Node<'a, 'i>, names: &[&'a str]) -> Vec<roxm
 /// `_calibration`: how much the channel's `OrientationMatrix` stretches x, y and z -- the
 /// length of each of the first three columns (the absolute diagonal for Harmony's
 /// `[[sx,0,0,tx],[0,sy,0,ty],[0,0,sz,tz]]`); 1 for every axis without a readable matrix.
-fn calibration(e: &Entry) -> [f64; 3] {
+fn calibration(e: &Entry<'_, '_>) -> [f64; 3] {
     let none = [1.0; 3];
     let Some(text) = e.text("OrientationMatrix") else { return none };
-    let Ok(serde_json::Value::Array(rows)) = serde_json::from_str::<serde_json::Value>(&text) else { return none };
+    let Ok(serde_json::Value::Array(rows)) = serde_json::from_str::<serde_json::Value>(text) else { return none };
     let cell = |i: usize, j: usize| rows.get(i)?.as_array()?.get(j)?.as_f64();
     let mut s = none;
     for (j, v) in s.iter_mut().enumerate() {
@@ -340,7 +346,7 @@ fn scaled(q: Option<Quantity>, by: f64) -> Option<Quantity> {
 }
 
 /// `_HarmonyImage._read_metadata`.
-fn field_meta(entries: &[((usize, usize, usize), Entry)], shape: (usize, usize, usize, i64, i64)) -> Meta {
+fn field_meta(entries: &[((usize, usize, usize), &Entry<'_, '_>)], shape: (usize, usize, usize, i64, i64)) -> Meta {
     let mut meta = Meta::default();
     let Some(first) = entry_at(entries, None, None, None) else { return meta };
     let (nt, nc, nz, h, w) = shape;
@@ -357,7 +363,7 @@ fn field_meta(entries: &[((usize, usize, usize), Entry)], shape: (usize, usize, 
     for c in 0..nc {
         meta.channels.push(match entry_at(entries, None, Some(c), None) {
             None => (None, None, None),
-            Some(e) => (e.text("ChannelName").filter(|s| !s.is_empty()), e.value("MainEmissionWavelength", true),
+            Some(e) => (e.text("ChannelName").filter(|s| !s.is_empty()).map(str::to_string), e.value("MainEmissionWavelength", true),
                         e.value("MainExcitationWavelength", true)),
         });
     }

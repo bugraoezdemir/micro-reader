@@ -29,6 +29,22 @@
   `PositionZ`. An index without a matrix, or with one that is not 3 × 3 or larger, keeps
   the sizes it gives.
 
+### Faster
+
+- **A large Harmony export opens in a quarter of the time, at half the memory.** An
+  export of 776 161 planes (a 594 MB `Index.xml`, every plane in one `Images` folder on
+  NFS) opened in 91-97 s at 13.5 GB; it now opens in 21 s at 7.1 GB, with the same
+  images and metadata (`reader/examples/dump.rs`, every image and the file).
+  - Within one `open`, each folder is listed once (`text::listing`, `ListingScope`, as
+    `HeadScope` keeps the heads): the Leica and Harmony owner rules and the plate's
+    check of its planes listed `Images` three times, 30-40 s each while it was written.
+  - The check of a plate's planes reads the file types of a large folder on several
+    threads: an NFSv3 listing gives none, so each entry asks the server, 47 s for that
+    folder one after the other.
+  - The index's values are borrowed from the parsed XML instead of copied, a channel's
+    `Maps` values are looked up instead of copied into each of its planes, and fields and
+    planes are found through hash maps.
+
 ## 0.7.2 (2026-12-14)
 
 Released with micro-reader-core 0.2.2; micro-reader-codecs is unchanged (0.0.8). Requires

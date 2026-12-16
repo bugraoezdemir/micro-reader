@@ -74,18 +74,36 @@ impl Files {
         if cfg!(windows) { name.to_lowercase() } else { name.to_string() }
     }
 
+    /// Each entry's key and whether `is_file` must look at it (a link, a folder: true);
+    /// an entry whose file type cannot be read is left out. Where the listing gives no
+    /// file type (NFSv3), each entry asks the server (60 us): a Harmony `Images` folder
+    /// of 776 161 planes took 47 s (2026-12-16), so a large folder is typed on several
+    /// threads.
+    fn kinds(entries: &[(String, std::fs::DirEntry)]) -> std::collections::HashMap<String, bool> {
+        const SERIAL: usize = 8192;
+        let kind = |(name, e): &(String, std::fs::DirEntry)| {
+            let t = e.file_type().ok()?;
+            // a link is followed by is_file below (false: a plain file)
+            Some((Files::key(name), t.is_symlink() || !t.is_file()))
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(32);
+        if entries.len() <= SERIAL || threads == 1 {
+            return entries.iter().filter_map(kind).collect();
+        }
+        std::thread::scope(|s| {
+            let parts: Vec<_> = entries.chunks(entries.len().div_ceil(threads))
+                .map(|part| s.spawn(move || part.iter().filter_map(kind).collect::<Vec<_>>()))
+                .collect();
+            parts.into_iter().flat_map(|p| p.join().expect("a thread typing a folder's entries panicked")).collect()
+        })
+    }
+
     /// `os.path.isfile(path)`.
     pub fn is_file(&mut self, path: &Path) -> bool {
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return path.is_file() };
         let listing = self.folders.entry(folder.to_path_buf()).or_insert_with(|| {
-            let dir = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
-            std::fs::read_dir(dir).ok().map(|rd| {
-                rd.flatten().filter_map(|e| {
-                    let t = e.file_type().ok()?;
-                    // a link is followed by is_file below (false: a plain file)
-                    Some((Files::key(&e.file_name().to_string_lossy()), t.is_symlink() || !t.is_file()))
-                }).collect()
-            })
+            // listed once per open (`text::listing`): the owner rules list it too
+            crate::text::listing(folder).map(|entries| Files::kinds(&entries))
         });
         match listing {
             None => path.is_file(),
