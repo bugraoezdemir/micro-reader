@@ -4,9 +4,9 @@
 //!
 //! - Pixel sizes: `Metadata/Scaling/Items/Distance` X / Y / Z, in metres in the
 //!   file, given in its display unit (`DefaultUnitFormat`) when that names a length,
-//!   micrometres otherwise; the time step from `.../T/Positions/Interval/Increment`,
-//!   else the interval of the experiment's activated `TimeSeriesSetup` (seconds).
-//!   ZEN's tile scans record only that one (issue #40, point 10).
+//!   micrometres otherwise; the time step from `.../T/Positions/Interval/Increment`.
+//!   Without it each image measures its step (`Czi::metadata`: issue #40, point 10),
+//!   else it takes the interval of the experiment's activated `TimeSeriesSetup`.
 //! - Channels: `Information/Image/Dimensions/Channels/Channel` (Name, Color,
 //!   wavelengths), colours missing there from `DisplaySetting/Channels`.
 //! - Scenes: names, positions (`Positions/Position`, else `CenterPosition`, which a
@@ -14,12 +14,13 @@
 //!   plate from the sample holder's template.
 //! - Stage position of a subblock's field of view: its `StageXPosition` /
 //!   `StageYPosition` tags (micrometres); its focus: `FocusPosition` (issue #40,
-//!   point 6).
+//!   point 6); its time: `AcquisitionTime`.
 
 use roxmltree::{Document, Node};
 
 use super::structure::View;
 use crate::model::{Channel, Quantity};
+use crate::text::iso_micros;
 use crate::units::{color_hex, quantity, to, unit_name};
 
 /// The XML metadata segment's text, or None (no segment, not text).
@@ -130,7 +131,7 @@ impl Xml {
                 }
             }
             let increment = findtext(root, "Metadata/Information/Image/Dimensions/T/Positions/Interval/Increment");
-            if let Some(q) = quantity(increment, Some("second"), true, None).or_else(|| time_series_interval(root)) {
+            if let Some(q) = quantity(increment, Some("second"), true, None) {
                 out.push(('t', q));
             }
             out
@@ -157,6 +158,19 @@ impl Xml {
                 }
             }
             out
+        })
+    }
+
+    /// The interval of the experiment's activated `TimeSeriesSetup` (seconds): the one
+    /// set, not the one measured. Every ZEN experiment has one; a file without a time
+    /// series has it `IsActivated="false"`, often with 0. `DefaultUnitFormat` is only
+    /// the unit ZEN shows it in (`min` for 60).
+    pub fn time_series_interval(&self) -> Option<Quantity> {
+        self.with(|root| {
+            find(root, "Metadata/Experiment")?.descendants()
+                .filter(|e| e.is_element() && e.tag_name().name() == "TimeSeriesSetup")
+                .filter(|e| e.attribute("IsActivated").map(|v| v.trim().eq_ignore_ascii_case("true")).unwrap_or(false))
+                .find_map(|e| quantity(findtext(e, "Interval/TimeSpan/Value"), Some("second"), true, None))
         })
     }
 
@@ -304,15 +318,10 @@ pub fn subblock_tags(v: &View, position: i64) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `time_series_interval`: the interval of the experiment's activated `TimeSeriesSetup`
-/// (seconds), or None. Every ZEN experiment has one; a file without a time series has it
-/// `IsActivated="false"`, often with 0. `DefaultUnitFormat` is only the unit ZEN shows it
-/// in (`min` for 60).
-fn time_series_interval(root: Node) -> Option<Quantity> {
-    find(root, "Metadata/Experiment")?.descendants()
-        .filter(|e| e.is_element() && e.tag_name().name() == "TimeSeriesSetup")
-        .filter(|e| e.attribute("IsActivated").map(|v| v.trim().eq_ignore_ascii_case("true")).unwrap_or(false))
-        .find_map(|e| quantity(findtext(e, "Interval/TimeSpan/Value"), Some("second"), true, None))
+/// The time (microseconds since 1970) a subblock's tags record it was taken at:
+/// `AcquisitionTime`, the last of a repeated tag.
+pub fn time_from_tags(tags: &[(String, String)]) -> Option<i64> {
+    tags.iter().rev().find(|(k, _)| k == "AcquisitionTime").and_then(|(_, v)| iso_micros(v))
 }
 
 /// The focus (micrometres) a subblock's tags record: `FocusPosition`, the last of a

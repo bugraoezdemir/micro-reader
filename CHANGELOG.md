@@ -18,10 +18,12 @@
 
 - **CZI: the time step, the stitched scene's position and the focus as z** (issue #40,
   points 10, 9 and 6), where micro-reader had none.
-  - Time step: a tile scan records no `Dimensions/T/.../Increment`; the interval of the
-    experiment's activated `TimeSeriesSetup` is taken instead (in seconds, though ZEN
-    shows 60 as 1 min). A measured `Increment` still comes first; a setup that is not
-    activated (every ZEN file has one) gives none.
+  - Time step: a tile scan records no `Dimensions/T/.../Increment`; the step is
+    measured instead, the `AcquisitionTime` of the image's first subblock at its first
+    and at its last timepoint apart over the steps between them. Without those times,
+    the interval the experiment set, of its activated `TimeSeriesSetup` (in seconds,
+    though ZEN shows 60 as 1 min); a setup that is not activated (every ZEN file has
+    one) gives none. `Increment`, which ZEN's stitching writes, still comes first.
   - A scene stitched in ZEN has no stage tags; its `Scene/CenterPosition` places it,
     as the centre of the whole scene, after `Positions/Position`. On the data of issue
     #40 that is the centre of the two tiles of the tile scan it was stitched from.

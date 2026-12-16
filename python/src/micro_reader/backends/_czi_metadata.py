@@ -5,9 +5,11 @@ segment (``ZISRAWMETADATA``) and the first subblock's own metadata.
   metres; given in the file's display unit (``DefaultUnitFormat``, normally
   µm) when OME-Zarr has a name for it, else micrometres.
 - Time step: ``Information/Image/Dimensions/T/Positions/Interval/Increment``
-  (seconds), else the interval of the experiment's activated ``TimeSeriesSetup``
-  (``Interval/TimeSpan/Value``, seconds, whatever its ``DefaultUnitFormat``: that is
-  the unit ZEN shows it in), as ZEN's tile scans record only that (issue #40, point 10).
+  (seconds).  ZEN's tile scans record none (issue #40, point 10): the step
+  measured, the ``AcquisitionTime`` of the image's first subblock at its first and
+  at its last timepoint apart over the steps between them; else the interval the
+  experiment set, of its activated ``TimeSeriesSetup`` (``Interval/TimeSpan/Value``,
+  seconds, whatever its ``DefaultUnitFormat``: that is the unit ZEN shows it in).
 - Channels: ``Information/Image/Dimensions/Channels/Channel`` (Name, Color,
   Excitation / EmissionWavelength in nm), colours missing there from
   ``DisplaySetting/Channels``.
@@ -27,6 +29,7 @@ segment (``ZISRAWMETADATA``) and the first subblock's own metadata.
 """
 from __future__ import annotations
 
+import datetime
 import struct
 from .._types import replace
 import xml.etree.ElementTree as ET
@@ -97,18 +100,18 @@ def pixel_sizes(root) -> dict:
             shown_q = q
         sizes[axis] = quantity(shown_q.value, shown_q.unit)
     increment = root.findtext("Metadata/Information/Image/Dimensions/T/Positions/Interval/Increment")
-    q = quantity(increment, "second") or time_series_interval(root)
+    q = quantity(increment, "second")
     if q:
         sizes["t"] = q
     return sizes
 
 
 def time_series_interval(root):
-    """The interval of the experiment's activated ``TimeSeriesSetup`` (seconds), or
-    None.  Every ZEN experiment has one; a file without a time series has it
-    ``IsActivated="false"``, often with 0.  ``DefaultUnitFormat`` is only the unit ZEN
-    shows it in (``min`` for 60)."""
-    experiment = root.find("Metadata/Experiment")
+    """The interval of the experiment's activated ``TimeSeriesSetup`` (seconds): the
+    one set, not the one measured; or None.  Every ZEN experiment has one; a file
+    without a time series has it ``IsActivated="false"``, often with 0.
+    ``DefaultUnitFormat`` is only the unit ZEN shows it in (``min`` for 60)."""
+    experiment = root.find("Metadata/Experiment") if root is not None else None
     for e in experiment.iter("TimeSeriesSetup") if experiment is not None else ():
         if (e.get("IsActivated") or "").strip().lower() == "true":
             q = quantity(e.findtext("Interval/TimeSpan/Value"), "second")
@@ -278,6 +281,35 @@ def first_plane_focus(image, s, tags: dict, sizes: dict):
     return Quantity(focus.value - below * step.to(focus.unit).value, focus.unit)
 
 
+def acquisition_time(tags: dict):
+    """The time a subblock's tags record it was taken at (``AcquisitionTime``), in UTC
+    when it names its offset; or None."""
+    try:
+        d = datetime.datetime.fromisoformat(tags["AcquisitionTime"])
+    except (KeyError, ValueError):
+        return None
+    if d.tzinfo is not None:
+        d = d.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return d
+
+
+def measured_step(image, fh, tags: dict):
+    """*image*'s time step (seconds) as taken: the ``AcquisitionTime`` of its first
+    subblock at its first and at its last timepoint apart, over the steps between them
+    (*tags*: the first one's).  None with one timepoint or without the times."""
+    t = image._plane_dims.index("T")
+    t0 = min(image._planes)[t]
+    t1 = max(key[t] for key in image._planes)
+    if t1 <= t0:
+        return None
+    last = image._planes[min(k for k in image._planes if k[t] == t1)].subblocks[0]
+    a = acquisition_time(tags)
+    b = acquisition_time(subblock_tags(fh, last.position)) if last.position >= 0 else None
+    if a is None or b is None:
+        return None
+    return quantity((b - a).total_seconds() / (t1 - t0), "second")
+
+
 def czi_metadata(image, fh, root) -> Metadata:
     """*image*'s Metadata; *fh* an open handle of its file, *root* the
     file's XML metadata (or None)."""
@@ -304,6 +336,11 @@ def czi_metadata(image, fh, root) -> Metadata:
     focus = first_plane_focus(image, first, tags, sizes)
     if position and focus is not None:
         position["z"] = focus
+    if "t" not in sizes:
+        # no Increment: the step measured, else the one the experiment set
+        q = (measured_step(image, fh, tags) if first is not None else None) or time_series_interval(root)
+        if q:
+            sizes["t"] = q
     ids = getattr(image, "_channel_ids", None)           # a part: the file's channels it holds
     if ids is not None:
         every = channels(root, 0, max(ids) + 1)

@@ -12,15 +12,16 @@
 //! - an image whose channels differ in pixel type: one part per pixel type;
 //! - the label and slide preview, CZIs embedded as attachments, as further series.
 //!
-//! Metadata is computed when asked for (`Czi::metadata`): it reads the first
-//! subblock's tags, which opening a file of many images must not.
+//! Metadata is computed when asked for (`Czi::metadata`): it reads the tags of the
+//! first subblock (and of the first at the last timepoint, for the time step), which
+//! opening a file of many images must not.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::meta::{focus_from_tags, position_from_tags, subblock_tags, Xml};
+use super::meta::{focus_from_tags, position_from_tags, subblock_tags, time_from_tags, Xml};
 use super::structure::{self, data_range, Damage, Entry, View};
 use crate::error::{Error, ErrorKind, Result};
 use crate::model::{Channel, CodecSpec, DType, Level, Metadata, Placed, PlacedTile, PlanePlacement,
@@ -117,6 +118,9 @@ pub struct Readable {
     pub origin: (i64, i64),
     /// the first subblock drawn of the first plane (metadata), index into `Czi::sources`
     pub first: Option<usize>,
+    /// (steps from the first plane's timepoint to the last, the first subblock drawn at
+    /// the last), the time step measured from them; None with one timepoint
+    pub last: Option<(usize, usize)>,
     /// a part: the file's channel numbers it holds
     pub channel_ids: Option<Vec<i32>>,
     pub view: usize,
@@ -246,6 +250,11 @@ impl<'a> Builder<'a> {
             });
         }
         let first = first_of.values().next().copied();
+        // planes in index order, the timepoint first
+        let t0 = first_of.keys().next().map_or(0, |k| k[0]);
+        let t1 = first_of.keys().map(|k| k[0]).max().unwrap_or(0);
+        let last = first_of.iter().find(|(k, _)| k[0] == t1).map(|(_, &src)| (t1 - t0, src))
+            .filter(|&(steps, _)| steps > 0);
         let mut shape: Vec<usize> = AXIS_DIMS.iter().map(|d| match (&channels, *d) {
             (Some(ids), "C") => ids.len(),
             _ => *info.dim_sizes.get(*d).unwrap_or(&1) as usize,
@@ -260,7 +269,7 @@ impl<'a> Builder<'a> {
         self.readables.push(Readable {
             dtype, samples, axes: if samples > 1 { "tczyxs" } else { "tczyx" },
             level: Level { shape, storage: Storage::Placed(placed), codecs, extra: Vec::new() },
-            origin: (x0, y0), first, channel_ids: channels, view: self.view, zoom, attachment,
+            origin: (x0, y0), first, last, channel_ids: channels, view: self.view, zoom, attachment,
         });
         Ok(self.readables.len() - 1)
     }
@@ -396,9 +405,10 @@ impl Czi {
         let rd = &self.readables[r];
         let info = &self.views[rd.view];
         let xml = info.xml.as_ref();
-        let sizes = xml.map(|x| x.pixel_sizes()).unwrap_or_default();
+        let mut sizes = xml.map(|x| x.pixel_sizes()).unwrap_or_default();
         let n_c = rd.level.shape[1];
         let mut position: Vec<(char, Quantity)> = Vec::new();
+        let mut measured = None;
         if let Some(first) = rd.first {
             let s = &self.sources[first].entry;
             let view = View { f: &self.file, base: info.base, len: info.len };
@@ -434,6 +444,21 @@ impl Czi {
             });
             if let Some(z) = focus.filter(|_| !position.is_empty()) {
                 position.push(('z', z));
+            }
+            // the time step: the first subblock's at the first and at the last timepoint
+            // apart, over the steps between them
+            if let Some((steps, src)) = rd.last {
+                let e = &self.sources[src].entry;
+                let end = if e.position >= 0 { time_from_tags(&subblock_tags(&view, e.position)) } else { None };
+                if let (Some(a), Some(b)) = (time_from_tags(&tags), end) {
+                    measured = units::quantity_of((b - a) as f64 / 1e6 / steps as f64, Some("second"), true, None);
+                }
+            }
+        }
+        // no Increment: the step measured, else the one the experiment set
+        if !sizes.iter().any(|(a, _)| *a == 't') {
+            if let Some(q) = measured.or_else(|| xml.and_then(|x| x.time_series_interval())) {
+                sizes.push(('t', q));
             }
         }
         let channels: Vec<Channel> = match (&rd.channel_ids, xml) {

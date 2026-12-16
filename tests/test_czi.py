@@ -805,33 +805,53 @@ def _time_series(activated="true", value="60"):
             "</SubDimensionSetups></AcquisitionBlock></ExperimentBlocks></Experiment>")
 
 
-def _timepoints(n=2):
+#: AcquisitionTime of the first channel at three timepoints, as ZEN writes them (7
+#: decimals: read to the microsecond): 59.8273275 s apart on average
+TIMES = ("2026-11-02T15:39:53.0977699Z", "2026-11-02T15:40:52.9250972Z",
+         "2026-11-02T15:41:52.7524245Z")
+
+
+def _timepoints(times=(None, None)):
+    """A plane per timepoint and channel; channel 0 taken at *times* (None: no time
+    recorded), channel 1 at a time no step may come from."""
     a = np.zeros((8, 10), np.uint16)
-    return [dict(series=0, plane={"C": 0, "T": t}, x=0, y=0, height=8, width=10, dtype="u2",
-                 compression=0, payload=raw_payload(a)) for t in range(n)]
+    return [dict(series=0, plane={"C": c, "T": t}, x=0, y=0, height=8, width=10, dtype="u2",
+                 compression=0, payload=raw_payload(a),
+                 tags={} if when is None else
+                 {"AcquisitionTime": when if c == 0 else "2026-11-02T00:00:00Z"})
+            for t, when in enumerate(times) for c in (0, 1)]
 
 
-@pytest.mark.parametrize("metadata, step", [
-    (_time_series(), 60.0),                                # a tile scan: the experiment's
-    (_time_series(activated="false"), None),               # no time series
-    (_time_series(value="0"), None),
-    ("<Information><Image><Dimensions><T><Positions><Interval><Increment>59.8273273"
-     "</Increment></Interval></Positions></T></Dimensions></Image></Information>"
-     + _time_series(), 59.8273273),                         # stitched: the measured one wins
+INCREMENT = ("<Information><Image><Dimensions><T><Positions><Interval><Increment>59.8273273"
+             "</Increment></Interval></Positions></T></Dimensions></Image></Information>")
+
+
+@pytest.mark.parametrize("times, metadata, step", [
+    (TIMES, _time_series(), 119.654655 / 2),               # measured: the times win
+    (TIMES, _time_series(activated="false"), 119.654655 / 2),
+    (TIMES[:2], "", 59.827328),
+    ((None, None), _time_series(), 60.0),                  # no times: the experiment's
+    (TIMES[:1], _time_series(), 60.0),                     # one timepoint: nothing measured
+    ((None, None), _time_series(activated="false"), None),  # no time series
+    ((None, None), _time_series(value="0"), None),
+    (TIMES, INCREMENT + _time_series(), 59.8273273),       # stitched: ZEN's Increment
 ])
-def test_a_tile_scan_takes_its_time_step_from_the_time_series_setup(tmp_path, metadata, step):
-    """Issue #40, point 10: ZEN's tile scans record the time step only as the interval
-    of the experiment's ``TimeSeriesSetup`` (60 s, shown as 1 min); the same data
-    stitched in ZEN records the measured ``Increment``, which is kept.  A setup that is
-    not activated is no time series."""
+def test_a_tile_scan_measures_its_time_step(tmp_path, times, metadata, step):
+    """Issue #40, point 10: ZEN's tile scans record no time step; it is measured, the
+    ``AcquisitionTime`` of the image's first subblock at its first and at its last
+    timepoint apart over the steps between them.  Without times, the interval the
+    experiment's ``TimeSeriesSetup`` set (60 s, shown as 1 min); a setup that is not
+    activated is no time series.  The same data stitched in ZEN records ``Increment``,
+    which is kept."""
     path = str(tmp_path / "timelapse.czi")
-    write_raw(path, _timepoints(), SCALING + metadata)
+    write_raw(path, _timepoints(times), SCALING + metadata)
     with _native(path) as f:
         sizes = f.images[0].metadata.pixel_sizes
         if step is None:
             assert "t" not in sizes
         else:
-            assert sizes["t"] == micro_reader.Quantity(step, "second")
+            assert sizes["t"].unit == "second"
+            assert sizes["t"].value == pytest.approx(step, rel=1e-12)
 
 
 def _scene_centre(x, y):
