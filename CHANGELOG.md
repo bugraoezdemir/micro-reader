@@ -46,6 +46,24 @@
 
 ### Faster
 
+- **A large CZI opens without reading every subblock header.** The check that each
+  directory entry points at its subblock (the repair of damaged files, MR28) read
+  every subblock's header before `open` returned, one after the other: 4 ms each on
+  NFS, 81 minutes for a 586 GB tile scan of 1.16 million subblocks. It opens in 15 s
+  now, its images listed.
+  - A file of more than 1024 full-resolution subblocks is checked at open on 64 of
+    them: the first and last by position, the others spread between them. A file
+    damaged there is recovered at open as before.
+  - Every subblock is checked when it is read, in the same read that finds its pixels:
+    the entry stored in its header must be the directory's. On the first that is not,
+    the file's directory is recovered as at open, and the read goes on where the
+    subblock really is, with the same `DamagedFileWarning`, said once, and
+    `File.damage` filled in.
+  - What a damaged file found only when read keeps: its resolution levels and a
+    mosaic's levels in the summary, which a file found damaged at open does not list.
+    A pyramid subblock that is not where its entry says is an error.
+  - Smaller files are checked whole at open, as before.
+
 - **A large Harmony export opens in a quarter of the time, at half the memory.** An
   export of 776 161 planes (a 594 MB `Index.xml`, every plane in one `Images` folder on
   NFS) opened in 91-97 s at 13.5 GB; it now opens in 21 s at 7.1 GB, with the same
