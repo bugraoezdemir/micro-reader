@@ -54,8 +54,8 @@
     `HeadScope` keeps the heads): the Leica and Harmony owner rules and the plate's
     check of its planes listed `Images` three times, 30-40 s each while it was written.
   - The check of a plate's planes reads the file types of a large folder on several
-    threads: an NFSv3 listing gives none, so each entry asks the server, 47 s for that
-    folder one after the other.
+    threads (as many as the reader reads with, at most 32): an NFSv3 listing gives none,
+    so each entry asks the server, 47 s for that folder one after the other.
   - The index's values are borrowed from the parsed XML instead of copied, a channel's
     `Maps` values are looked up instead of copied into each of its planes, and fields and
     planes are found through hash maps.
