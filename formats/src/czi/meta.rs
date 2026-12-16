@@ -5,17 +5,22 @@
 //! - Pixel sizes: `Metadata/Scaling/Items/Distance` X / Y / Z, in metres in the
 //!   file, given in its display unit (`DefaultUnitFormat`) when that names a length,
 //!   micrometres otherwise; the time step from `.../T/Positions/Interval/Increment`.
+//!   Without it each image measures its step (`Czi::metadata`: issue #40, point 10),
+//!   else it takes the interval of the experiment's activated `TimeSeriesSetup`.
 //! - Channels: `Information/Image/Dimensions/Channels/Channel` (Name, Color,
 //!   wavelengths), colours missing there from `DisplaySetting/Channels`.
-//! - Scenes: names, positions and the wells they lie in; the plate from the sample
-//!   holder's template.
+//! - Scenes: names, positions (`Positions/Position`, else `CenterPosition`, which a
+//!   scene stitched in ZEN keeps: issue #40, point 9) and the wells they lie in; the
+//!   plate from the sample holder's template.
 //! - Stage position of a subblock's field of view: its `StageXPosition` /
-//!   `StageYPosition` tags (micrometres).
+//!   `StageYPosition` tags (micrometres); its focus: `FocusPosition` (issue #40,
+//!   point 6); its time: `AcquisitionTime`.
 
 use roxmltree::{Document, Node};
 
 use super::structure::View;
 use crate::model::{Channel, Quantity};
+use crate::text::iso_micros;
 use crate::units::{color_hex, quantity, to, unit_name};
 
 /// The XML metadata segment's text, or None (no segment, not text).
@@ -156,6 +161,19 @@ impl Xml {
         })
     }
 
+    /// The interval of the experiment's activated `TimeSeriesSetup` (seconds): the one
+    /// set, not the one measured. Every ZEN experiment has one; a file without a time
+    /// series has it `IsActivated="false"`, often with 0. `DefaultUnitFormat` is only
+    /// the unit ZEN shows it in (`min` for 60).
+    pub fn time_series_interval(&self) -> Option<Quantity> {
+        self.with(|root| {
+            find(root, "Metadata/Experiment")?.descendants()
+                .filter(|e| e.is_element() && e.tag_name().name() == "TimeSeriesSetup")
+                .filter(|e| e.attribute("IsActivated").map(|v| v.trim().eq_ignore_ascii_case("true")).unwrap_or(false))
+                .find_map(|e| quantity(findtext(e, "Interval/TimeSpan/Value"), Some("second"), true, None))
+        })
+    }
+
     /// The scene's stage position in the XML (micrometres): `Positions/Position`.
     pub fn scene_position(&self, scene: i64) -> Vec<(char, Quantity)> {
         self.with(|root| {
@@ -169,6 +187,13 @@ impl Xml {
                             }
                         }
                         return out;
+                    }
+                    let text = findtext(e, "CenterPosition").unwrap_or("");
+                    let parts: Vec<&str> = text.split(',').collect();
+                    if parts.len() == 2 {
+                        return ['x', 'y'].into_iter().zip(parts)
+                            .filter_map(|(a, v)| quantity(Some(v.trim()), Some("micrometer"), false, None).map(|q| (a, q)))
+                            .collect();
                     }
                 }
             }
@@ -291,6 +316,19 @@ pub fn subblock_tags(v: &View, position: i64) -> Vec<(String, String)> {
     tags.children().filter(|c| c.is_element())
         .map(|c| (c.tag_name().name().to_string(), c.text().unwrap_or("").trim().to_string()))
         .collect()
+}
+
+/// The time (microseconds since 1970) a subblock's tags record it was taken at:
+/// `AcquisitionTime`, the last of a repeated tag.
+pub fn time_from_tags(tags: &[(String, String)]) -> Option<i64> {
+    tags.iter().rev().find(|(k, _)| k == "AcquisitionTime").and_then(|(_, v)| iso_micros(v))
+}
+
+/// The focus (micrometres) a subblock's tags record: `FocusPosition`, the last of a
+/// repeated tag.
+pub fn focus_from_tags(tags: &[(String, String)]) -> Option<Quantity> {
+    let text = tags.iter().rev().find(|(k, _)| k == "FocusPosition").map(|(_, v)| v.as_str());
+    quantity(text, Some("micrometer"), false, None)
 }
 
 /// The stage position (micrometres) a subblock's tags record for its field's centre.

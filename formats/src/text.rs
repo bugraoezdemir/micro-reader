@@ -1,6 +1,7 @@
 //! Text and file-name helpers the formats share: Python's repr of a string (messages
-//! quote paths and values as the Python reader does) and `_parts.find` (a file a format
-//! names, found apart from letter case).
+//! quote paths and values as the Python reader does), `_parts.find` (a file a format
+//! names, found apart from letter case) and `datetime.fromisoformat` (the time stamps
+//! CV7000 and CZI measure their time steps from).
 
 use std::path::{Path, PathBuf};
 
@@ -361,4 +362,67 @@ pub fn json_without_non_finite(text: &str) -> std::borrow::Cow<'_, str> {
     }
     out.push_str(&text[start..]);
     std::borrow::Cow::Owned(out)
+}
+
+/// Python's `datetime.fromisoformat` as microseconds since 1970 (UTC when the time names
+/// its offset), or None.
+pub fn iso_micros(v: &str) -> Option<i64> {
+    let v = v.trim();
+    let (date, rest) = if v.len() > 10 && matches!(v.as_bytes()[10], b'T' | b' ') { (&v[..10], &v[11..]) } else { (v, "") };
+    let d: Vec<&str> = date.split('-').collect();
+    if d.len() != 3 || d[0].len() != 4 || d[1].len() != 2 || d[2].len() != 2 {
+        return None;
+    }
+    let (y, mo, day): (i64, i64, i64) = (d[0].parse().ok()?, d[1].parse().ok()?, d[2].parse().ok()?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // the time and its offset
+    let (time, offset) = match rest.find(['+', '-', 'Z']) {
+        Some(k) => (&rest[..k], &rest[k..]),
+        None => (rest, ""),
+    };
+    let mut secs = 0i64;
+    let mut micros = 0i64;
+    if !time.is_empty() {
+        let (hms, frac) = match time.split_once(['.', ',']) {
+            Some((a, b)) => (a, b),
+            None => (time, ""),
+        };
+        let t: Vec<&str> = hms.split(':').collect();
+        let h: i64 = t.first()?.parse().ok()?;
+        let mi: i64 = t.get(1).map_or(Some(0), |s| s.parse().ok())?;
+        let s: i64 = t.get(2).map_or(Some(0), |s| s.parse().ok())?;
+        if h > 23 || mi > 59 || s > 59 || t.len() > 3 {
+            return None;
+        }
+        secs = h * 3600 + mi * 60 + s;
+        if !frac.is_empty() {
+            if !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let six: String = frac.chars().chain(std::iter::repeat('0')).take(6).collect();
+            micros = six.parse().ok()?;
+        }
+    }
+    let off = match offset {
+        "" => 0,
+        "Z" => 0,
+        o => {
+            let sign = if o.starts_with('-') { -1 } else { 1 };
+            let body = o[1..].replace(':', "");
+            if body.len() < 4 {
+                return None;
+            }
+            sign * (body[..2].parse::<i64>().ok()? * 3600 + body[2..4].parse::<i64>().ok()? * 60)
+        }
+    };
+    // days since 1970-01-01 (proleptic Gregorian)
+    let (yy, mm) = if mo <= 2 { (y - 1, mo + 9) } else { (y, mo - 3) };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * mm + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(((days * 86400 + secs - off) * 1_000_000) + micros)
 }
