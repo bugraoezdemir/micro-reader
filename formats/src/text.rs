@@ -84,19 +84,79 @@ impl Found {
     }
 }
 
+/// A folder's entries: each name (lossy) and its `DirEntry`, whose file type costs nothing
+/// more where the listing gives it.
+pub type Listing = Vec<(String, std::fs::DirEntry)>;
+
+thread_local! {
+    /// The folders listed within one `open` (`ListingScope`), by absolute path; None: the
+    /// folder could not be listed.
+    static LISTINGS: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, Option<std::sync::Arc<Listing>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Within one `open`: each folder is listed once, however many owner rules and existence
+/// checks ask about it. A Harmony export keeps every plane in one `Images` folder (half a
+/// million files), and its index was looked up there by the Leica and Harmony owner rules
+/// and its planes checked there again: three listings of 30-40 s each on NFS (2026-12).
+/// Nested scopes share the outermost one, as `HeadScope` does.
+pub struct ListingScope {
+    outermost: bool,
+}
+
+impl ListingScope {
+    pub fn enter() -> Self {
+        let outermost = LISTINGS.with(|l| {
+            let mut l = l.borrow_mut();
+            let first = l.is_none();
+            if first {
+                *l = Some(Default::default());
+            }
+            first
+        });
+        Self { outermost }
+    }
+}
+
+impl Drop for ListingScope {
+    fn drop(&mut self) {
+        if self.outermost {
+            LISTINGS.with(|l| *l.borrow_mut() = None);
+        }
+    }
+}
+
+/// `folder`'s entries (`""`: the current folder), None when it cannot be listed: listed
+/// once within a `ListingScope`, else every time.
+pub fn listing(folder: &Path) -> Option<std::sync::Arc<Listing>> {
+    let dir = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+    let key = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if let Some(found) = LISTINGS.with(|l| l.borrow().as_ref().and_then(|m| m.get(&key).cloned())) {
+        return found;
+    }
+    let found = std::fs::read_dir(dir).ok().map(|rd| {
+        std::sync::Arc::new(rd.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e)).collect::<Listing>())
+    });
+    LISTINGS.with(|l| {
+        if let Some(m) = l.borrow_mut().as_mut() {
+            m.insert(key, found.clone());
+        }
+    });
+    found
+}
+
 /// `_parts.find`: `name` in `folder`, the exact name, else the one entry whose name
 /// differs only in letter case.
 pub fn find(folder: &Path, name: &str) -> Found {
-    let Ok(rd) = std::fs::read_dir(if folder.as_os_str().is_empty() { Path::new(".") } else { folder }) else {
+    let Some(entries) = listing(folder) else {
         let exact = folder.join(name);
         return if exact.exists() { Found::File(exact) } else { Found::None };
     };
-    let entries: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    if entries.iter().any(|e| e == name) {
+    if entries.iter().any(|(e, _)| e == name) {
         return Found::File(folder.join(name));
     }
     let lower = name.to_lowercase();
-    let mut matches: Vec<String> = entries.into_iter().filter(|e| e.to_lowercase() == lower).collect();
+    let mut matches: Vec<String> = entries.iter().filter(|(e, _)| e.to_lowercase() == lower).map(|(e, _)| e.clone()).collect();
     match matches.len() {
         0 => Found::None,
         1 => Found::File(folder.join(&matches[0])),
