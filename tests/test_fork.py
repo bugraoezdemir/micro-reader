@@ -95,16 +95,18 @@ def test_a_forked_child_opens_a_file_of_its_own(path, data, four_threads):
         assert _in_child(read) == ("ok", int(data[HALF:].astype(np.int64).sum()))
 
 
-def test_a_forked_child_reads_through_handles_of_its_own(tmp_path):
+@pytest.mark.parametrize("positioned", [False, True], ids=["per-thread", "positioned"])
+def test_a_forked_child_reads_through_handles_of_its_own(tmp_path, positioned):
     """The Python route's per-thread handles (``_io.ThreadHandles``) read with a seek and
     a read. A forked child had its parent's handle, and the two processes share its file
     position: while both read, each moved the other's, and a read got another place's
-    bytes or ended early (CorruptFileError). The child opens its own."""
+    bytes or ended early (CorruptFileError). The child opens its own. Positioned handles
+    (the HDF5 reader's) share no position, and the child opens its own descriptor too."""
     from micro_reader._io import ThreadHandles
 
     path = tmp_path / "blocks.bin"
     path.write_bytes(b"".join(bytes([k]) * 4096 for k in range(256)))    # block k: byte k
-    handles = ThreadHandles(str(path))
+    handles = ThreadHandles(str(path), positioned=positioned)
     handles.read(0, 16)                                                  # the parent's handle
 
     def reads(seed, rounds=200000):

@@ -92,6 +92,14 @@
   stays), so between reads only the engine's files are open, at most the limit; and it
   parses at most that many at once. `File._open_members()` counts both. On that
   experiment at a limit of 4: no file open after `open`, 4 at most while reading.
+  - The Python route (`MICRO_READER_FILE=python`) keeps the same number: it kept 64
+    whatever `set_open_hdf5_files` said. Its HDF5 reader also opened each file once per
+    thread that read it. It now reads at an offset (`os.pread`) through one handle every
+    thread shares, as the read engine does. Windows has no such reads, so there each
+    reading thread keeps its own handle, as in the read engine. On an experiment of 12
+    uncompressed files read on 8 threads at a limit of 4: 4 handles between reads, and at
+    most one per file a read uses while it runs (12 and 32 before).
+  - `micro_reader_core.open_hdf5_files()` gives the setting.
 - **A forked child reads** (issue #40, point 4). A child of `multiprocessing`'s "fork"
   (Linux's default before Python 3.14) hung on its first read once the parent had read on
   its decoding threads: it had the parent's thread pools, but not their threads. The read
@@ -103,6 +111,9 @@
   parent's handle, whose file position the two processes share: when both read, each
   moved the other's position, and a read got another place's bytes or ended early
   (`CorruptFileError`). A child now opens its own handles.
+  - Fork while no read is running in the parent. A child forked during a read gets that
+    read's locks and memory reservation, but not the thread that would release them, so
+    its own reads can wait forever (the usage examples say so).
 
 ### Faster
 

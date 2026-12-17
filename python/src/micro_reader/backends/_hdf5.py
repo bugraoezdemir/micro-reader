@@ -739,7 +739,9 @@ class ChunkReader:
     def __init__(self, path: str, lock: Optional[threading.Lock] = None):
         self.path = path
         self.lock = lock or threading.Lock()
-        self.handles = Handles()
+        # one OS handle per file for every thread (not on Windows): a Luxendo experiment
+        # keeps open_hdf5_files() files, not that many times the decode threads
+        self.handles = Handles(positioned=True)
         #: decoded chunks kept for reuse (``cache.max_bytes`` to resize)
         self.cache = DecodeCache(DECODE_CACHE_BYTES)
         self._layouts: dict = {}
@@ -1019,7 +1021,7 @@ class ChunkReader:
         then a strided copy of the part (the chunk's strides) into *out*."""
         _tag, offset, nbytes, strides, out = spec
         span = np.empty(nbytes, np.uint8)
-        self._readinto(self.handles.get(layout.path).get(), offset, span, layout.path)
+        self.handles.get(layout.path).readinto(offset, span)
         stored = layout.view if layout.view is not None else layout.dtype
         values = np.lib.stride_tricks.as_strided(span.view(stored), out.shape, strides,
                                                  writeable=False)
@@ -1033,9 +1035,9 @@ class ChunkReader:
         _tag, offset, step, count, n, stride, run, out = spec
         span = (n - 1) * stride + run
         buf = np.empty((count, span), np.uint8)
-        fh = self.handles.get(layout.path).get()
+        handles = self.handles.get(layout.path)
         for i in range(count):
-            self._readinto(fh, offset + i * step, buf[i], layout.path)
+            handles.readinto(offset + i * step, buf[i])
         stored = layout.view if layout.view is not None else layout.dtype
         rows = np.lib.stride_tricks.as_strided(buf, (count, n, run), (span, stride, 1),
                                                writeable=False)
@@ -1046,7 +1048,7 @@ class ChunkReader:
         """One job of ``_plan_contiguous``: *n* rows of *run* bytes, *stride*
         bytes apart, into the contiguous array *out*.  -> pixels read."""
         offset, n, stride, run, out = spec
-        fh = self.handles.get(layout.path).get()
+        handles = self.handles.get(layout.path)
         stored = layout.view if layout.view is not None else layout.dtype
         item = layout.dtype.itemsize
         if not out.flags.c_contiguous:                  # a part of a chunk: via a buffer
@@ -1055,35 +1057,22 @@ class ChunkReader:
             out[...] = buffer
             return read
         if n == 1 or stride == run:                     # back to back: straight into out
-            self._readinto(fh, offset, out, layout.path)
+            handles.readinto(offset, out)
             if not stored.isnative:
                 out.byteswap(inplace=True)
             return out.size
         if stride - run <= self.CONTIGUOUS_GAP:         # one span, one strided copy
             span = np.empty((n - 1) * stride + run, np.uint8)
-            self._readinto(fh, offset, span, layout.path)
+            handles.readinto(offset, span)
             rows = np.lib.stride_tricks.as_strided(span, (n, run), (stride, 1))
             out.reshape(n, -1)[...] = rows.view(stored)
             return span.size // item
         flat = out.reshape(n, -1)
         for i in range(n):                              # far apart: a read per row
-            self._readinto(fh, offset + i * stride, flat[i], layout.path)
+            handles.readinto(offset + i * stride, flat[i])
         if not stored.isnative:
             out.byteswap(inplace=True)
         return n * run // item
-
-    @staticmethod
-    def _readinto(fh, offset: int, out: np.ndarray, path: str) -> None:
-        """Fill the contiguous array *out* from the file at *offset*."""
-        buf = memoryview(out).cast("B")
-        fh.seek(offset)
-        done = 0
-        while done < len(buf):
-            n = fh.readinto(buf[done:])
-            if not n:
-                raise CorruptFileError(f"{path!r}: data at byte {offset} ends early "
-                                       "(truncated file?)")
-            done += n
 
     #: contiguous reads are batched into tasks of about this many bytes: the
     #: hand-off to the pool costs more than a small read (measured: a region

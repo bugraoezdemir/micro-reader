@@ -131,15 +131,16 @@ def resolve(dirname: str, ref: str, where: str) -> str:
 
 class Handles:
     """``ThreadHandles`` per file of a composite, opened on first use and
-    closed together."""
+    closed together (*positioned*: see ``ThreadHandles``)."""
 
-    def __init__(self):
+    def __init__(self, positioned: bool = False):
         self._by_path: dict = {}
+        self._positioned = positioned
 
     def get(self, path: str) -> ThreadHandles:
         handles = self._by_path.get(path)
         if handles is None:
-            handles = self._by_path.setdefault(path, ThreadHandles(path))
+            handles = self._by_path.setdefault(path, ThreadHandles(path, self._positioned))
         return handles
 
     def discard(self, path: str) -> None:
