@@ -107,6 +107,16 @@
   image's metadata in 0.05 s instead of 38 s; a CZI of 500 scenes in 0.02 s instead of
   8.3 s; 151 CZIs, 13,701 images: 0.8 s instead of 85 s. The metadata is unchanged
   (compared image by image on all 151).
+- **Reads of a set of many files run in parallel** (a plate of one file per field, as
+  Columbus, InCell or MetaXpress write them). Each read that opened a file copied the
+  list of all the set's files and opened the file inside the set's lock, and each file
+  closed (the set keeps only a few open) made the decode cache look through every
+  segment it held, inside the cache's lock. Reads of different files waited for one
+  another at about 1 ms each. Now a read looks up only its file and opens it outside
+  the lock, and the cache forgets a file's segments only. On the Columbus plate of
+  10,640 files, one channel of a field on 16 threads: 0.19 ms instead of 1.0-1.6 ms
+  per field, close to opening, reading and decoding the file alone (0.13-0.16 ms).
+  micro-glancer shows the whole plate sharp in 15-18 s instead of 24-31 s.
 - **A large Harmony export opens in a quarter of the time, at half the memory.** An
   export of 776 161 planes (a 594 MB `Index.xml`, every plane in one `Images` folder on
   NFS) opened in 91-97 s at 13.5 GB; it now opens in 21 s at 7.1 GB, with the same

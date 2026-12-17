@@ -161,6 +161,12 @@ impl PlaneSet {
         self.files.lock().unwrap().list.clone()
     }
 
+    /// The path of file `k` of the plans (see [`PlaneSet::files`]), without copying the others: a
+    /// read opens its files one by one, and a plate lists ten thousand.
+    pub fn file_path(&self, k: usize) -> Option<PathBuf> {
+        self.files.lock().unwrap().list.get(k).cloned()
+    }
+
     /// Add an image: `planes` ((t, c, z), member path, IFD or None), each plane `rows` x
     /// `cols` of `dtype` with `samples` samples. Returns its number.
     #[allow(clippy::type_complexity)]
