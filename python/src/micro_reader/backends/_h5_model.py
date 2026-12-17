@@ -211,7 +211,7 @@ class ModelFile(File):
 
     def _engine_files(self, eng, paths, used) -> np.ndarray:
         """The engine's numbers of the files *used* by a read (numbers into *paths*): they
-        stay open until ``_leave``; between reads at most ``luxendo.OPEN_FILES`` are kept
+        stay open until ``_leave``; between reads at most ``luxendo.open_files()`` are kept
         open (a Luxendo experiment has thousands), the least recently used closed first."""
         numbers = np.zeros(len(paths), np.int64)
         with self._files._lock:
@@ -232,8 +232,9 @@ class ModelFile(File):
         with self._files._lock:
             for p in used_paths:
                 self._handles[p].users -= 1
+            limit = luxendo.open_files()
             for p in list(self._files._open):
-                if len(self._files._open) <= luxendo.OPEN_FILES:
+                if len(self._files._open) <= limit:
                     break
                 member = self._files._open[p]
                 if member.users == 0:

@@ -461,6 +461,13 @@ fn set_open_members(n: Option<usize>) {
     micro_reader::settings::set_open_members(n)
 }
 
+/// The HDF5 files kept open between reads ([`set_open_hdf5_files`]); micro-reader's Python
+/// route keeps the same number.
+#[pyfunction]
+fn open_hdf5_files() -> usize {
+    micro_reader::settings::open_hdf5_files()
+}
+
 /// Set the HDF5 files kept open between reads (None: the default, 64).
 #[pyfunction]
 #[pyo3(signature = (n=None))]
@@ -523,7 +530,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
               wrap_pyfunction!(parse_size, m)?, wrap_pyfunction!(set_memory_tuning, m)?,
               wrap_pyfunction!(reset_memory_tuning, m)?, wrap_pyfunction!(set_read_gap, m)?,
               wrap_pyfunction!(peak_reserved, m)?, wrap_pyfunction!(trace_heads, m)?,
-              wrap_pyfunction!(set_open_members, m)?, wrap_pyfunction!(set_open_hdf5_files, m)?] {
+              wrap_pyfunction!(set_open_members, m)?, wrap_pyfunction!(set_open_hdf5_files, m)?,
+              wrap_pyfunction!(open_hdf5_files, m)?] {
         m.add_function(f)?;
     }
     // the format readers, in the order the crate tries them (micro-reader's registry names)
