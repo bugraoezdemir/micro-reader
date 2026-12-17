@@ -6,7 +6,6 @@
 //! limit of engine files stay open (`Members.release_files`).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use micro_reader_formats::tiff::fileset::PlaneSet;
@@ -95,27 +94,50 @@ impl Planes {
     }
 
     /// The engine's numbers of the set's `files`, opened if not yet, held for a read.
+    ///
+    /// A file not open yet is opened outside the set's lock, so reads of other files go
+    /// on meanwhile (a plate of ten thousand files opens one for nearly every read); a
+    /// read that finds it opened by another meanwhile holds that one and closes its own.
     fn hold(&self, engine: &Engine, files: &[usize]) -> Result<HashMap<usize, u64>> {
-        let mut guard = self.files.lock().unwrap();
-        let (open, clock) = &mut *guard;
-        let mut names: Option<Vec<PathBuf>> = None;
         let mut out = HashMap::new();
-        for &k in files {
-            *clock += 1;
-            if let Some(h) = open.get_mut(&k) {
-                h.1 += 1;
-                h.2 = *clock;
-                out.insert(k, h.0);
-                continue;
+        let mut missing = Vec::new();
+        {
+            let mut guard = self.files.lock().unwrap();
+            let (open, clock) = &mut *guard;
+            for &k in files {
+                *clock += 1;
+                match open.get_mut(&k) {
+                    Some(h) => {
+                        h.1 += 1;
+                        h.2 = *clock;
+                        out.insert(k, h.0);
+                    }
+                    None => missing.push(k),
+                }
             }
-            let names = names.get_or_insert_with(|| self.set.files());
-            let path = names.get(k).ok_or_else(|| Error::new(ErrorKind::Malformed,
+        }
+        for k in missing {
+            let path = self.set.file_path(k).ok_or_else(|| Error::new(ErrorKind::Malformed,
                 format!("a plane set's read plan names file {k}, which the set does not list")))?;
             let text = path.to_str().ok_or_else(|| Error::new(ErrorKind::Io,
                 format!("{}: the read engine needs a path in Unicode", path.display())))?;
             let id = engine.files.open(text).map_err(|e| Error::new(ErrorKind::Io, format!("{text}: {e}")))?;
-            open.insert(k, (id, 1, *clock));
-            out.insert(k, id);
+            let mut guard = self.files.lock().unwrap();
+            let (open, clock) = &mut *guard;
+            *clock += 1;
+            match open.get_mut(&k) {
+                Some(h) => {
+                    h.1 += 1;
+                    h.2 = *clock;
+                    out.insert(k, h.0);
+                    drop(guard);
+                    engine.files.close(id);
+                }
+                None => {
+                    open.insert(k, (id, 1, *clock));
+                    out.insert(k, id);
+                }
+            }
         }
         Ok(out)
     }
@@ -135,11 +157,14 @@ impl Planes {
         }
         let mut idle: Vec<(u64, usize)> = open.iter().filter(|(_, h)| h.1 == 0).map(|(k, h)| (h.2, *k)).collect();
         idle.sort_unstable();
-        for (_, k) in idle.into_iter().take(open.len() - self.keep) {
-            if let Some((id, _, _)) = open.remove(&k) {
-                engine.cache.lock().unwrap().forget(id);
-                engine.files.close(id);
-            }
+        let excess = open.len() - self.keep;
+        let closing: Vec<u64> = idle.into_iter().take(excess).filter_map(|(_, k)| open.remove(&k)).map(|h| h.0)
+            .collect();
+        // closed outside the set's lock
+        drop(guard);
+        for id in closing {
+            engine.cache.lock().unwrap().forget(id);
+            engine.files.close(id);
         }
     }
 
