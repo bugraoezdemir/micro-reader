@@ -585,6 +585,8 @@ impl Image {
             py.detach(|| file.view_level_metadata(k, level, view)
                 .and_then(|md| micro_reader::json::view_metadata(file, k, view, &md)))
         };
+        // reading a CZI subblock's tags checks it as a read does, and may find damage
+        say_late(py, file)?;
         found.map_err(fail)
     }
 }

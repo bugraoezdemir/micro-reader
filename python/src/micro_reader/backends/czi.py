@@ -485,6 +485,24 @@ class _CziImage(Image):
             s.data_offset = position + 32 + 16 + max(240, 32 + 20 * ndims) + metadata_size
         return s.data_offset
 
+    def _tags(self, s: Subblock) -> dict:
+        """The ``Tags`` of *s* (stage position, focus, acquisition time), checked as
+        ``_data_offset`` checks a read: the segment must hold *s*'s own entry, else the
+        directory is recovered (once) and the tags read where *s* really is. {} when it
+        has none or cannot be found."""
+        from ._czi_metadata import subblock_tags
+        if s.position < 0:
+            return {}
+        position, head = self._segment_head(s)
+        if head is None:
+            self._czi._recover_late(s)
+            if s.position < 0:
+                return {}
+            position, head = self._segment_head(s)
+            if head is None:
+                return {}
+        return subblock_tags(self._czi._handles.get(), position, head)
+
     def _segment_head(self, s: Subblock):
         """(*s*'s position, the start of the subblock segment there), or (position,
         None) when no subblock starts there or it holds another entry."""
