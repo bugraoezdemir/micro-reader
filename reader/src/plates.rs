@@ -100,6 +100,9 @@ pub struct PlateFile {
     members: Vec<PathBuf>,
     /// files of the plate that are not read (`_side_files`: CellVoyager corrections)
     sides: Vec<PathBuf>,
+    /// per image, where each timepoint lies when that moves (`FormatFile::plane_positions`;
+    /// empty: no image's does)
+    positions: Vec<Option<crate::PlanePositions>>,
 }
 
 /// Axis-keyed quantities with string keys (the plate models') as the metadata's.
@@ -148,13 +151,21 @@ impl PlateFile {
             images.push(made(&set, &plate, f, &mut members, &mut seen)?);
         }
         Ok(Self { format, plates: Vec::new(), systems: Systems::None, mask: None, images,
-                  planes: Planes::new(set, crate::settings::open_members()), warnings, members, sides: Vec::new() })
+                  planes: Planes::new(set, crate::settings::open_members()), warnings, members, sides: Vec::new(),
+                  positions: Vec::new() })
     }
 
     /// The same file with files of the plate that are not read (CellVoyager correction
     /// images): `FormatFile::side_files`.
     pub(crate) fn with_sides(mut self, sides: Vec<PathBuf>) -> Self {
         self.sides = sides;
+        self
+    }
+
+    /// The same file with each image's positions per timepoint (None: its position holds
+    /// for every plane).
+    pub(crate) fn with_plane_positions(mut self, positions: Vec<Option<crate::PlanePositions>>) -> Self {
+        self.positions = positions;
         self
     }
 
@@ -232,6 +243,14 @@ impl FormatFile for PlateFile {
 
     fn metadata(&self, image: usize) -> Result<Metadata> {
         Ok(self.metadata_of(&self.images[image]))
+    }
+
+    /// Where each timepoint lies, for a plate whose fields move (Harmony's autofocus), in
+    /// the image's coordinate system.
+    fn plane_positions(&self, image: usize) -> Result<Option<crate::PlanePositions>> {
+        let Some(Some(p)) = self.positions.get(image) else { return Ok(None) };
+        let system = self.metadata_of(&self.images[image]).coordinate_system;
+        Ok(system.map(|s| crate::PlanePositions { coordinate_system: Some(s), ..p.clone() }))
     }
 
     fn coordinate_systems(&self) -> Vec<crate::CoordinateSystem> {
@@ -355,7 +374,10 @@ pub(crate) fn harmony(path: &Path, columbus: bool) -> Result<PlateFile> {
     // pages: the first page's size is checked against the index's (`page_info`)
     let f = PlateFile::new(intern(&m.format), m.pages, &m.first, (!m.pages).then_some((ny, nx)), fields,
                            m.warnings.iter().map(|(k, t)| crate::Warning::of_kind(k, t.clone())).collect())?
-        .with_plates(vec![layout(&m.plate_name, m.rows, m.columns, &m.wells)], Systems::Wells);
+        .with_plates(vec![layout(&m.plate_name, m.rows, m.columns, &m.wells)], Systems::Wells)
+        .with_plane_positions(m.fields.iter().map(|f| crate::PlanePositions::per_timepoint(
+            &by_axis(&f.meta.position),
+            &f.meta.timepoints.iter().map(|p| by_axis(p)).collect::<Vec<_>>())).collect());
     if let Some(im) = f.images.first().filter(|im| (im.shape[3], im.shape[4]) != (ny as usize, nx as usize)) {
         return Err(Error::new(ErrorKind::Malformed, format!(
             "{} page {}: {} x {}, the index {} says {ny} x {nx}", repr(&m.first.path.display().to_string()),
@@ -409,7 +431,8 @@ pub(crate) fn cv7000(path: &Path) -> Result<PlateFile> {
     // the instrument's correction files (`_Cv7000File._side_files`: SC_ shading, DC_ dark
     // current, OTF_ optical transfer): parts of the plate, images on their own when opened
     let folder = std::path::absolute(path).ok().and_then(|a| a.parent().map(Path::to_path_buf)).unwrap_or_default();
-    let sides = std::fs::read_dir(&folder).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned())
+    // (the listing the check of the plate's planes made: `text::listing`)
+    let sides = micro_reader_formats::text::listing(&folder).map(|d| d.iter().map(|(n, _)| n)
         .filter(|n| ["SC_", "DC_", "OTF_"].iter().any(|p| n.to_uppercase().starts_with(p)))
         .map(|n| folder.join(n)).collect()).unwrap_or_default();
     Ok(PlateFile::new("cv7000", false, &m.first, hint, fields, m.warnings.iter().map(|(k, t)| crate::Warning::of_kind(k, t.clone())).collect())?

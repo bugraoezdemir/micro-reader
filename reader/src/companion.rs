@@ -299,11 +299,24 @@ impl FormatFile for CompanionFile {
         // the stage, the one system declared
         let coordinate_system = m.system.map(|_| 0);
         Ok(Metadata { pixel_sizes: m.pixel_sizes, channels: m.channels, position: m.position,
-                      index_values: m.index_values, coordinate_system,
+                      index_values: m.index_values, coordinate_system, stage_position: m.stage_position,
                       // the planes' time stamps against the declared step, a companion's
                       // metadata taken from elsewhere: as Python warns them on reading it
                       warnings: said.into_iter().map(|(k, text)| crate::Warning::of_kind(k, text)).collect(),
                       ..Default::default() })
+    }
+
+    /// Each timepoint's position, from its first OME Plane (issue #40, point 6); the
+    /// companion's own, without the members' (they fill sizes, never positions).
+    fn plane_positions(&self, image: usize) -> Result<Option<crate::PlanePositions>> {
+        let im = &self.file.images[image];
+        let n_channels = self.member_of.is_some().then_some(im.shape[1] as usize);
+        let (m, _) = self.companion.metadata(im.series, im.start, n_channels, None)?;
+        let mut timepoints = m.timepoints;
+        timepoints.resize(im.shape[0] as usize, Vec::new());
+        let Some(mut p) = crate::PlanePositions::per_timepoint(&m.position, &timepoints) else { return Ok(None) };
+        p.coordinate_system = m.system.map(|_| 0);
+        Ok(Some(p))
     }
 
     fn read(&self, cx: &ReadContext<'_>, image: usize, _level: usize, region: &[(usize, usize)],

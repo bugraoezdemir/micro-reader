@@ -107,7 +107,12 @@ impl FormatFile for CziFile {
 
     /// `_RustCziFile.damage`: the damage report, empty for a sound file.
     fn file_facts(&self) -> crate::FileFacts {
-        crate::FileFacts { damage: Some(self.czi.damage.clone()), ..Default::default() }
+        crate::FileFacts { damage: Some(self.czi.damage()), ..Default::default() }
+    }
+
+    /// Damage a read found (the file was only checked on a sample at open), once.
+    fn late_warnings(&self) -> Vec<crate::Warning> {
+        self.czi.take_late_warning().map(|t| crate::Warning::new(crate::Category::DamagedFile, t)).into_iter().collect()
     }
 
     fn images(&self) -> Vec<ImageInfo> {
@@ -245,6 +250,15 @@ impl FormatFile for CziFile {
         md.channels = st.order.iter().map(|&(k, j)| parts[k].channels.get(j).cloned().unwrap_or_default())
             .collect();
         Ok(md)
+    }
+
+    /// Each timepoint's position (issue #40, point 6); a stack's, its first part's.
+    fn plane_positions(&self, image: usize) -> Result<Option<crate::PlanePositions>> {
+        let r = match &self.stacks[image] {
+            Some(st) => st.parts[0],
+            None => self.levels[image][0],
+        };
+        Ok(self.czi.plane_positions(r))
     }
 
     fn read(&self, cx: &ReadContext<'_>, image: usize, level: usize, region: &[(usize, usize)],

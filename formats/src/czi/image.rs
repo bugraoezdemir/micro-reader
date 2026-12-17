@@ -12,18 +12,20 @@
 //! - an image whose channels differ in pixel type: one part per pixel type;
 //! - the label and slide preview, CZIs embedded as attachments, as further series.
 //!
-//! Metadata is computed when asked for (`Czi::metadata`): it reads the first
-//! subblock's tags, which opening a file of many images must not.
+//! Metadata is computed when asked for (`Czi::metadata`): it reads the tags of the
+//! first subblock (and of the first at the last timepoint, for the time step), which
+//! opening a file of many images must not.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
-use super::meta::{position_from_tags, subblock_tags, Xml};
-use super::structure::{self, data_range, Damage, Entry, View};
+use super::meta::{focus_from_tags, position_from_tags, subblock_tags, time_from_tags, Xml};
+use super::structure::{self, Damage, Entry, View};
 use crate::error::{Error, ErrorKind, Result};
-use crate::model::{Channel, CodecSpec, DType, Level, Metadata, Placed, PlacedTile, PlanePlacement,
+use crate::model::{Channel, CodecSpec, DType, Level, Metadata, Placed, PlacedTile, PlanePlacement, PlanePositions,
                    Quantity, Resolved, Storage};
 use crate::units;
 
@@ -113,10 +115,21 @@ pub struct Readable {
     /// "tczyx" or "tczyxs"
     pub axes: &'static str,
     pub level: Level,
-    /// the box's corner in the file's pixel coordinates (x, y)
+    /// the box's corner in the file's pixel coordinates (x, y); with a box per plane,
+    /// the first plane's
     pub origin: (i64, i64),
+    /// per timepoint (index along t): the first subblock drawn of its first plane
+    /// (index into `Czi::sources`) and that plane's box corner (x, y); None where the
+    /// timepoint has no plane
+    pub timepoints: Vec<Option<(usize, (i64, i64))>>,
+    /// each plane in its own box (a plane of one subblock: a camera frame), not one
+    /// box around all planes (issue #40, point 6)
+    pub own_boxes: bool,
     /// the first subblock drawn of the first plane (metadata), index into `Czi::sources`
     pub first: Option<usize>,
+    /// (steps from the first plane's timepoint to the last, the first subblock drawn at
+    /// the last), the time step measured from them; None with one timepoint
+    pub last: Option<(usize, usize)>,
     /// a part: the file's channel numbers it holds
     pub channel_ids: Option<Vec<i32>>,
     pub view: usize,
@@ -173,7 +186,8 @@ pub struct Czi {
     pub sources: Vec<Source>,
     pub readables: Vec<Readable>,
     pub images: Vec<CziImage>,
-    pub damage: Option<Damage>,
+    /// the damage the check at open found (`damage()` adds what reads found)
+    damage_at_open: Option<Damage>,
     pub plate: Option<PlateModel>,
     /// separate tiles: series -> resolution levels its mosaic has (summary hint)
     pub mosaic_series: Vec<(i32, usize)>,
@@ -181,7 +195,40 @@ pub struct Czi {
     pub levels: Vec<&'static str>,
     pub warnings: Vec<String>,
     offsets: Vec<OnceLock<(u64, u64)>>,
+    /// per view: the recovery a read ran on finding a subblock that is not its entry's
+    /// (a large file is only checked on a sample at open: `structure::check`)
+    late: Vec<OnceLock<std::result::Result<Recovery, String>>>,
+    /// the warning for damage found by a read was given
+    late_told: AtomicBool,
     file: File,
+}
+
+/// What `recover` found when a read met a subblock that is not its entry's: the damage,
+/// and the real position of each full-resolution entry (by `order`; -1: not found).
+struct Recovery {
+    damage: Option<Damage>,
+    positions: HashMap<usize, i64>,
+}
+
+fn recover_view(view: &View, level0: &[Entry]) -> std::result::Result<Recovery, String> {
+    let mut entries = level0.to_vec();
+    let damage = structure::recover(view, &mut entries).map_err(|e| e.message)?;
+    Ok(Recovery { damage, positions: entries.iter().map(|e| (e.order, e.position)).collect() })
+}
+
+/// The warning for a damaged file (`n` full-resolution subblocks).
+fn damage_warning(path: &Path, d: &Damage, n: usize) -> String {
+    let lost = if d.unrecoverable > 0 {
+        format!("; {} subblocks could NOT be found (series {:?}) and cannot be read", d.unrecoverable, d.series_unreadable)
+    } else {
+        String::new()
+    };
+    format!(
+        "DAMAGED CZI FILE: {:?}. Its subblock directory does not match the data from byte {} on ({} of {} \
+         subblocks misplaced, series {:?}). micro-reader recovered the real position of {} of them (shift {:?} \
+         bytes), each verified against the subblock's own header{lost}. Other readers (pylibCZIrw, aicspylibczi, \
+         Bio-Formats) fail or return wrong pixels on this file: check the file or copy it again.",
+        path.display().to_string(), d.first_bad_offset, d.misplaced, n, d.series_affected, d.recovered, d.shifts)
 }
 
 struct Builder<'a> {
@@ -199,9 +246,13 @@ impl<'a> Builder<'a> {
     }
 
     /// `_CziImage(...)`: one readable over `subblocks`, in the box around them or `bx`
-    /// (x0, y0, x1, y1).
+    /// (x0, y0, x1, y1). With `own_boxes`, an image whose every plane is one subblock
+    /// reads each plane in its own box when they differ (a tile whose stage moved
+    /// between timepoints: issue #40, point 6), the planes as large as the largest.
+    #[allow(clippy::too_many_arguments)]
     fn readable(&mut self, info: &ViewInfo, subblocks: &[Entry], bx: Option<(i64, i64, i64, i64)>,
-                channels: Option<Vec<i32>>, zoom: Option<f64>, attachment: bool) -> Result<usize> {
+                channels: Option<Vec<i32>>, zoom: Option<f64>, attachment: bool, own_boxes: bool)
+        -> Result<usize> {
         let p = self.path.display();
         if subblocks.is_empty() {
             return Err(Error::new(ErrorKind::Malformed, format!("{p:?}: series without subblocks")));
@@ -218,16 +269,11 @@ impl<'a> Builder<'a> {
                 "{p:?}: CZI compression {unsupported:?}: codes 100-999 (camera RAW) and 1000+ (system RAW) are \
                  vendor-specific formats without a public description; other codes are unknown")));
         }
-        let (x0, y0, x1, y1) = bx.unwrap_or_else(|| (
-            subblocks.iter().map(|s| s.x as i64).min().unwrap(),
-            subblocks.iter().map(|s| s.y as i64).min().unwrap(),
-            subblocks.iter().map(|s| s.x as i64 + s.width as i64).max().unwrap(),
-            subblocks.iter().map(|s| s.y as i64 + s.height as i64).max().unwrap()));
         let start = |d: &str| *info.dim_starts.get(d).unwrap_or(&0);
         let mut sorted: Vec<&Entry> = subblocks.iter().collect();
         sorted.sort_by_key(|s| (s.series, s.mosaic, s.order));
-        let mut by_plane: BTreeMap<Vec<usize>, Vec<PlacedTile>> = BTreeMap::new();
-        let mut first_of: BTreeMap<Vec<usize>, usize> = BTreeMap::new();
+        // plane -> its subblocks in drawing order
+        let mut planes: BTreeMap<Vec<usize>, Vec<&Entry>> = BTreeMap::new();
         for s in sorted {
             let mut key = Vec::with_capacity(3);
             for d in AXIS_DIMS {
@@ -238,18 +284,53 @@ impl<'a> Builder<'a> {
                     _ => (v - start(d)) as usize,
                 });
             }
-            let src = self.source(s);
-            first_of.entry(key.clone()).or_insert(src as usize);
-            by_plane.entry(key).or_default().push(PlacedTile {
-                rect: [s.y as i64 - y0, s.y as i64 - y0 + s.height as i64, s.x as i64 - x0, s.x as i64 - x0 + s.width as i64],
-                rows: s.height as usize, cols: s.width as usize, source: src,
-            });
+            planes.entry(key).or_default().push(s);
         }
-        let first = first_of.values().next().copied();
+        let corner = |s: &Entry| (s.x as i64, s.y as i64);
+        let own = own_boxes && bx.is_none() && planes.values().all(|p| p.len() == 1)
+            && planes.values().any(|p| corner(p[0]) != corner(planes.values().next().unwrap()[0]));
+        let (x0, y0, x1, y1) = match bx {
+            Some(b) => b,
+            None if own => {
+                let (x, y) = corner(planes.values().next().unwrap()[0]);
+                (x, y, x + subblocks.iter().map(|s| s.width as i64).max().unwrap(),
+                 y + subblocks.iter().map(|s| s.height as i64).max().unwrap())
+            }
+            None => (subblocks.iter().map(|s| s.x as i64).min().unwrap(),
+                     subblocks.iter().map(|s| s.y as i64).min().unwrap(),
+                     subblocks.iter().map(|s| s.x as i64 + s.width as i64).max().unwrap(),
+                     subblocks.iter().map(|s| s.y as i64 + s.height as i64).max().unwrap()),
+        };
+        let mut by_plane: BTreeMap<Vec<usize>, Vec<PlacedTile>> = BTreeMap::new();
+        let mut first_of: BTreeMap<Vec<usize>, (usize, (i64, i64))> = BTreeMap::new();
+        for (key, tiles) in planes {
+            let (ox, oy) = if own { corner(tiles[0]) } else { (x0, y0) };
+            for s in tiles {
+                let src = self.source(s);
+                first_of.entry(key.clone()).or_insert((src as usize, (ox, oy)));
+                by_plane.entry(key.clone()).or_default().push(PlacedTile {
+                    rect: [s.y as i64 - oy, s.y as i64 - oy + s.height as i64, s.x as i64 - ox,
+                           s.x as i64 - ox + s.width as i64],
+                    rows: s.height as usize, cols: s.width as usize, source: src,
+                });
+            }
+        }
+        let first = first_of.values().next().map(|&(src, _)| src);
+        // planes in index order, the timepoint first
+        let t0 = first_of.keys().next().map_or(0, |k| k[0]);
+        let t1 = first_of.keys().map(|k| k[0]).max().unwrap_or(0);
+        let last = first_of.iter().find(|(k, _)| k[0] == t1).map(|(_, &(src, _))| (t1 - t0, src))
+            .filter(|&(steps, _)| steps > 0);
         let mut shape: Vec<usize> = AXIS_DIMS.iter().map(|d| match (&channels, *d) {
             (Some(ids), "C") => ids.len(),
             _ => *info.dim_sizes.get(*d).unwrap_or(&1) as usize,
         }).collect();
+        let mut timepoints = vec![None; shape[0]];
+        for (k, &found) in &first_of {
+            if let Some(slot) = timepoints.get_mut(k[0]) {
+                slot.get_or_insert(found);
+            }
+        }
         shape.push((y1 - y0) as usize);
         shape.push((x1 - x0) as usize);
         if samples > 1 {
@@ -260,7 +341,8 @@ impl<'a> Builder<'a> {
         self.readables.push(Readable {
             dtype, samples, axes: if samples > 1 { "tczyxs" } else { "tczyx" },
             level: Level { shape, storage: Storage::Placed(placed), codecs, extra: Vec::new() },
-            origin: (x0, y0), first, channel_ids: channels, view: self.view, zoom, attachment,
+            origin: (x0, y0), timepoints, own_boxes: own, first, last, channel_ids: channels, view: self.view,
+            zoom, attachment,
         });
         Ok(self.readables.len() - 1)
     }
@@ -351,27 +433,98 @@ impl Czi {
             }
         }
         let offsets = (0..b.sources.len()).map(|_| OnceLock::new()).collect();
-        Ok(Czi { path: path.to_path_buf(), views, sources: b.sources, readables: b.readables, images, damage, plate,
-                 mosaic_series, levels, warnings, offsets, file })
+        let late = (0..views.len()).map(|_| OnceLock::new()).collect();
+        Ok(Czi { path: path.to_path_buf(), views, sources: b.sources, readables: b.readables, images,
+                 damage_at_open: damage, plate, mosaic_series, levels, warnings, offsets, late,
+                 late_told: AtomicBool::new(false), file })
     }
 
-    /// The subblock's pixel data (offset in the file, size), read on first use.
+    /// The damage report of a damaged file, or None: found at open, or by a read (a
+    /// large file is checked on a sample at open, and each subblock when it is read).
+    pub fn damage(&self) -> Option<Damage> {
+        self.damage_at_open.clone().or_else(|| self.late_damage().map(|(_, d)| d.clone()))
+    }
+
+    fn late_damage(&self) -> Option<(usize, &Damage)> {
+        self.late.iter().enumerate()
+            .find_map(|(v, l)| l.get().and_then(|r| r.as_ref().ok()).and_then(|r| r.damage.as_ref()).map(|d| (v, d)))
+    }
+
+    /// The warning for damage a read found, the first time it is asked for.
+    pub fn take_late_warning(&self) -> Option<String> {
+        let (v, d) = self.late_damage()?;
+        if self.late_told.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        Some(damage_warning(&self.path, d, self.views[v].level0.len()))
+    }
+
+    /// The subblock's pixel data (offset in the file, size), read on first use. The
+    /// read checks that the subblock there is the entry's; when it is not, the view's
+    /// directory is recovered (once) and the subblock read where it really is.
     pub fn data(&self, source: usize) -> Result<(u64, u64)> {
         if let Some(r) = self.offsets[source].get() {
             return Ok(*r);
         }
         let s = &self.sources[source];
         let v = &self.views[s.view];
+        let path = self.path.display().to_string();
+        let lost = || Error::new(ErrorKind::Malformed, format!(
+            "{path:?} is damaged: the subblock for series {}, tile {}, plane {:?} could not be found",
+            s.entry.series, s.entry.mosaic, s.entry.plane));
         if s.entry.position < 0 {
-            return Err(Error::new(ErrorKind::Malformed, format!(
-                "{:?} is damaged: the subblock for series {}, tile {}, plane {:?} could not be found",
-                self.path.display().to_string(), s.entry.series, s.entry.mosaic, s.entry.plane)));
+            return Err(lost());
         }
-        let (offset, size) = data_range(&View { f: &self.file, base: v.base, len: v.len }, s.entry.position)
-            .map_err(|e| Error::new(e.kind, format!("{:?}: {}", self.path.display().to_string(), e.message)))?;
+        let view = View { f: &self.file, base: v.base, len: v.len };
+        let named = |e: Error| Error::new(e.kind, format!("{path:?}: {}", e.message));
+        let mut found = structure::checked_data_range(&view, s.entry.position, &s.entry.key).map_err(named)?;
+        if found.is_none() {
+            match self.recovered(source, &view).map_err(|m| Error::new(ErrorKind::Malformed, format!("{path:?}: {m}")))? {
+                Some(p) if p >= 0 => found = structure::checked_data_range(&view, p, &s.entry.key).map_err(named)?,
+                Some(_) => return Err(lost()),
+                None => {}
+            }
+        }
+        let (offset, size) = found.ok_or_else(|| Error::new(ErrorKind::Malformed, format!(
+            "{path:?} is damaged: no subblock for series {}, tile {}, plane {:?} at byte {}, where its directory \
+             says it is", s.entry.series, s.entry.mosaic, s.entry.plane, s.entry.position)))?;
         let r = (v.base + offset, size);
         let _ = self.offsets[source].set(r);
         Ok(r)
+    }
+
+    /// Where the subblock of `source` really is, by its view's recovery: run once, by the
+    /// first read that finds a segment holding another entry (a large file is only
+    /// checked on a sample at open). Some(-1) when it could not be found; None for an
+    /// entry recovery does not cover (pyramid levels).
+    fn recovered(&self, source: usize, view: &View) -> std::result::Result<Option<i64>, String> {
+        let s = &self.sources[source];
+        let v = &self.views[s.view];
+        if !v.level0.iter().any(|e| e.order == s.entry.order) {
+            return Ok(None);
+        }
+        let rec = self.late[s.view].get_or_init(|| recover_view(view, &v.level0)).as_ref().map_err(|m| m.clone())?;
+        Ok(rec.positions.get(&s.entry.order).copied())
+    }
+
+    /// The `Tags` of the subblock of `source` (stage position, focus, acquisition time),
+    /// checked as `data` checks a read: the segment must hold the source's entry, else
+    /// the subblock is read where recovery finds it. Empty when it has none or cannot be
+    /// found.
+    fn tags(&self, source: usize) -> Vec<(String, String)> {
+        let s = &self.sources[source];
+        let v = &self.views[s.view];
+        if s.entry.position < 0 {
+            return Vec::new();
+        }
+        let view = View { f: &self.file, base: v.base, len: v.len };
+        if let Some(tags) = subblock_tags(&view, s.entry.position, &s.entry.key) {
+            return tags;
+        }
+        match self.recovered(source, &view) {
+            Ok(Some(p)) if p >= 0 => subblock_tags(&view, p, &s.entry.key).unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
 
     /// How the engine reads a placed tile, or None when micro-reader's Python path
@@ -396,27 +549,26 @@ impl Czi {
         let rd = &self.readables[r];
         let info = &self.views[rd.view];
         let xml = info.xml.as_ref();
-        let sizes = xml.map(|x| x.pixel_sizes()).unwrap_or_default();
+        let mut sizes = xml.map(|x| x.pixel_sizes()).unwrap_or_default();
         let n_c = rd.level.shape[1];
         let mut position: Vec<(char, Quantity)> = Vec::new();
+        let mut measured = None;
         if let Some(first) = rd.first {
-            let s = &self.sources[first].entry;
-            let view = View { f: &self.file, base: info.base, len: info.len };
-            if s.position >= 0 {
-                let centre = position_from_tags(&subblock_tags(&view, s.position));
-                position = first_pixel_position(rd.origin, &centre, (s.x, s.y, s.width, s.height), &sizes);
-            }
-            if position.is_empty() {
-                // the scene's position, taken as the centre of the whole scene
-                let tiles: Vec<&Entry> = info.level0.iter().filter(|e| e.series == s.series).collect();
-                if !tiles.is_empty() {
-                    let x0 = tiles.iter().map(|e| e.x).min().unwrap();
-                    let y0 = tiles.iter().map(|e| e.y).min().unwrap();
-                    let x1 = tiles.iter().map(|e| e.x + e.width).max().unwrap();
-                    let y1 = tiles.iter().map(|e| e.y + e.height).max().unwrap();
-                    let centre = xml.map(|x| x.scene_position(s.series as i64)).unwrap_or_default();
-                    position = first_pixel_position(rd.origin, &centre, (x0, y0, x1 - x0, y1 - y0), &sizes);
+            let (found, tags) = self.plane_position(rd, first, rd.origin, &sizes, None);
+            position = found;
+            // the time step: the first subblock's at the first and at the last timepoint
+            // apart, over the steps between them
+            if let Some((steps, src)) = rd.last {
+                let end = time_from_tags(&self.tags(src));
+                if let (Some(a), Some(b)) = (time_from_tags(&tags), end) {
+                    measured = units::quantity_of((b - a) as f64 / 1e6 / steps as f64, Some("second"), true, None);
                 }
+            }
+        }
+        // no Increment: the step measured, else the one the experiment set
+        if !sizes.iter().any(|(a, _)| *a == 't') {
+            if let Some(q) = measured.or_else(|| xml.and_then(|x| x.time_series_interval())) {
+                sizes.push(('t', q));
             }
         }
         let channels: Vec<Channel> = match (&rd.channel_ids, xml) {
@@ -438,6 +590,76 @@ impl Czi {
         }
     }
 
+    /// The position of the first pixel of a plane of readable `rd` whose first subblock
+    /// drawn is `src`, in a box with corner `origin` (x, y), and that subblock's tags:
+    /// from its stage tags, else (`scene` None: not decided yet; Some(true)) the scene's
+    /// position as the centre of the whole scene; z its focus.
+    fn plane_position(&self, rd: &Readable, src: usize, origin: (i64, i64), sizes: &[(char, Quantity)],
+                      scene: Option<bool>) -> (Vec<(char, Quantity)>, Tags) {
+        let info = &self.views[rd.view];
+        let s = &self.sources[src].entry;
+        let mut position = Vec::new();
+        let mut tags = Vec::new();
+        if s.position >= 0 {
+            tags = self.tags(src);
+            if scene != Some(true) {
+                let centre = position_from_tags(&tags);
+                position = first_pixel_position(origin, &centre, (s.x, s.y, s.width, s.height), sizes);
+            }
+        }
+        if position.is_empty() && scene != Some(false) {
+            // the scene's position, taken as the centre of the whole scene
+            let tiles: Vec<&Entry> = info.level0.iter().filter(|e| e.series == s.series).collect();
+            if !tiles.is_empty() {
+                let x0 = tiles.iter().map(|e| e.x).min().unwrap();
+                let y0 = tiles.iter().map(|e| e.y).min().unwrap();
+                let x1 = tiles.iter().map(|e| e.x + e.width).max().unwrap();
+                let y1 = tiles.iter().map(|e| e.y + e.height).max().unwrap();
+                let centre = info.xml.as_ref().map(|x| x.scene_position(s.series as i64)).unwrap_or_default();
+                position = first_pixel_position(origin, &centre, (x0, y0, x1 - x0, y1 - y0), sizes);
+            }
+        }
+        // the focus of the plane: its first subblock may lie further down the stack (a
+        // plane missing in a stitched scene), its planes above taken off
+        let start = *info.dim_starts.get("Z").unwrap_or(&0);
+        let below = (*s.plane.get("Z").unwrap_or(&start) - start) as f64;
+        let focus = focus_from_tags(&tags).and_then(|f| {
+            if below == 0.0 {
+                return Some(f);
+            }
+            let (_, step) = sizes.iter().find(|(a, _)| *a == 'z')?;
+            let step = units::to(*step, f.unit)?.value;
+            Some(Quantity { value: f.value - below * step, unit: f.unit })
+        });
+        if let Some(z) = focus.filter(|_| !position.is_empty()) {
+            position.push(('z', z));
+        }
+        (position, tags)
+    }
+
+    /// Where each timepoint's first plane lies (issue #40, point 6): `metadata(r)`'s
+    /// position per timepoint, over (t, c, z) with c and z of size 1. None for an image
+    /// without a position, or whose timepoints all lie at it. Reads one subblock's tags
+    /// per timepoint.
+    pub fn plane_positions(&self, r: usize) -> Option<PlanePositions> {
+        let rd = &self.readables[r];
+        let md = self.metadata(r);
+        if md.position.is_empty() {
+            return None;
+        }
+        let sizes = self.views[rd.view].xml.as_ref().map(|x| x.pixel_sizes()).unwrap_or_default();
+        // as the first timepoint was placed: by its stage tags, or by the scene
+        let first = rd.first?;
+        let staged = !self.plane_position(rd, first, rd.origin, &sizes, Some(false)).0.is_empty();
+        let timepoints: Vec<Vec<(char, Quantity)>> = rd.timepoints.iter().map(|found| match *found {
+            None => Vec::new(),
+            Some((src, _)) if src == first => md.position.clone(),
+            Some((src, origin)) => self.plane_position(rd, src, origin, &sizes, Some(!staged)).0,
+        }).collect();
+        PlanePositions::per_timepoint(&md.position, &timepoints)
+            .map(|p| PlanePositions { coordinate_system: md.coordinate_system, ..p })
+    }
+
     /// `canvas(**key)`: every full-resolution subblock of the main file with these
     /// values of the key dimensions, on one canvas; a new readable id.
     pub fn canvas(&mut self, key: &[(String, i32)]) -> Result<usize> {
@@ -452,7 +674,7 @@ impl Czi {
         }
         let mut b = Builder { path: &self.path.clone(), base_name: String::new(), sources: std::mem::take(&mut self.sources),
                               readables: std::mem::take(&mut self.readables), view: 0 };
-        let r = b.readable(&self.views[0], &chosen, None, None, None, false);
+        let r = b.readable(&self.views[0], &chosen, None, None, None, false, false);
         self.sources = b.sources;
         self.readables = b.readables;
         self.offsets.resize_with(self.sources.len(), OnceLock::new);
@@ -479,6 +701,9 @@ fn first_pixel_position(origin: (i64, i64), centre: &[(char, Quantity)], field: 
     out
 }
 
+/// A subblock's tags: (tag, text), in order.
+type Tags = Vec<(String, String)>;
+
 struct OpenedView {
     images: Vec<CziImage>,
     damage: Option<Damage>,
@@ -497,18 +722,7 @@ fn open_view(file: &File, b: &mut Builder, views: &mut Vec<ViewInfo>, base: u64,
     let level0: Vec<Entry> = st.entries.iter().filter(|e| !any0 || e.level0).cloned().collect();
     let pyramid: Vec<Entry> = if any0 { st.entries.iter().filter(|e| !e.level0).cloned().collect() } else { Vec::new() };
     if let Some(d) = &st.damage {
-        let lost = if d.unrecoverable > 0 {
-            format!("; {} subblocks could NOT be found (series {:?}) and cannot be read", d.unrecoverable, d.series_unreadable)
-        } else {
-            String::new()
-        };
-        warnings.push(format!(
-            "DAMAGED CZI FILE: {:?}. Its subblock directory does not match the data from byte {} on ({} of {} \
-             subblocks misplaced, series {:?}). micro-reader recovered the real position of {} of them (shift {:?} \
-             bytes), each verified against the subblock's own header{lost}. Other readers (pylibCZIrw, aicspylibczi, \
-             Bio-Formats) fail or return wrong pixels on this file: check the file or copy it again.",
-            b.path.display().to_string(), d.first_bad_offset, d.misplaced, level0.len(), d.series_affected, d.recovered,
-            d.shifts));
+        warnings.push(damage_warning(b.path, d, level0.len()));
     }
     let (dim_starts, dim_sizes) = dims_of(&level0);
     let xml = Xml::read(&view);
@@ -596,7 +810,8 @@ fn open_view(file: &File, b: &mut Builder, views: &mut Vec<ViewInfo>, base: u64,
         if mixed {
             mixed_parts(b, info, members, &name, &key, &mut image, embedded)?;
         } else {
-            let r = b.readable(info, members, None, None, None, embedded)?;
+            // a box per plane only where no resolution levels are built from one box
+            let r = b.readable(info, members, None, None, None, embedded, !with_levels)?;
             image.levels.push(r);
             if with_levels {
                 let lv = resolution_levels(b, info, r, &pyramid, &values, &levels, &dim_starts, embedded)?;
@@ -682,7 +897,7 @@ fn mixed_parts(b: &mut Builder, info: &ViewInfo, members: &[Entry], name: &str, 
     let mut order: Vec<(i32, usize, usize)> = Vec::new();
     for (k, (_, channels)) in groups.iter().enumerate() {
         let chosen: Vec<Entry> = members.iter().filter(|s| channels.contains(&c_of(s))).cloned().collect();
-        let r = b.readable(info, &chosen, None, Some(channels.clone()), None, embedded)?;
+        let r = b.readable(info, &chosen, None, Some(channels.clone()), None, embedded, true)?;
         let mut part_key = key.to_vec();
         part_key.push(("part", k as i64));
         image.parts.push((r, format!("{name} part {k}"), part_key));
@@ -735,7 +950,7 @@ fn resolution_levels(b: &mut Builder, info: &ViewInfo, base: usize, pyramid: &[E
             p
         }).collect();
         let bx = (ox, oy, ox + (nx * zoom) as i64, oy + (ny * zoom) as i64);
-        out.push(b.readable(info, &placed, Some(bx), None, Some(zoom), embedded)?);
+        out.push(b.readable(info, &placed, Some(bx), None, Some(zoom), embedded, false)?);
     }
     Ok(out)
 }

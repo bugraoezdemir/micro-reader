@@ -531,6 +531,8 @@ def thumbnail(path, size=512, c=0):
 
 `File` and `Image` objects cannot be pickled, so each worker must open the file itself. An initializer opens it once per worker. Tasks then need to pass only an image index and a plane number.
 
+A worker started by fork (the default on Linux before Python 3.14) may also read a `File` its parent opened before the fork: each process makes its own decoding threads. Fork while none of the parent's threads is reading. A child forked during a read gets that read's locks and memory reservation, but not the thread that would release them, so its own reads can wait forever. This holds for any program that forks while it has threads; Python has warned about it since 3.12.
+
 ```python
 from concurrent.futures import ProcessPoolExecutor
 import os

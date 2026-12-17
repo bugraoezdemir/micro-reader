@@ -34,7 +34,9 @@ Metadata: pixel size ``RWC_FRAME_SCALE`` in ``RWC_FRAME_UNIT``
 ``UNITS``; a negative z step -- a stack taken downwards -- gives its size);
 channel names (``CHANNEL_NAME``), emission wavelengths and display colours
 per channel, or the stack's own ``CHANNEL_NAME`` for a single channel.  No
-stage position.
+position: the stack's ``RWC_FRAME_ORIGIN`` (x, y in ``RWC_FRAME_UNIT``, as
+slideio gives it) is kept as recorded in ``Metadata.stage_position`` -- how
+the stage's directions relate to the image axes is not checked yet.
 
 A bare ``.ets`` (its ``.vsi`` missing) is read alone when it is a 2-D
 pyramid; with more dimensions it raises -- only the ``.vsi`` says which
@@ -67,6 +69,8 @@ COLLECTION, IMAGE_VOLUME, FRAME, STACK_PROPERTIES = 2000, 2001, 2002, 2005
 DIMENSION_DESCRIPTION, DIMENSION_PARAMETERS, DIMENSION_INDEX = 2007, 2008, 2023
 STEP, EXTERNAL_FILE, IMAGE_BOUNDARY, PIXEL_IFD = 2013, 2018, 2053, 2016
 STACK_NAME, STACK_TYPE, FRAME_SCALE, FRAME_UNIT = 2030, 2074, 2019, 2020
+#: RWC_FRAME_ORIGIN in the stack properties (in a frame the same tag is EXTERNAL_FILE)
+FRAME_ORIGIN = 2018
 CHANNEL_NAME, CHANNEL_WAVELENGTH, DISPLAY_COLOR, DISPLAY_LUT = 2419, 2417, 2008, 2004
 UNITS, VALUE = 268435456, 268435458
 #: DIMENSION_INDEX -> dimension
@@ -84,11 +88,26 @@ def _unit(text):
     return ("meter" if match.group(2) == "m" else "second"), 10.0 ** int(match.group(1) or 0)
 
 
-def _length(value, unit_text):
+def _length(value, unit_text, signed=False):
+    """A length in a VSI unit: a size (its magnitude) or, *signed*, a position."""
     kind, factor = _unit(unit_text)
     if kind != "meter" or value is None:
         return None
-    return quantity(abs(float(value)) * factor, "meter")
+    value = float(value) * factor
+    return quantity(value if signed else abs(value), "meter", positive=not signed)
+
+
+def _xy(pair, unit_text, signed=False) -> dict:
+    """{x, y} of a VSI pair (the frame's scale or origin) as ``_length`` gives them;
+    {} unless it is a pair."""
+    if not (isinstance(pair, list) and len(pair) == 2):
+        return {}
+    found = {}
+    for axis, v in zip("xy", pair):
+        q = _length(v, unit_text, signed)
+        if q is not None:
+            found[axis] = q
+    return found
 
 
 # -- the volumes of the metadata ---------------------------------------------------------
@@ -243,13 +262,10 @@ class _VsiImage(Image):
         facts = self._facts()
         if facts is None:
             return None
-        sizes = {}
-        scale, unit = facts["scale"], facts["unit"]
-        if isinstance(scale, list) and len(scale) == 2:
-            for axis, v in zip("xy", scale):
-                q = _length(v, unit)
-                if q:
-                    sizes[axis] = q
+        unit = facts["unit"]
+        sizes = _xy(facts["scale"], unit)
+        # the stack's RWC_FRAME_ORIGIN, as recorded: the stage's directions are not checked
+        stage = _xy(facts["origin"], unit, signed=True)
         steps = facts["steps"]
         if "z" in steps and self.shape[2] > 1:
             q = _length(*steps["z"])
@@ -267,7 +283,8 @@ class _VsiImage(Image):
                 color=color_hex(color) if color is not None else None,
                 emission_wavelength=quantity(wave, "nanometer")
                 if isinstance(wave, (int, float)) and wave > 0 else None))
-        return Metadata(pixel_sizes={a: q for a, q in sizes.items() if q}, channels=tuple(channels))
+        return Metadata(pixel_sizes={a: q for a, q in sizes.items() if q}, channels=tuple(channels),
+                        stage_position=stage)
 
     def _facts(self):
         """What the metadata reads of the image's volume (the Rust route: ``VsiModel``'s)."""
@@ -275,10 +292,11 @@ class _VsiImage(Image):
 
 
 def _volume_facts(volume, n_c: int) -> dict:
-    """{"scale", "unit", "steps" {dimension: (value, unit)}, "channels" [(name, emission
+    """{"scale", "origin", "unit", "steps" {dimension: (value, unit)}, "channels" [(name, emission
     wavelength, colour)]} of a volume (``VsiModel`` gives the same)."""
     props = volume.props
     scale = props.child(FRAME_SCALE) if props else None
+    origin = props.child(FRAME_ORIGIN) if props else None
     unit = props.child(FRAME_UNIT) if props else None
     channels = []
     for c in range(n_c):
@@ -299,6 +317,7 @@ def _volume_facts(volume, n_c: int) -> dict:
                     break
         channels.append((name, wave.value if wave is not None else None, color))
     return {"scale": scale.value if scale is not None else None,
+            "origin": origin.value if origin is not None else None,
             "unit": unit.value if unit else None,
             "steps": dict(volume.steps), "channels": channels}
 

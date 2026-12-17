@@ -76,6 +76,8 @@ impl H5File {
         let text = path.to_str().ok_or_else(|| Error::new(ErrorKind::Io,
             format!("{}: the HDF5 reader needs a path in Unicode", path.display())))?;
         let m = Files::open(text, backend, mosaic, false)?;
+        // the model is built: its files' parses are closed (issue #40, point 3)
+        m.tree.close_parses();
         let listed: Vec<usize> = (0..m.images.len()).filter(|&k| m.images[k].listed).collect();
         let levels = listed.iter().map(|&k| {
             let p = &m.images[k].pyramid;
@@ -158,7 +160,10 @@ impl H5File {
             ranges.push((region[i].0 as u64, region[i].1 as u64));
             st.push(strides[i]);
         }
-        let plan: Plan = self.m.plan(k, &ranges, &st)?;
+        let plan = self.m.plan(k, &ranges, &st);
+        // planned: the engine reads with its own handles, the parses can go
+        self.m.tree.close_parses();
+        let plan: Plan = plan?;
         for f in &plan.fills {
             fill(out, f)?;
         }
@@ -218,8 +223,9 @@ impl H5File {
 }
 
 impl FormatFile for H5File {
+    /// The engine's files and the model's open parses (none between reads).
     fn open_members(&self) -> usize {
-        self.files.lock().unwrap().0.len()
+        self.files.lock().unwrap().0.len() + self.m.tree.parsed()
     }
     /// A BigDataViewer mosaic level (`_mosaic.Mosaic`): its corner and its tiles at that
     /// level, each with the index its tile image has opened with separate tiles.

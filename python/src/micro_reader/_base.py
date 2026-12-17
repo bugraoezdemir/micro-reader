@@ -110,6 +110,24 @@ class Image:
         backend reads none (backends override it)."""
         return None
 
+    def plane_positions(self):
+        """Where each plane's first pixel lies, for a file that records a position per
+        plane (a CZI tile whose stage moves between timepoints: issue #40, point 6), as
+        a ``PlanePositions`` over the image's plane axes; None when ``metadata.position``
+        holds for every plane, as far as the format reads.  Read on first call (it may
+        read a little of the file per plane); every resolution level has the image's."""
+        base = self._resolutions[0] if self._resolutions else self
+        if base is not self:
+            return base.plane_positions()
+        if not hasattr(self, "_plane_positions"):
+            self._plane_positions = self._read_plane_positions()
+        return self._plane_positions
+
+    def _read_plane_positions(self):
+        """This image's ``PlanePositions`` from the file, or None (backends that read
+        positions per plane override it)."""
+        return None
+
     @property
     def is_pyramidal(self) -> bool:
         """Whether the file stores lower resolution levels of this image

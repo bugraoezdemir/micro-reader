@@ -6,6 +6,7 @@ image keys and separate tiles are in test_czi_keys.py."""
 from __future__ import annotations
 
 import os
+import shutil
 import struct
 import threading
 import warnings
@@ -17,7 +18,7 @@ pyczi = pytest.importorskip("pylibCZIrw.czi")
 
 import micro_reader  # noqa: E402
 from micro_reader import CorruptFileError, DamagedFileWarning  # noqa: E402
-from micro_reader.backends.czi import _directory  # noqa: E402
+from micro_reader.backends.czi import CHECK_ALL, _directory  # noqa: E402
 from _route import RUST, python_route_only, separate_reads  # noqa: E402
 
 
@@ -512,6 +513,114 @@ def test_sound_file_gives_no_warning(tmp_path):
             assert img.damage == {}
 
 
+def _large(tmp_path):
+    """A stack of more planes than a file checked whole at open has (``CHECK_ALL``),
+    and its entry the sample checked at open leaves out (the second by position)."""
+    tiles = [(0, {"T": 0, "C": 0, "Z": z}, (0, 0), _plane(8, 8)) for z in range(CHECK_ALL + 100)]
+    path = str(tmp_path / "large.czi")
+    expected, _ = write_czi(path, tiles)
+    with open(path, "rb") as fh:
+        entries = sorted(_directory(fh), key=lambda e: e.position)
+    return path, expected[0], entries[1]
+
+
+def _move_to_end(path, e):
+    """Copy subblock *e*'s segment to the end of the file and destroy its header where
+    the directory says it is: the directory points at nothing there."""
+    with open(path, "rb") as fh:
+        data = bytearray(fh.read())
+    allocated, = struct.unpack_from("<q", data, e.position + 16)
+    segment = bytes(data[e.position:e.position + 32 + allocated])
+    data[e.position:e.position + 64] = bytes(64)
+    with open(path, "wb") as fh:
+        fh.write(data + segment)
+
+
+def test_a_large_file_is_checked_on_a_sample_at_open_and_each_subblock_when_read(tmp_path):
+    path, expected, victim = _large(tmp_path)
+    _move_to_end(path, victim)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DamagedFileWarning)
+        img = _native(path, tiles="mosaic")          # the sample misses the damage
+    with img:
+        assert img.damage == {}
+        with pytest.warns(DamagedFileWarning, match=r"DAMAGED CZI FILE.*recovered the real position of 1 "):
+            np.testing.assert_array_equal(img.images[0][...], expected)
+        assert img.damage["misplaced"] == img.damage["recovered"] == 1
+        with warnings.catch_warnings():               # said once
+            warnings.simplefilter("error", DamagedFileWarning)
+            np.testing.assert_array_equal(img.images[0][...], expected)
+
+
+def test_a_large_file_damaged_in_its_sample_is_recovered_at_open(tmp_path, decode_threads):
+    path, expected, victim = _large(tmp_path)
+    _insert_bytes(path, victim.position, 4096 + 13)    # moves every later subblock
+    with pytest.warns(DamagedFileWarning, match=r"DAMAGED CZI FILE.*recovered the real position"):
+        img = _native(path, tiles="mosaic")
+    with img:
+        assert img.damage["shifts"] == [4096 + 13] and img.damage["unrecoverable"] == 0
+        np.testing.assert_array_equal(img.images[0][...], expected)
+
+
+def test_a_subblock_a_read_cannot_find_is_named(tmp_path):
+    path, expected, victim = _large(tmp_path)
+    with open(path, "r+b") as fh:                      # destroy that subblock's header
+        fh.seek(victim.position)
+        fh.write(b"\x00" * 64)
+    with _native(path, tiles="mosaic") as img:
+        assert img.damage == {}
+        with pytest.warns(DamagedFileWarning, match=r"could NOT be found"), \
+                pytest.raises(CorruptFileError, match="could not be found"):
+            img.images[0][...]
+        assert img.damage["unrecoverable"] == 1
+        z = victim.plane["Z"]
+        np.testing.assert_array_equal(img.images[0][:, :, z + 1:], expected[:, :, z + 1:])
+
+
+def test_a_large_files_stage_position_comes_from_its_own_subblock(tmp_path):
+    """A subblock's tags (stage position, focus, time) are checked as a read checks its
+    pixels: where the directory points at another subblock, outside the sample checked
+    at open, the file is recovered and the tags read where the subblock really is,
+    instead of taking the other subblock's position without a word."""
+    from _czi_writer import raw_payload, write_czi as write_raw
+    scaling = ("<Scaling><Items>"
+               '<Distance Id="X"><Value>1E-06</Value></Distance>'
+               '<Distance Id="Y"><Value>1E-06</Value></Distance>'
+               "</Items></Scaling>")
+    # the image's first plane (z 0) second by position: the sample at open leaves it out
+    order = [1, 0] + list(range(2, CHECK_ALL + 100))
+    tiles = [dict(series=0, plane={"T": 0, "C": 0, "Z": z}, x=0, y=0, height=8, width=8, dtype="u2",
+                  compression=0, payload=raw_payload(_plane(8, 8)),
+                  tags={"StageXPosition": f"{1000 + z:.1f}", "StageYPosition": "50.0"})
+             for z in order]
+    sound, damaged = str(tmp_path / "sound.czi"), str(tmp_path / "damaged.czi")
+    write_raw(sound, tiles, scaling)
+    with _native(sound, tiles="mosaic") as f:
+        expected = f.images[0].metadata.position
+    with open(sound, "rb") as fh:
+        entries = sorted(_directory(fh), key=lambda e: e.position)
+    first, other = entries[1], entries[2]
+    assert first.plane["Z"] == 0 and other.plane["Z"] == 2
+    shutil.copy(sound, damaged)
+    _move_to_end(damaged, first)
+    with open(damaged, "r+b") as fh:                 # where z 0 was: a copy of z 2's subblock
+        fh.seek(other.position + 16)
+        allocated, = struct.unpack("<q", fh.read(8))
+        fh.seek(other.position)
+        segment = fh.read(32 + allocated)
+        fh.seek(first.position)
+        fh.write(segment)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DamagedFileWarning)
+        f = _native(damaged, tiles="mosaic")           # the sample misses the damage
+    with f:
+        assert f.damage == {}
+        with pytest.warns(DamagedFileWarning, match=r"DAMAGED CZI FILE.*recovered the real position of 1 "):
+            position = f.images[0].metadata.position
+        assert position == expected
+        assert f.damage["misplaced"] == f.damage["recovered"] == 1
+
+
 def test_close_releases_the_file(tmp_path, decode_threads):
     path, _, _ = _write(tmp_path, "mosaic_overlap")
     img = _native(path, tiles="mosaic")
@@ -793,3 +902,219 @@ def test_label_and_preview_are_unplaced_and_their_file_declares_nothing(tmp_path
 def test_czi_is_checked_strictly_by_the_session():
     import conftest
     assert "czi" not in conftest.POSITIONS_WITHOUT_A_SYSTEM
+
+
+def _time_series(activated="true", value="60"):
+    """The experiment's ``TimeSeriesSetup`` as ZEN writes it (``DefaultUnitFormat`` is
+    the unit ZEN shows it in; the value is in seconds)."""
+    return ("<Experiment><ExperimentBlocks><AcquisitionBlock><SubDimensionSetups>"
+            f'<TimeSeriesSetup IsActivated="{activated}"><Interval><TimeSpan>'
+            f"<Value>{value}</Value><DefaultUnitFormat>min</DefaultUnitFormat>"
+            "</TimeSpan></Interval></TimeSeriesSetup>"
+            "</SubDimensionSetups></AcquisitionBlock></ExperimentBlocks></Experiment>")
+
+
+#: AcquisitionTime of the first channel at three timepoints, as ZEN writes them (7
+#: decimals: read to the microsecond): 59.8273275 s apart on average
+TIMES = ("2026-11-02T15:39:53.0977699Z", "2026-11-02T15:40:52.9250972Z",
+         "2026-11-02T15:41:52.7524245Z")
+
+
+def _timepoints(times=(None, None)):
+    """A plane per timepoint and channel; channel 0 taken at *times* (None: no time
+    recorded), channel 1 at a time no step may come from."""
+    a = np.zeros((8, 10), np.uint16)
+    return [dict(series=0, plane={"C": c, "T": t}, x=0, y=0, height=8, width=10, dtype="u2",
+                 compression=0, payload=raw_payload(a),
+                 tags={} if when is None else
+                 {"AcquisitionTime": when if c == 0 else "2026-11-02T00:00:00Z"})
+            for t, when in enumerate(times) for c in (0, 1)]
+
+
+INCREMENT = ("<Information><Image><Dimensions><T><Positions><Interval><Increment>59.8273273"
+             "</Increment></Interval></Positions></T></Dimensions></Image></Information>")
+
+
+@pytest.mark.parametrize("times, metadata, step", [
+    (TIMES, _time_series(), 119.654655 / 2),               # measured: the times win
+    (TIMES, _time_series(activated="false"), 119.654655 / 2),
+    (TIMES[:2], "", 59.827328),
+    ((None, None), _time_series(), 60.0),                  # no times: the experiment's
+    (TIMES[:1], _time_series(), 60.0),                     # one timepoint: nothing measured
+    ((None, None), _time_series(activated="false"), None),  # no time series
+    ((None, None), _time_series(value="0"), None),
+    (TIMES, INCREMENT + _time_series(), 59.8273273),       # stitched: ZEN's Increment
+])
+def test_a_tile_scan_measures_its_time_step(tmp_path, times, metadata, step):
+    """Issue #40, point 10: ZEN's tile scans record no time step; it is measured, the
+    ``AcquisitionTime`` of the image's first subblock at its first and at its last
+    timepoint apart over the steps between them.  Without times, the interval the
+    experiment's ``TimeSeriesSetup`` set (60 s, shown as 1 min); a setup that is not
+    activated is no time series.  The same data stitched in ZEN records ``Increment``,
+    which is kept."""
+    path = str(tmp_path / "timelapse.czi")
+    write_raw(path, _timepoints(times), SCALING + metadata)
+    with _native(path) as f:
+        sizes = f.images[0].metadata.pixel_sizes
+        if step is None:
+            assert "t" not in sizes
+        else:
+            assert sizes["t"].unit == "second"
+            assert sizes["t"].value == pytest.approx(step, rel=1e-12)
+
+
+def _scene_centre(x, y):
+    return ("<Information><Image><Dimensions><S><Scenes>"
+            f'<Scene Index="0" Name="TR1"><CenterPosition>{x},{y}</CenterPosition></Scene>'
+            "</Scenes></S></Dimensions></Image></Information>")
+
+
+def test_a_scene_stitched_in_zen_is_placed_by_its_center_position(tmp_path):
+    """Issue #40, point 9: a scene stitched in ZEN has no stage tags; its XML keeps
+    ``Scene/CenterPosition``, the centre of the whole scene (the tiles' centre in the
+    tile scan it came from), so its first pixel's centre is that minus half the scene."""
+    a = np.zeros((8, 10), np.uint16)
+    tile = dict(series=0, plane={"C": 0}, x=0, y=0, height=8, width=10, dtype="u2",
+                compression=0, payload=raw_payload(a))
+    path = str(tmp_path / "stitched.czi")
+    write_raw(path, [tile], SCALING + _scene_centre(-100.5, 200.25))
+    with _native(path) as f:
+        md = f.images[0].metadata
+        assert md.coordinate_system == "stage"
+        assert {a: q.value for a, q in md.position.items()} == \
+            pytest.approx({"x": -100.5 - 5 + 0.5, "y": 200.25 - 4 + 0.5})
+    write_raw(path, [tile], SCALING)                       # neither: unplaced, as before
+    with _native(path) as f:
+        assert f.images[0].metadata.position == {}
+
+
+def test_the_focus_of_the_first_plane_is_the_z_position(tmp_path):
+    """Issue #40, point 6: every subblock records its ``FocusPosition``; the image's z
+    is that of its first subblock, the first plane, with x and y from the stage tags or
+    the scene.  An unplaced image gets no z either."""
+    um = "micrometer"
+    a = np.zeros((8, 10), np.uint16)
+
+    def plane(z, tags):
+        return dict(series=0, plane={"C": 0, "Z": z}, x=0, y=0, height=8, width=10, dtype="u2",
+                    compression=0, payload=raw_payload(a), tags=tags)
+    path = str(tmp_path / "focus.czi")
+    stage = {"StageXPosition": 105.0, "StageYPosition": 204.0}
+    write_raw(path, [plane(0, {**stage, "FocusPosition": 7835.711}),
+                     plane(1, {**stage, "FocusPosition": 7845.711})], SCALING)
+    with _native(path) as f:
+        position = f.images[0].metadata.position
+        assert {a: q.unit for a, q in position.items()} == {"x": um, "y": um, "z": um}
+        assert {a: q.value for a, q in position.items()} == \
+            pytest.approx({"x": 100.5, "y": 200.5, "z": 7835.711})
+    write_raw(path, [plane(0, {"FocusPosition": 7835.711})], SCALING + _scene_centre(105.0, 204.0))
+    with _native(path) as f:                              # stitched in ZEN: x, y from the scene
+        assert f.images[0].metadata.position["z"] == micro_reader.Quantity(7835.711, um)
+    write_raw(path, [plane(0, {"FocusPosition": 7835.711})], SCALING)
+    with _native(path) as f:                              # unplaced: no z alone
+        assert f.images[0].metadata.position == {}
+    write_raw(path, [plane(0, stage)], SCALING)
+    with _native(path) as f:                              # no focus recorded: x and y only
+        assert set(f.images[0].metadata.position) == {"x", "y"}
+
+
+def test_a_stack_whose_first_plane_is_missing_takes_its_focus_down(tmp_path):
+    """Issue #40, point 6: a scene stitched in ZEN can lack a plane (here z 0 of the
+    first scene): its first subblock is z 1, 10 um above, so the image's z is its focus
+    less one z step.  Without a z step the z is not known."""
+    a = np.zeros((8, 10), np.uint16)
+    stage = {"StageXPosition": 105.0, "StageYPosition": 204.0}
+
+    def tile(series, z, focus):
+        return dict(series=series, plane={"C": 0, "Z": z}, x=100 * series, y=0, height=8, width=10,
+                    dtype="u2", compression=0, payload=raw_payload(a),
+                    tags={**stage, "FocusPosition": focus})
+    tiles = [tile(1, 0, 7835.711), tile(1, 1, 7845.711), tile(0, 1, 7845.711)]
+    step = '<Distance Id="Z"><Value>1E-05</Value></Distance>'
+    path = str(tmp_path / "missing_plane.czi")
+    write_raw(path, tiles, SCALING.replace("</Items>", step + "</Items>"))
+    with _native(path) as f:
+        zs = {im.index["series"]: im.metadata.position["z"].value for im in f.images}
+        assert zs == pytest.approx({0: 7835.711, 1: 7835.711})
+    write_raw(path, tiles, SCALING)
+    with _native(path) as f:
+        found = {im.index["series"]: set(im.metadata.position) for im in f.images}
+        assert found == {0: {"x", "y"}, 1: {"x", "y", "z"}}
+
+
+def _drifting_scan():
+    """A tile scan of two tiles at three timepoints whose first tile moves: 2 px right at
+    t 1, then 1 px down at t 2 (the stage drifts: issue #40, point 6), its stage tags and
+    focus moving with it; the second tile stays.  Plane t of tile 0 holds t + 1."""
+    tiles = []
+    for t, (dx, dy, focus) in enumerate([(0, 0, 10.0), (2, 0, 11.0), (2, 1, 12.5)]):
+        tiles.append(dict(series=0, mosaic=0, plane={"C": 0, "T": t}, x=dx, y=dy, height=8, width=10,
+                          dtype="u2", compression=0, payload=raw_payload(np.full((8, 10), t + 1, np.uint16)),
+                          tags={"StageXPosition": 105.0 + dx, "StageYPosition": 204.0 + dy,
+                                "FocusPosition": focus}))
+        tiles.append(dict(series=0, mosaic=1, plane={"C": 0, "T": t}, x=10, y=0, height=8, width=10,
+                          dtype="u2", compression=0, payload=raw_payload(np.full((8, 10), 9, np.uint16)),
+                          tags={"StageXPosition": 115.0, "StageYPosition": 204.0, "FocusPosition": focus}))
+    return tiles
+
+
+def test_a_tile_that_moves_reads_each_timepoint_in_its_own_box(tmp_path):
+    """Issue #40, point 6 (a): a tile is what the camera took, so it stays one frame (8 x
+    10) at every timepoint, each read from its own subblock, where one box over all
+    timepoints grew to 9 x 12 with rows and columns never acquired.  Bio-Formats reads a
+    tile so too.  Its position is the first timepoint's; ``plane_positions()`` holds each
+    timepoint's (the stage tags of its plane, the focus as z)."""
+    path = str(tmp_path / "drift.czi")
+    write_raw(path, _drifting_scan(), SCALING)
+    with _native(path, tiles="separate") as f:
+        moving, still = f.images
+        assert moving.shape == still.shape == (3, 1, 1, 8, 10)
+        for t in range(3):
+            assert (moving[t] == t + 1).all()
+        md = moving.metadata
+        assert {a: q.value for a, q in md.position.items()} == \
+            pytest.approx({"x": 100.5, "y": 200.5, "z": 10.0})
+        found = moving.plane_positions()
+        assert isinstance(found, micro_reader.PlanePositions)
+        assert (found.axes, found.coordinates, found.units) == ("tcz", "xyz", ("micrometer",) * 3)
+        assert found.coordinate_system == md.coordinate_system == "stage"
+        assert found.values.shape == (3, 1, 1, 3) and not found.values.flags.writeable
+        np.testing.assert_allclose(found.values[:, 0, 0], [[100.5, 200.5, 10.0], [102.5, 200.5, 11.0],
+                                                           [102.5, 201.5, 12.5]])
+        np.testing.assert_allclose(found["x"][:, 0, 0], [100.5, 102.5, 102.5])
+        assert found.at() == md.position                  # the planes at 0: the image's position
+        assert found.at(t=2, c=0) == {"x": micro_reader.Quantity(102.5, "micrometer"),
+                                      "y": micro_reader.Quantity(201.5, "micrometer"),
+                                      "z": micro_reader.Quantity(12.5, "micrometer")}
+        with pytest.raises(IndexError):
+            found.at(t=3)
+        with pytest.raises(KeyError):
+            found.at(y=0)
+        assert moving.plane_positions() is found         # read once
+        # the tile that stays: one box, as before, and its focus per timepoint
+        np.testing.assert_allclose(still.plane_positions().values[:, 0, 0, 2], [10.0, 11.0, 12.5])
+
+
+def test_a_scene_read_as_a_mosaic_keeps_one_canvas(tmp_path):
+    """ZEN places a mosaic's tiles on one canvas: the scene keeps its box around every
+    tile at every timepoint, so each timepoint's first pixel lies where the first one's
+    does when the stage and the canvas agree."""
+    path = str(tmp_path / "drift.czi")
+    write_raw(path, _drifting_scan(), SCALING)
+    with _native(path, tiles="mosaic") as f:
+        (scene,) = f.images
+        assert scene.shape == (3, 1, 1, 9, 20)
+        found = scene.plane_positions()
+        np.testing.assert_allclose(found.values[:, 0, 0, :2], [[100.5, 200.5]] * 3)
+
+
+def test_an_image_without_a_position_has_no_plane_positions(tmp_path):
+    a = np.zeros((8, 10), np.uint16)
+    path = str(tmp_path / "unplaced.czi")
+    write_raw(path, [dict(series=0, plane={"C": 0, "T": t}, x=t, y=0, height=8, width=10, dtype="u2",
+                          compression=0, payload=raw_payload(a)) for t in range(2)], SCALING)
+    with _native(path) as f:
+        (image,) = f.images
+        assert image.shape == (2, 1, 1, 8, 10)            # one frame: its own box per plane
+        assert image.metadata.position == {}
+        assert image.plane_positions() is None

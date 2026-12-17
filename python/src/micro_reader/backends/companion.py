@@ -14,7 +14,10 @@ OME-TIFFs: each ``TiffData`` says which file (``UUID FileName``), which pages
   ``CompanionWarning`` (never their bare TIFF resolution tags). The z step
   comes from ``PhysicalSizeZ``, else the planes' even ``PositionZ`` steps,
   else the members. Positions (``Plane`` PositionX / Y) are in the set's one
-  ``stage`` system (plan 4.6), also for a member opened on its own.
+  ``stage`` system (plan 4.6), also for a member opened on its own.  A
+  Viventis image (``Name="Position 1_Settings 1"``) without them keeps the
+  acquisition's ``Settings/STAGE_PositionSettings.json`` entry as recorded in
+  ``stage_position`` (``_viventis_stage``).
 - Matching: a member belongs to the set when its own OME UUID is the one the
   companion lists for it, or its ``BinaryOnly`` stub points to this
   companion's UUID; it is an error when a check fails and none passes; without
@@ -45,12 +48,15 @@ OME-TIFFs: each ``TiffData`` says which file (``UUID FileName``), which pages
 
 Not yet: channels of different SamplesPerPixel in one image, pixels inside
 the XML (``BinData``), the members as separate images (docs/COMPANION.md,
-"A"), WellSample positions (the planes' PositionX / Y place the images).
+"A"), WellSample positions as positions (the planes' PositionX / Y place the
+images; an image whose planes give none keeps its WellSample's PositionX / Y
+as recorded in ``stage_position``, as Harmony's stitched images need).
 """
 from __future__ import annotations
 
 import builtins
 import codecs
+import json
 import math
 import os
 import re
@@ -68,12 +74,13 @@ from .. import _parts
 from .._base import File
 from .._errors import CompanionWarning, CorruptFileError, UnsupportedFormatError
 from .._fileset import Members, PlaneImage, keep_fields, missing_warning
-from .._metadata import Metadata, quantity
+from .._metadata import Metadata, Quantity, quantity
 from .._plate import Acquisition, Plate, Well, layout, row_label
 from .._spatial import CoordinateSystem
 from .tiff import PLAIN_PAGES
-from ._tiff_metadata import (OME_DEFAULT_LENGTH, STAGE, _children, _local, ome_annotations,
-                             ome_image_metadata, ome_plane_position, tiff_metadata)
+from ._tiff_metadata import (OME_DEFAULT_LENGTH, STAGE, _children, _EtImage, _local, _RustImage, ome_annotations,
+                             ome_image_metadata, ome_plane_position, ome_timepoints, ome_well_samples,
+                             tiff_metadata)
 from . import _rules
 
 NAME = "companion"
@@ -135,10 +142,17 @@ class _Series:
         member files opened on their own (CO-2) all share it."""
         with self._lock:
             if self._meta is None:
-                meta = ome_image_metadata(self.element, dict(self.sizes), self.sizes["c"],
+                element = self.element
+                if isinstance(element, ET.Element):        # with its plate WellSample
+                    element = _EtImage(element, _well_sample(core, element))
+                meta = ome_image_metadata(element, dict(self.sizes), self.sizes["c"],
                                           {"series": self.number},
                                           lambda: self.annotations(core))
                 meta = meta or Metadata.unknown(self.sizes["c"])
+                if not meta.position and not meta.stage_position:
+                    stage = _viventis_stage(core.path, self.element.get("Name"))
+                    if stage:
+                        meta = replace(meta, stage_position=stage)
                 if "z" not in meta.pixel_sizes and self.sizes["z"] > 1:
                     step = _position_z_step(self)
                     if step is not None:
@@ -658,7 +672,8 @@ def _rust_metadata(found):
         coordinate_system=STAGE if found["system"] else None,
         channels=tuple(Channel(name=n, color=c, emission_wavelength=q(em), excitation_wavelength=q(ex))
                        for n, c, em, ex in found["channels"]),
-        index_values={n: Quantity(v, u) for n, v, u in found["index_values"]})
+        index_values={n: Quantity(v, u) for n, v, u in found["index_values"]},
+        stage_position={a: Quantity(v, u) for a, v, u in found["stage_position"]})
 
 
 class _RustCompanionImage(PlaneImage):
@@ -674,6 +689,15 @@ class _RustCompanionImage(PlaneImage):
         found = _rust_call(self._companion.metadata, self._number, self._start,
                            int(self.shape[1]) if self._member else None, planes)
         return _rust_metadata(found)
+
+    def _read_plane_positions(self):
+        """Each timepoint's position, from the companion's planes (the crate's)."""
+        from .._metadata import per_timepoint
+        found = _rust_call(self._companion.metadata, self._number, self._start,
+                           int(self.shape[1]) if self._member else None, None)
+        nt = int(self.shape[0])
+        timepoints = [{a: Quantity(v, u) for a, v, u in p} for p in found.get("timepoints", ())]
+        return per_timepoint(self.metadata, (timepoints + [{} for _ in range(nt)])[:nt])
 
 
 def _rust_images(cf, found, members, member: bool = False) -> list:
@@ -719,6 +743,10 @@ class _CompanionImage(PlaneImage):
         return _series_metadata(self._core, self._series_info, self.index,
                                 members=self._members_sizes)
 
+    def _read_plane_positions(self):
+        return _series_plane_positions(self._core, self._series_info, self.metadata,
+                                       getattr(self, "_start", (0, 0, 0)), int(self.shape[0]))
+
     def _members_sizes(self, axes: list) -> tuple:
         """({axis: size} the first readable member's own metadata gives for
         *axes*, that member's path); never the bare resolution tags."""
@@ -748,6 +776,30 @@ class _CompanionImage(PlaneImage):
             _MEMBER_SIZES[key] = found
             return found
         return {}, None
+
+
+def _series_plane_positions(core: Core, s: _Series, metadata, start, nt: int):
+    """Each timepoint's position of series *s* as an image beginning at *start* (t, c,
+    z) with *nt* timepoints (issue #40, point 6), in *metadata*'s coordinates: from each
+    timepoint's first plane, or, for a block beginning elsewhere, its plane at the
+    block's first channel and z; None when no timepoint lies elsewhere.  The companion's
+    own (the members fill sizes, never positions); Rust: ``companion_files``."""
+    from .._metadata import per_timepoint
+    if nt < 2:
+        return None
+    element = s.element
+    im = element if isinstance(element, (_EtImage, _RustImage)) else _EtImage(element)
+    sizes = s.companion_metadata(core).pixel_sizes
+    found = ome_timepoints(im, sizes, dict(s.sizes))
+    start = tuple(start)
+    if found and start != (0, 0, 0):
+        found = [{} for _ in range(max(s.sizes["t"] - start[0], 0))]
+        for plane in s.plane_elements():
+            t, c, z = (int(plane.get(k, 0)) for k in ("TheT", "TheC", "TheZ"))
+            if (c, z) == start[1:] and 0 <= t - start[0] < len(found) and not found[t - start[0]]:
+                found[t - start[0]] = ome_plane_position(plane, sizes, s.sizes)
+    found = (found + [{} for _ in range(nt)])[:nt]
+    return per_timepoint(metadata, found)
 
 
 def _series_metadata(core: Core, s: _Series, index: dict, *, members=None, start=(0, 0, 0),
@@ -782,6 +834,60 @@ def _series_metadata(core: Core, s: _Series, index: dict, *, members=None, start
                 f"{', '.join(sorted(found))} size; taken from the member file "
                 f"{os.path.basename(source)!r}"), stacklevel=3)
     return replace(meta, **changes)
+
+
+def _well_sample(core, element):
+    """The position attributes of the plate WellSample naming the OME Image *element*
+    of *core*'s XML (``ome_well_samples``, worked out once per companion), or None."""
+    found = getattr(core, "_well_samples", None)
+    if found is None:
+        found = core._well_samples = ome_well_samples(core.root)
+    return found.get(element.get("ID"))
+
+
+#: where Viventis keeps the stage positions of an acquisition, next to its position folders
+VIVENTIS_STAGE = os.path.join("Settings", "STAGE_PositionSettings.json")
+
+
+def _viventis_stage(path: str, image_name) -> dict:
+    """The stage position Viventis records for the image named *image_name* of the
+    companion at *path*, as recorded (micrometres; which point of the field it is, is not
+    stated).  Viventis names the image ``<Name>_Settings <k>`` (``Position 1_Settings 1``)
+    in the companion's OME-XML, and the acquisition's ``Settings/STAGE_PositionSettings.json``
+    lists ``{"Name", "PositionX", "PositionY", "PositionZ"}`` per position (micro-reader
+    issue #40, point 9).  The name comes from the OME-XML, not from the folder, so a renamed
+    folder keeps its position; the folder only locates the Settings file (its parent's, else
+    its own).  {} without such a name, the file or an entry of that name (Rust:
+    ``companion_files::viventis_stage``)."""
+    head, found, _ = (image_name or "").partition("_Settings")
+    if not found or not head.strip():
+        return {}
+    folder = os.path.dirname(os.path.abspath(path))
+    for where in (os.path.dirname(folder), folder):         # the first file that reads
+        try:
+            with builtins.open(os.path.join(where, VIVENTIS_STAGE), encoding="utf-8") as fh:
+                text = fh.read()
+            break
+        except (OSError, UnicodeDecodeError):
+            continue
+    else:
+        return {}
+    try:
+        entries = json.loads(text)
+    except ValueError:
+        return {}
+    entry = next((e for e in entries if isinstance(e, dict) and isinstance(e.get("Name"), str)
+                  and e["Name"].strip() == head.strip()), None) if isinstance(entries, list) else None
+    if entry is None:
+        return {}
+    stage = {}
+    for axis in "xyz":
+        v = entry.get(f"Position{axis.upper()}")
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            q = quantity(v, "micrometer", positive=False)
+            if q is not None:
+                stage[axis] = q
+    return stage
 
 
 def _delta_t_step(s: _Series):

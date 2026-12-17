@@ -40,6 +40,7 @@ import itertools
 import os
 import struct
 import sys
+import threading
 import warnings
 from dataclasses import dataclass
 from .._types import replace
@@ -306,6 +307,42 @@ def _recover(fh, path: str, entries: list) -> dict:
     }
 
 
+#: files with at most this many full-resolution subblocks are checked whole at open;
+#: larger ones only on a sample of SAMPLE entries, and each subblock when it is read
+CHECK_ALL = 1024
+SAMPLE = 64
+
+
+def _check(fh, path: str, entries: list) -> dict:
+    """What opening a file runs: ``_recover`` over every entry of a small file; on a
+    large one, ``_recover`` only when an entry of a sample (the first and last by
+    position, the others spread between them) does not point at its subblock. Each
+    subblock is checked again when it is read (``_CziImage._data_offset``): reading
+    every subblock header took 81 minutes for a 586 GB tile scan on NFS."""
+    if len(entries) > CHECK_ALL:
+        ordered = sorted(entries, key=lambda e: e.position)
+        n = len(ordered)
+        sample = [ordered[i * (n - 1) // (SAMPLE - 1)] for i in range(SAMPLE)]
+        if all(_inline_key(fh, e.position) == e.key for e in sample):
+            return {}
+    return _recover(fh, path, entries)
+
+
+def _damage_warning(path: str, d: dict, n: int) -> DamagedFileWarning:
+    """The warning for a damaged file (*n* full-resolution subblocks)."""
+    lost = (f"; {d['unrecoverable']} subblocks could NOT be found (series "
+            f"{d['series_unreadable']}) and cannot be read"
+            if d["unrecoverable"] else "")
+    return DamagedFileWarning(
+        f"DAMAGED CZI FILE: {path!r}. Its subblock directory does not match the "
+        f"data from byte {d['first_bad_offset']:,} on ({d['misplaced']} of "
+        f"{n} subblocks misplaced, series {_ranges(d['series_affected'])}). "
+        f"micro-reader recovered the real position of {d['recovered']} of them "
+        f"(shift {d['shifts']} bytes), each verified against the subblock's own "
+        f"header{lost}. Other readers (pylibCZIrw, aicspylibczi, Bio-Formats) fail "
+        "or return wrong pixels on this file: check the file or copy it again.")
+
+
 def _subtract(a, b) -> list:
     """Rectangle *a* minus rectangle *b*; rectangles are (y0, y1, x0, x1).
     Returns up to four disjoint pieces."""
@@ -376,7 +413,8 @@ class _CziImage(Image):
     all series), composed from its subblocks."""
 
     def __init__(self, czi: "_CziFile", index: int, subblocks: list, name: str,
-                 key: dict, box: tuple = None, channels: Optional[list] = None):
+                 key: dict, box: tuple = None, channels: Optional[list] = None,
+                 own_boxes: bool = False):
         #: a part of an image whose channels differ in pixel type: the file's
         #: channel numbers (C) this image holds, in order; None: all of them
         self._channel_ids = list(channels) if channels is not None else None
@@ -398,14 +436,6 @@ class _CziImage(Image):
         # plane axes: T C Z always; B I H only where the file has several
         axes = [d for d in AXIS_DIMS if d in "TCZ" or czi._dim_sizes.get(d, 1) > 1]
         self._plane_dims = axes
-        if box is not None:                        # a resolution level: the series' box, scaled
-            x0, y0, x1, y1 = box
-        else:
-            x0 = min(s.x for s in subblocks)
-            y0 = min(s.y for s in subblocks)
-            x1 = max(s.x + s.width for s in subblocks)
-            y1 = max(s.y + s.height for s in subblocks)
-        self._xy = (x0, y0)                        # series box corner, file pixel coordinates (x, y)
         # plane -> subblocks in drawing order: series, mosaic index, directory
         # order (libCZI's order; the series only matters on the whole-file canvas)
         by_plane: dict = {}
@@ -416,7 +446,29 @@ class _CziImage(Image):
                         s.plane.get(d, czi._dim_starts.get(d, 0)) - czi._dim_starts.get(d, 0)
                         for d in axes)
             by_plane.setdefault(key, []).append(s)
-        self._planes = {key: _PlaneTiles(tiles, self._xy) for key, tiles in by_plane.items()}
+        # a box per plane (issue #40, point 6): every plane one subblock (a camera frame)
+        # and not all in one place (a tile whose stage moved between timepoints); the
+        # planes as large as the largest
+        corners = {(tiles[0].x, tiles[0].y) for tiles in by_plane.values()}
+        #: {plane: its box corner (x, y)} when each plane has its own box, else None
+        self._plane_xy = ({key: (tiles[0].x, tiles[0].y) for key, tiles in by_plane.items()}
+                          if own_boxes and box is None and len(corners) > 1
+                          and all(len(tiles) == 1 for tiles in by_plane.values()) else None)
+        if box is not None:                        # a resolution level: the series' box, scaled
+            x0, y0, x1, y1 = box
+        elif self._plane_xy is not None:           # the first plane's corner
+            x0, y0 = self._plane_xy[min(by_plane)]
+            x1 = x0 + max(s.width for s in subblocks)
+            y1 = y0 + max(s.height for s in subblocks)
+        else:
+            x0 = min(s.x for s in subblocks)
+            y0 = min(s.y for s in subblocks)
+            x1 = max(s.x + s.width for s in subblocks)
+            y1 = max(s.y + s.height for s in subblocks)
+        #: the box's corner, file pixel coordinates (x, y); with a box per plane, the first plane's
+        self._xy = (x0, y0)
+        self._planes = {key: _PlaneTiles(tiles, self._xy if self._plane_xy is None else self._plane_xy[key])
+                        for key, tiles in by_plane.items()}
         shape = [len(ids) if d == "C" and ids is not None else czi._dim_sizes.get(d, 1)
                  for d in axes] + [y1 - y0, x1 - x0]
         letters = "".join(d.lower() for d in axes) + "yx"
@@ -429,22 +481,62 @@ class _CziImage(Image):
     # -- reading ---------------------------------------------------------------
 
     def _data_offset(self, s: Subblock) -> int:
-        """File offset of a subblock's pixels (read from its segment header)."""
+        """File offset of a subblock's pixels, from its segment header. The header must
+        hold the subblock's own entry; when it does not, the directory is recovered
+        (``_CziFile._recover_late``) and the subblock read where it really is."""
         if not s.data_offset:
-            if s.position < 0:
+            position, head = self._segment_head(s)
+            if head is None:
+                self._czi._recover_late(s)
+                position, head = self._segment_head(s)
+            if head is None:
                 raise CorruptFileError(
-                    f"{self._czi.path!r} is damaged: the subblock for series {s.series}, "
-                    f"tile {s.mosaic}, plane {s.plane} could not be found")
-            fh = self._czi._handles.get()
-            fh.seek(s.position)
-            head = fh.read(32 + 48)
-            if head[:16].rstrip(b"\x00") != b"ZISRAWSUBBLOCK":
-                raise CorruptFileError(f"{self._czi.path!r}: no subblock at byte {s.position}")
+                    f"{self._czi.path!r} is damaged: no subblock for series {s.series}, tile "
+                    f"{s.mosaic}, plane {s.plane} at byte {position}, where its directory "
+                    "says it is")
             metadata_size, _attachment, data_size = struct.unpack_from("<iiq", head, 32)
             ndims, = struct.unpack_from("<i", head, 32 + 44)
             s.data_size = data_size
-            s.data_offset = s.position + 32 + 16 + max(240, 32 + 20 * ndims) + metadata_size
+            s.data_offset = position + 32 + 16 + max(240, 32 + 20 * ndims) + metadata_size
         return s.data_offset
+
+    def _tags(self, s: Subblock) -> dict:
+        """The ``Tags`` of *s* (stage position, focus, acquisition time), checked as
+        ``_data_offset`` checks a read: the segment must hold *s*'s own entry, else the
+        directory is recovered (once) and the tags read where *s* really is. {} when it
+        has none or cannot be found."""
+        from ._czi_metadata import subblock_tags
+        if s.position < 0:
+            return {}
+        position, head = self._segment_head(s)
+        if head is None:
+            self._czi._recover_late(s)
+            if s.position < 0:
+                return {}
+            position, head = self._segment_head(s)
+            if head is None:
+                return {}
+        return subblock_tags(self._czi._handles.get(), position, head)
+
+    def _segment_head(self, s: Subblock):
+        """(*s*'s position, the start of the subblock segment there), or (position,
+        None) when no subblock starts there or it holds another entry."""
+        position = s.position
+        if position < 0:
+            raise CorruptFileError(
+                f"{self._czi.path!r} is damaged: the subblock for series {s.series}, "
+                f"tile {s.mosaic}, plane {s.plane} could not be found")
+        fh = self._czi._handles.get()
+        fh.seek(position)
+        head = fh.read(32 + 16 + 32 + 20 * 16)
+        if len(head) < 80 or head[:16] != SUBBLOCK_MAGIC:
+            return position, None
+        try:
+            if _parse_entry(head, 32 + 16)[0].key == s.key:
+                return position, head
+        except (struct.error, UnicodeDecodeError, CorruptFileError, UnsupportedFormatError):
+            pass
+        return position, None
 
     def _decoded(self, s: Subblock):
         """A compressed subblock as (rows, cols x samples) in the file's
@@ -574,11 +666,18 @@ class _CziImage(Image):
             decoded = decoded[..., [2, 1, 0, 3][:self._samples]]      # R G B -> stored B G R
         tile[...] = decoded.reshape(tile.shape)
 
+    def _box_place(self, s: Subblock) -> tuple:
+        """``(y, x)`` of subblock *s* in its plane's box: from the image's corner, or 0
+        for a plane in its own box (one subblock, the box's corner)."""
+        if self._plane_xy is not None:
+            return (0, 0)
+        ox, oy = self._xy
+        return (s.y - oy, s.x - ox)
+
     def _draw(self, s: Subblock, piece, band_y0, xs, dst) -> int:
         """Draw *piece* (y0, y1, x0, x1 in series coordinates, inside subblock
         *s* and inside the band) onto *dst* (the band: rows, cols[, samples])."""
-        ox, oy = self._xy
-        sy0, sx0 = s.y - oy, s.x - ox                       # tile's place in the series
+        sy0, sx0 = self._box_place(s)                       # tile's place in the series
         y0, y1, x0, x1 = piece
         item = self._file_dtype.itemsize * self._samples
         target = dst[y0 - band_y0:y1 - band_y0, x0 - xs.start:x1 - xs.start]
@@ -656,8 +755,7 @@ class _CziImage(Image):
         """*piece* of subblock *s* from its rows alone, decoded as a stream in
         pieces of rows, each held within the memory budget."""
         codec, offset, length = source
-        ox, oy = self._xy
-        sy0, sx0 = s.y - oy, s.x - ox
+        sy0, sx0 = self._box_place(s)
         y0, y1, x0, x1 = piece
         row = s.width * self._samples
         row_bytes = row * self._file_dtype.itemsize
@@ -681,8 +779,7 @@ class _CziImage(Image):
         covering it) or of a JPEG subblock with restart markers (cut out of
         it, ``_jpeg_restarts``), in bands of rows within the budget; None
         for a JPEG that cannot be cut."""
-        ox, oy = self._xy
-        sy0, sx0 = s.y - oy, s.x - ox
+        sy0, sx0 = self._box_place(s)
         y0, y1, x0, x1 = piece
         base, size = self._data_offset(s), s.data_size
         what = f"{self._czi.path!r}: rows of a subblock"
@@ -747,8 +844,7 @@ class _CziImage(Image):
     def _draw_span(self, s: Subblock, pieces, band_y0, xs, dst) -> int:
         """Uncompressed *pieces* of subblock *s* from ONE contiguous read: from
         the first piece pixel to the last, the bytes between them included."""
-        ox, oy = self._xy
-        sy0, sx0 = s.y - oy, s.x - ox
+        sy0, sx0 = self._box_place(s)
         by0, by1 = min(p[0] for p in pieces), max(p[1] for p in pieces)
         bx0, bx1 = min(p[2] for p in pieces), max(p[3] for p in pieces)
         row = s.width * self._samples                        # elements per tile row
@@ -854,7 +950,6 @@ class _CziImage(Image):
         many pieces need it."""
         if not self._file_dtype.isnative:
             return (items,)
-        ox, oy = self._xy
         ns, item = self._samples, self._file_dtype.itemsize
         handles, sources, rest = self._czi._handles, {}, []
         for job in items:
@@ -867,7 +962,7 @@ class _CziImage(Image):
                 continue
             spec, offset, count, raw = source
             y0, y1, x0, x1 = piece
-            sy0, sx0 = s.y - oy, s.x - ox
+            sy0, sx0 = self._box_place(s)
             target = dst[y0 - band_y0:y1 - band_y0, x0 - xs.start:x1 - xs.start]
             if ns == 1:
                 target = target[..., None]
@@ -946,9 +1041,23 @@ class _CziImage(Image):
     @property
     def origin(self) -> tuple:
         """``(y, x)`` of the series' corner in the file's own pixel coordinates
-        (libCZI's bounding box; libCZI writes it x first)."""
+        (libCZI's bounding box; libCZI writes it x first).  An image whose planes each
+        have their own box (a tile whose stage moved between timepoints): the first
+        plane's, and ``read_region`` reads in that box; ``plane_positions()`` says where
+        the other planes lie."""
         x, y = self._xy
         return (y, x)
+
+    def _plane_origin(self, key) -> tuple:
+        """``(y, x)`` of plane *key*'s box corner in the file's pixel coordinates."""
+        x, y = self._xy if self._plane_xy is None else self._plane_xy[key]
+        return (y, x)
+
+    def _read_plane_positions(self):
+        if getattr(self, "_attachment", False):
+            return None
+        from ._czi_metadata import plane_positions
+        return plane_positions(self, self._czi._handles.get(), self._czi._xml_root)
 
     def read_region(self, *args, y: int = None, x: int = None, height: int = None,
                     width: int = None, **planes) -> np.ndarray:
@@ -1109,6 +1218,25 @@ class _CziFile(File):
         fh = builtins.open(self.path, "rb")
         return fh if not self._base else _Shifted(fh, self._base, self._size)
 
+    def _recover_late(self, s: Subblock) -> None:
+        """A read found that *s*'s entry does not point at its subblock (a large file
+        is only checked on a sample at open): recover the directory, once, moving the
+        full-resolution entries to where their subblocks really are."""
+        if not (s.level0 or self._checks_all):
+            return                                  # a pyramid entry: not recovered
+        with self._late_lock:
+            if self._recovered_late or self.damage:
+                return
+            with self._open_raw() as fh:
+                damage = _recover(fh, self.path, self._level0)
+            for e in self._level0:
+                if damage and e.key in damage["unresolved_keys"]:
+                    e.position = -1
+            self.damage = damage
+            self._recovered_late = True
+        if damage:
+            warnings.warn(_damage_warning(self.path, damage, len(self._level0)), stacklevel=4)
+
     def _build(self, path: str, tiles: str, resolutions: str, plates: bool) -> None:
         #: decoded compressed tiles, shared by all images of the file
         self.decode_cache = DecodeCache(DECODE_CACHE_BYTES)
@@ -1119,26 +1247,20 @@ class _CziFile(File):
             level0 = [e for e in entries if e.level0] or entries
             #: pyramid subblocks (lower resolution levels of whole series)
             pyramid = [e for e in entries if not e.level0] if level0 is not entries else []
-            #: {} for a sound file; otherwise what was damaged and recovered
-            self.damage = _recover(fh, path, level0)
+            #: {} for a sound file; otherwise what was damaged and recovered (a large
+            #: file is checked on a sample here, and each subblock when it is read)
+            self.damage = _check(fh, path, level0)
         if self.damage:
             for e in level0:
                 if e.key in self.damage["unresolved_keys"]:
                     e.position = -1                         # reading it raises
-            d = self.damage
-            lost = (f"; {d['unrecoverable']} subblocks could NOT be found (series "
-                    f"{d['series_unreadable']}) and cannot be read"
-                    if d["unrecoverable"] else "")
-            warnings.warn(DamagedFileWarning(
-                f"DAMAGED CZI FILE: {path!r}. Its subblock directory does not match the "
-                f"data from byte {d['first_bad_offset']:,} on ({d['misplaced']} of "
-                f"{len(level0)} subblocks misplaced, series {_ranges(d['series_affected'])}). "
-                f"micro-reader recovered the real position of {d['recovered']} of them "
-                f"(shift {d['shifts']} bytes), each verified against the subblock's own "
-                f"header{lost}. Other readers (pylibCZIrw, aicspylibczi, Bio-Formats) fail "
-                "or return wrong pixels on this file: check the file or copy it again."),
-                stacklevel=3)
+            warnings.warn(_damage_warning(path, self.damage, len(level0)), stacklevel=3)
         self._level0 = level0
+        #: the entries the check covers are full-resolution ones (all when there are none)
+        self._checks_all = level0 is entries
+        #: a read found the directory wrong and recovered it (``_recover_late``)
+        self._recovered_late = False
+        self._late_lock = threading.Lock()
         # dimension ranges over the whole file (as bioio / pylibCZIrw count them)
         self._dim_starts, self._dim_sizes = {}, {}
         for d in PLANE_DIMS:
@@ -1195,7 +1317,9 @@ class _CziFile(File):
             if mixed:                               # channels of different pixel types
                 image = self._mixed(len(images), groups[values], name, key)
             else:
-                image = _CziImage(self, len(images), groups[values], name, key)
+                # a box per plane only where no resolution levels are built from one box
+                image = _CziImage(self, len(images), groups[values], name, key,
+                                  own_boxes=not with_levels)
             images.append(image)
             if with_levels and not mixed:
                 levels = self._resolution_levels(image, pyramid, values, name, key)
@@ -1242,7 +1366,7 @@ class _CziFile(File):
             chosen = [s for s in subblocks if s.plane.get("C", self._dim_starts.get("C", 0))
                       in channels]
             parts.append(_CziImage(self, position, chosen, f"{name} part {k}",
-                                   {**key, "part": k}, channels=channels))
+                                   {**key, "part": k}, channels=channels, own_boxes=True))
         order = sorted((c, part, j) for part in parts for j, c in enumerate(part._channel_ids))
         return ChannelStack(position, parts, [(part, j) for _c, part, j in order], name, key)
 

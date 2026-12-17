@@ -71,6 +71,10 @@ class ChannelStack(Image):
             k += n
         return out, read
 
+    def _read_plane_positions(self):
+        """The first part's: the parts differ in channels and pixel type only."""
+        return self._parts[0].plane_positions()
+
     @property
     def metadata(self):
         """The first part's metadata, with the channels in the whole's order."""

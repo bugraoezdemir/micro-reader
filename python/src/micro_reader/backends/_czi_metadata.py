@@ -5,7 +5,11 @@ segment (``ZISRAWMETADATA``) and the first subblock's own metadata.
   metres; given in the file's display unit (``DefaultUnitFormat``, normally
   µm) when OME-Zarr has a name for it, else micrometres.
 - Time step: ``Information/Image/Dimensions/T/Positions/Interval/Increment``
-  (seconds).
+  (seconds).  ZEN's tile scans record none (issue #40, point 10): the step
+  measured, the ``AcquisitionTime`` of the image's first subblock at its first and
+  at its last timepoint apart over the steps between them; else the interval the
+  experiment set, of its activated ``TimeSeriesSetup`` (``Interval/TimeSpan/Value``,
+  seconds, whatever its ``DefaultUnitFormat``: that is the unit ZEN shows it in).
 - Channels: ``Information/Image/Dimensions/Channels/Channel`` (Name, Color,
   Excitation / EmissionWavelength in nm), colours missing there from
   ``DisplaySetting/Channels``.
@@ -13,7 +17,14 @@ segment (``ZISRAWMETADATA``) and the first subblock's own metadata.
   from ``StageXPosition`` / ``StageYPosition`` (µm) of the image's first
   subblock, which Zeiss records for the centre of that field of view
   (Bio-Formats reports it as is: the centre); files without it: the
-  scene's ``Positions/Position`` in the XML, taken as the image's centre.
+  scene's ``Positions/Position`` in the XML, else its ``CenterPosition``
+  (``x,y``; a scene stitched in ZEN records only that: issue #40, point 9),
+  taken as the centre of the whole scene.  z: the focus of the image's first
+  plane, the ``FocusPosition`` (µm) of its first subblock less the planes that
+  subblock lies below the first (issue #40, point 6).
+- Positions per timepoint (``Image.plane_positions()``, issue #40, point 6): the same,
+  for the first subblock of each timepoint's first plane, in its plane's box (a tile
+  whose stage moved reads each plane in its own box).
   Every position of a file is in one stage space, coordinate system
   ``stage`` (plan 4.3): check 4.13 found the series of a file in one space
   on every file that could answer (slide scans from two Zeiss scanner
@@ -21,6 +32,7 @@ segment (``ZISRAWMETADATA``) and the first subblock's own metadata.
 """
 from __future__ import annotations
 
+import datetime
 import struct
 from .._types import replace
 import xml.etree.ElementTree as ET
@@ -52,10 +64,13 @@ def read_xml(fh):
         return None
 
 
-def subblock_tags(fh, position: int) -> dict:
-    """The ``Tags`` of the subblock segment at *position*: {tag: text}."""
-    fh.seek(position)
-    head = fh.read(32 + 48)
+def subblock_tags(fh, position: int, head: bytes = None) -> dict:
+    """The ``Tags`` of the subblock segment at *position*: {tag: text}. *head*: the
+    start of the segment, when the caller has read it (``_CziImage._tags``, which
+    checks the segment holds the subblock's own entry)."""
+    if head is None:
+        fh.seek(position)
+        head = fh.read(32 + 48)
     if head[:14] != b"ZISRAWSUBBLOCK":
         return {}
     metadata_size, = struct.unpack_from("<i", head, 32)
@@ -97,6 +112,20 @@ def pixel_sizes(root) -> dict:
     return sizes
 
 
+def time_series_interval(root):
+    """The interval of the experiment's activated ``TimeSeriesSetup`` (seconds): the
+    one set, not the one measured; or None.  Every ZEN experiment has one; a file
+    without a time series has it ``IsActivated="false"``, often with 0.
+    ``DefaultUnitFormat`` is only the unit ZEN shows it in (``min`` for 60)."""
+    experiment = root.find("Metadata/Experiment") if root is not None else None
+    for e in experiment.iter("TimeSeriesSetup") if experiment is not None else ():
+        if (e.get("IsActivated") or "").strip().lower() == "true":
+            q = quantity(e.findtext("Interval/TimeSpan/Value"), "second")
+            if q:
+                return q
+    return None
+
+
 def channels(root, c_start: int, n: int) -> tuple:
     """Channels with indices c_start .. c_start + n - 1 of the file."""
     found = []
@@ -129,7 +158,8 @@ def channels(root, c_start: int, n: int) -> tuple:
 
 
 def scene_position(root, scene: int) -> dict:
-    """The scene's stage position in the XML (µm): ``Positions/Position``."""
+    """The scene's stage position in the XML (µm): ``Positions/Position``, else its
+    ``CenterPosition`` (``x,y``), which a scene stitched in ZEN keeps."""
     if root is None:
         return {}
     for e in root.findall("Metadata/Information/Image/Dimensions/S/Scenes/Scene"):
@@ -138,6 +168,11 @@ def scene_position(root, scene: int) -> dict:
             if p is not None:
                 out = {a: quantity(p.get(a.upper()), "micrometer", positive=False)
                        for a in ("x", "y")}
+                return {a: q for a, q in out.items() if q}
+            parts = (e.findtext("CenterPosition") or "").split(",")
+            if len(parts) == 2:
+                out = {a: quantity(v.strip(), "micrometer", positive=False)
+                       for a, v in zip("xy", parts)}
                 return {a: q for a, q in out.items() if q}
     return {}
 
@@ -214,14 +249,14 @@ def position_from_tags(tags: dict) -> dict:
     return out
 
 
-def first_pixel_position(image, centre: dict, s, sizes: dict) -> dict:
-    """Stage position of the centre of *image*'s first pixel, from *centre*:
-    the stage position of the centre of subblock *s* (Zeiss records where
-    the field of view's centre was).  Pixel coordinates are one frame for
-    the whole file, so the offset between the two frames found at *s* holds
-    for the image's corner too."""
+def first_pixel_position(origin, centre: dict, s, sizes: dict) -> dict:
+    """Stage position of the centre of the first pixel of a box with corner *origin*
+    (``(y, x)``, the file's pixel coordinates), from *centre*: the stage position of the
+    centre of subblock *s* (Zeiss records where the field of view's centre was).  Pixel
+    coordinates are one frame for the whole file, so the offset between the two frames
+    found at *s* holds for the box's corner too."""
     out = {}
-    origin = dict(zip("yx", image.origin))
+    origin = dict(zip("yx", origin))
     extent = {"x": s.width, "y": s.height}
     start = {"x": s.x, "y": s.y}
     for axis, q in centre.items():
@@ -234,6 +269,102 @@ def first_pixel_position(image, centre: dict, s, sizes: dict) -> dict:
     return out
 
 
+def first_plane_focus(image, s, tags: dict, sizes: dict):
+    """The focus (µm) of *image*'s first plane, from the ``FocusPosition`` of its first
+    subblock *s*: that subblock may lie further down the stack (a plane missing in a
+    stitched scene), so its planes above the image's first are taken off at the z step.
+    None without a focus, or without a z step when one is needed."""
+    focus = quantity(tags.get("FocusPosition"), "micrometer", positive=False)
+    if focus is None:
+        return None
+    start = image._czi._dim_starts.get("Z", 0)
+    below = s.plane.get("Z", start) - start
+    if not below:
+        return focus
+    step = sizes.get("z")
+    if step is None:
+        return None
+    return Quantity(focus.value - below * step.to(focus.unit).value, focus.unit)
+
+
+def acquisition_time(tags: dict):
+    """The time a subblock's tags record it was taken at (``AcquisitionTime``), in UTC
+    when it names its offset; or None."""
+    try:
+        d = datetime.datetime.fromisoformat(tags["AcquisitionTime"])
+    except (KeyError, ValueError):
+        return None
+    if d.tzinfo is not None:
+        d = d.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return d
+
+
+def measured_step(image, fh, tags: dict):
+    """*image*'s time step (seconds) as taken: the ``AcquisitionTime`` of its first
+    subblock at its first and at its last timepoint apart, over the steps between them
+    (*tags*: the first one's).  None with one timepoint or without the times."""
+    t = image._plane_dims.index("T")
+    t0 = min(image._planes)[t]
+    t1 = max(key[t] for key in image._planes)
+    if t1 <= t0:
+        return None
+    last = image._planes[min(k for k in image._planes if k[t] == t1)].subblocks[0]
+    a = acquisition_time(tags)
+    b = acquisition_time(image._tags(last))
+    if a is None or b is None:
+        return None
+    return quantity((b - a).total_seconds() / (t1 - t0), "second")
+
+
+def plane_position(image, fh, root, key, sizes: dict, scene=None) -> tuple:
+    """``(position, tags)`` of the first pixel of *image*'s plane *key*, from the tags
+    of its first subblock drawn: its stage tags, else (*scene* None: not decided yet;
+    True) the scene's position as the centre of the whole scene (all its level-0 tiles;
+    as Bio-Formats places it); z its focus."""
+    s = image._planes[key].subblocks[0]
+    origin = image._plane_origin(key)
+    position, tags = {}, {}
+    if s.position >= 0:
+        tags = image._tags(s)
+        if scene is not True:
+            position = first_pixel_position(origin, position_from_tags(tags), s, sizes)
+    if not position and scene is not False:
+        tiles = [e for e in image._czi._level0 if e.series == s.series]
+        x0, y0 = min(e.x for e in tiles), min(e.y for e in tiles)
+        x1 = max(e.x + e.width for e in tiles)
+        y1 = max(e.y + e.height for e in tiles)
+        whole = replace(s, x=x0, y=y0, width=x1 - x0, height=y1 - y0)
+        position = first_pixel_position(origin, scene_position(root, s.series), whole, sizes)
+    focus = first_plane_focus(image, s, tags, sizes)
+    if position and focus is not None:
+        position["z"] = focus
+    return position, tags
+
+
+def plane_positions(image, fh, root):
+    """Where each timepoint's first plane lies (issue #40, point 6): *image*'s position
+    per timepoint, a ``PlanePositions`` over (t, c, z) with c and z of size 1; None for
+    an image without a position, or whose timepoints all lie at it.  Reads one
+    subblock's tags per timepoint."""
+    from .._metadata import per_timepoint
+    md = image.metadata
+    if not md.position or not image._planes:
+        return None
+    sizes = pixel_sizes(root)
+    first = min(image._planes)
+    # as the first timepoint was placed: by its stage tags, or by the scene
+    staged = bool(plane_position(image, fh, root, first, sizes, scene=False)[0])
+    t = image._plane_dims.index("T")
+    firsts: dict = {}
+    for key in sorted(image._planes):
+        firsts.setdefault(key[t], key)
+    timepoints = [{} for _ in range(image.shape[t])]
+    for at, key in firsts.items():
+        timepoints[at] = md.position if key == first else \
+            plane_position(image, fh, root, key, sizes, scene=not staged)[0]
+    return per_timepoint(md, timepoints)
+
+
 def czi_metadata(image, fh, root) -> Metadata:
     """*image*'s Metadata; *fh* an open handle of its file, *root* the
     file's XML metadata (or None)."""
@@ -243,18 +374,14 @@ def czi_metadata(image, fh, root) -> Metadata:
     # the first subblock drawn of the first plane
     first = image._planes[min(image._planes)].subblocks[0] if image._planes else None
     position = {}
-    if first is not None and first.position >= 0:
-        centre = position_from_tags(subblock_tags(fh, first.position))
-        position = first_pixel_position(image, centre, first, sizes)
-    if not position and first is not None:
-        # no stage position per subblock: the scene's, taken as the centre of
-        # the whole scene (all its level-0 tiles; as Bio-Formats places it)
-        tiles = [e for e in image._czi._level0 if e.series == first.series]
-        x0, y0 = min(e.x for e in tiles), min(e.y for e in tiles)
-        x1 = max(e.x + e.width for e in tiles)
-        y1 = max(e.y + e.height for e in tiles)
-        whole = replace(first, x=x0, y=y0, width=x1 - x0, height=y1 - y0)
-        position = first_pixel_position(image, scene_position(root, first.series), whole, sizes)
+    tags = {}
+    if first is not None:
+        position, tags = plane_position(image, fh, root, min(image._planes), sizes)
+    if "t" not in sizes:
+        # no Increment: the step measured, else the one the experiment set
+        q = (measured_step(image, fh, tags) if first is not None else None) or time_series_interval(root)
+        if q:
+            sizes["t"] = q
     ids = getattr(image, "_channel_ids", None)           # a part: the file's channels it holds
     if ids is not None:
         every = channels(root, 0, max(ids) + 1)

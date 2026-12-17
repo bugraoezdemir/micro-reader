@@ -278,7 +278,19 @@ class ModelImage(Image):
             coordinate_system=system_id(system) if system else None,
             channels=tuple(Channel(name=name, color=color, emission_wavelength=q(em), excitation_wavelength=q(ex))
                            for name, color, em, ex in found["channels"]),
-            index_values={n: Quantity(v, u) for n, v, u in found["index_values"]})
+            index_values={n: Quantity(v, u) for n, v, u in found["index_values"]},
+            stage_position={a: Quantity(v, u) for a, v, u in found["stage_position"]})
+
+    def _read_plane_positions(self):
+        """Each timepoint's position, from its first OME plane (the model's)."""
+        from .._metadata import per_timepoint
+        try:
+            found = self._file._model.image_metadata(self._k, True)
+        except ValueError as exc:
+            raise _rust_error.error(exc) from None
+        if not found or not found.get("timepoints"):
+            return None
+        return per_timepoint(self.metadata, [{a: Quantity(v, u) for a, v, u in p} for p in found["timepoints"]])
 
     def _member_paths(self) -> set:
         files = self._file._files

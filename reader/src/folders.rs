@@ -208,13 +208,21 @@ pub fn unrecognised(path: &Path) -> Error {
     Error::new(ErrorKind::Unsupported, format!("no micro-reader backend recognises {}", text(path)))
 }
 
-/// A folder's files and sub-folders (hidden ones left out), sorted by name.
+/// A folder's files and sub-folders (hidden ones left out), sorted by name. Listed once
+/// within a `ListingScope` (`text::listing`): opening a folder lists it here, and the
+/// owner rules and the format's checks list it again (a Harmony `Images` folder).
 fn listing(folder: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let io = |e: std::io::Error| Error::new(ErrorKind::Io, format!("{}: {e}", folder.display()));
+    let Some(listed) = micro_reader_formats::text::listing(folder) else {
+        // the system's reason, asked again
+        return Err(match std::fs::read_dir(folder) {
+            Err(e) => io(e),
+            Ok(_) => Error::new(ErrorKind::Io, format!("{}: cannot be listed", folder.display())),
+        });
+    };
     let mut entries: Vec<(String, PathBuf, bool, bool)> = Vec::new();
-    for e in std::fs::read_dir(folder).map_err(io)? {
-        let e = e.map_err(io)?;
-        let name = e.file_name().to_string_lossy().into_owned();
+    for (name, e) in listed.iter() {
+        let name = name.clone();
         let p = folder.join(e.file_name());
         // as Python's DirEntry.is_file / is_dir: a link counts as what it points to
         let (file, dir) = match e.file_type() {
@@ -499,6 +507,32 @@ mod tests {
         let mut said = Said::new();
         assert!(same_path(&folder_image(&dir, false, &mut said).unwrap(), &main));
         assert!(said.iter().any(|(k, t)| *k == "composite" && t.contains("MeasurementResultMIP.ome.xml")), "{said:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Within a `ListingScope` a folder's files and sub-folders are the ones listed first,
+    /// as the owner rules and the format's checks see them; outside one, the ones there
+    /// now. A folder that cannot be listed still says why.
+    #[test]
+    fn a_folder_is_listed_once_within_a_scope() {
+        let dir = std::env::temp_dir().join(format!("micro-reader-folder-listing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join(".hidden")).unwrap();
+        std::fs::write(dir.join("b.tif"), b"x").unwrap();
+        let names = |(files, folders): (Vec<PathBuf>, Vec<PathBuf>)| {
+            (files.iter().map(|p| name_of(p)).collect::<Vec<_>>(), folders.iter().map(|p| name_of(p)).collect::<Vec<_>>())
+        };
+        let before = (vec!["b.tif".to_string()], vec!["sub".to_string()]);
+        {
+            let _scope = micro_reader_formats::text::ListingScope::enter(1);
+            assert_eq!(names(listing(&dir).unwrap()), before);
+            std::fs::write(dir.join("a.tif"), b"x").unwrap();
+            assert_eq!(names(listing(&dir).unwrap()), before, "within the scope: listed once");
+        }
+        assert_eq!(names(listing(&dir).unwrap()), (vec!["a.tif".to_string(), "b.tif".to_string()], vec!["sub".to_string()]));
+        let e = listing(&dir.join("missing")).unwrap_err();
+        assert!(e.kind == ErrorKind::Io && e.message.contains("missing"), "{e:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

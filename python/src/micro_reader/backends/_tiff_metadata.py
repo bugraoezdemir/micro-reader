@@ -277,10 +277,16 @@ def _children(element, name: str) -> list:
 class _EtImage:
     """An OME ``Image`` element (ElementTree) as ``ome_image_metadata`` reads it."""
 
-    def __init__(self, element):
+    def __init__(self, element, well_sample=None):
         self._element = element
         pixels = _children(element, "Pixels")
         self._pixels = pixels[0] if pixels else None
+        #: the plate WellSample naming this Image (``ome_well_samples``), or None
+        self.well_sample = well_sample
+
+    def get(self, name, default=None):
+        """The Image element's attribute *name*, as ElementTree's ``get``."""
+        return self._element.get(name, default)
 
     @property
     def has_pixels(self) -> bool:
@@ -306,6 +312,16 @@ class _EtImage:
         return min(planes, key=lambda e: (int(e.get("TheT", 0)), int(e.get("TheZ", 0)),
                                           int(e.get("TheC", 0))))
 
+    def timepoint_planes(self) -> dict:
+        """TheT -> its first plane by (TheZ, TheC), the first of equals, when the planes
+        list more than one TheT; {} otherwise."""
+        found = {}
+        for e in _children(self._pixels, "Plane"):
+            t, at = int(e.get("TheT", 0)), (int(e.get("TheZ", 0)), int(e.get("TheC", 0)))
+            if t not in found or at < found[t][0]:
+                found[t] = (at, e)
+        return {t: e for t, (_at, e) in found.items()} if len(found) > 1 else {}
+
     def stamped(self, n_t: int):
         return _stamped_time_step(self._pixels, n_t)
 
@@ -314,8 +330,10 @@ class _RustImage:
     """An OME ``Image`` as the Rust model summarises it (``RustTiffFile.ome_summary``):
     the same reads as ``_EtImage``, done in Rust."""
 
-    def __init__(self, refs: list, pixels, attrs: dict = None):
+    def __init__(self, refs: list, pixels, attrs: dict = None, well_sample: dict = None):
         self._refs, self._px, self._attrs = refs, pixels, attrs or {}
+        #: its WellSample's position attributes ({PositionX, ...}), or None
+        self.well_sample = well_sample
 
     def get(self, name, default=None):
         """The Image element's attribute *name* (ID, Name), as ElementTree's ``get``."""
@@ -328,6 +346,9 @@ class _RustImage:
 
     def first_plane(self):
         return self._px[2]
+
+    def timepoint_planes(self) -> dict:
+        return dict(self._px[4]) if len(self._px) > 4 else {}
 
     def stamped(self, n_t: int):
         """``_stamped_time_step`` from the planes' stamps the summary lists."""
@@ -360,7 +381,7 @@ def _ome_images_rust(tif, cache: dict) -> bool:
     here = os.path.basename(tif.filehandle.path)
     names = {}
     images = []
-    for groups, refs, pixels, attrs in found_images:
+    for groups, refs, pixels, attrs, well_sample in found_images:
         first, starts = None, set()
         for name, ifds in groups:
             if name not in names:
@@ -370,7 +391,7 @@ def _ome_images_rust(tif, cache: dict) -> bool:
             if low == here.lower():
                 m = min(ifds)
                 first = m if first is None else min(first, m)
-        images.append((first, starts, _RustImage(refs, pixels, attrs)))
+        images.append((first, starts, _RustImage(refs, pixels, attrs, well_sample)))
     cache["ome"] = images
     cache["annotations"] = annotations
     return True
@@ -387,6 +408,7 @@ def _ome_images(tif, cache: dict) -> list:
         except ET.ParseError:
             root = None
         here = os.path.basename(tif.filehandle.path)
+        well_samples = ome_well_samples(root)
         for element in (root if root is not None else []):
             if _local(element.tag) != "Image":
                 continue
@@ -401,7 +423,7 @@ def _ome_images(tif, cache: dict) -> list:
                 if name.lower() != here.lower():
                     continue                           # planes in another file
                 first = ifd if first is None else min(first, ifd)
-            images.append((first, starts, element))
+            images.append((first, starts, _EtImage(element, well_samples.get(element.get("ID")))))
         cache["ome"] = images
     return cache["ome"]
 
@@ -462,6 +484,20 @@ def ome_annotations(root) -> dict:
             for e in (root.iter() if root is not None else []) if _local(e.tag) == "XMLAnnotation"}
 
 
+def ome_well_samples(root) -> dict:
+    """Image ID -> the plate WellSample element whose ImageRef names it (the first such),
+    of an OME root element (None: {}); Rust: ``omexml::summary``."""
+    found = {}
+    for ws in (root.iter() if root is not None else []):
+        if _local(ws.tag) != "WellSample":
+            continue
+        refs = _children(ws, "ImageRef")
+        image = refs[0].get("ID") if refs else None
+        if image is not None:
+            found.setdefault(image, ws)
+    return found
+
+
 def ome_image_metadata(element, shape: dict, n_channels: int, index: dict, annotations,
                        argb: bool = False):
     """The ``Metadata`` an OME ``Image`` element gives, or None without
@@ -516,10 +552,14 @@ def ome_image_metadata(element, shape: dict, n_channels: int, index: dict, annot
     first = im.first_plane()
     if first is not None:
         position = ome_plane_position(first, sizes, shape)
+    # without a plane position: its plate WellSample's, as recorded (Harmony's stitched
+    # images; which point of the image it is, and the y direction, are not stated)
+    stage = ome_xy(im.well_sample) if not position and im.well_sample is not None else {}
     return Metadata(pixel_sizes=sizes, position=position,
                     coordinate_system=STAGE if position else None,
                     channels=_channels(channels, n_channels),
-                    index_values=_ome_index_values(im, index, annotations))
+                    index_values=_ome_index_values(im, index, annotations),
+                    stage_position=stage)
 
 
 #: how far a declared time step may differ from the planes' stamps before a warning
@@ -556,15 +596,56 @@ def ome_plane_position(plane, sizes: dict, shape: dict) -> dict:
     from its PositionX / Y, which Bio-Formats writes as the field's centre
     (checked: an OME-TIFF it converted from a CZI gives the CZI's first pixel
     this way); unknown without a pixel size or a length unit (OME's
-    "reference frame")."""
+    "reference frame").  PositionZ is no part of it (spatial plan 4.6)."""
     position = {}
-    for axis, attr in (("x", "PositionX"), ("y", "PositionY")):
-        q = quantity(plane.get(attr), plane.get(attr + "Unit"), positive=False)
+    for axis, q in ome_xy(plane).items():
         size = sizes.get(axis)
-        if q and size and axis in shape:
+        if size and axis in shape:
             step = size.to(q.unit).value
             position[axis] = Quantity(q.value - (shape[axis] / 2 - 0.5) * step, q.unit)
     return position
+
+
+def ome_timepoints(im, sizes: dict, shape: dict) -> list:
+    """Each timepoint's position (``ome_plane_position`` of its first plane, {} where
+    none is listed) when the planes list more than one timepoint, [] otherwise (issue
+    #40, point 6); *im*: an ``_EtImage`` or ``_RustImage``.  Rust: in ``ome_image``."""
+    nt = shape.get("t", 1)
+    planes = im.timepoint_planes() if nt > 1 else {}
+    if not planes:
+        return []
+    found = [{} for _ in range(nt)]
+    for t, plane in planes.items():
+        if 0 <= t < nt:
+            found[t] = ome_plane_position(plane, sizes, shape)
+    return found
+
+
+def tiff_plane_positions(image, cache: dict):
+    """``PlanePositions`` per timepoint of an OME-TIFF image, from each timepoint's
+    first plane; None for other TIFFs, or when no timepoint lies elsewhere."""
+    from .._metadata import per_timepoint
+    if not image._tif.is_ome:
+        return None
+    element = _ome_image(image, cache)
+    if element is None:
+        return None
+    im = element if isinstance(element, (_EtImage, _RustImage)) else _EtImage(element)
+    if not im.has_pixels:
+        return None
+    meta = image.metadata
+    return per_timepoint(meta, ome_timepoints(im, meta.pixel_sizes, dict(zip(image.axes, image.shape))))
+
+
+def ome_xy(element) -> dict:
+    """{x, y} as an OME Plane's or WellSample's PositionX / Y (with their units) record
+    them; *element*: anything with ``get`` (an ElementTree element, the Rust model's dict)."""
+    found = {}
+    for axis, attr in (("x", "PositionX"), ("y", "PositionY")):
+        q = quantity(element.get(attr), element.get(attr + "Unit"), positive=False)
+        if q:
+            found[axis] = q
+    return found
 
 
 #: OME Modulo types with a physical value per index (D5) -> micro-reader axis

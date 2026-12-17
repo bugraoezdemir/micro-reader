@@ -41,6 +41,186 @@
   rounding). A `.lux.h5` opened alone (`multifile=False`) is placed the same way. Before,
   Luxendo files had no position.
 
+- **Stage coordinates kept as recorded for VSI, Viventis and Harmony stitched images**
+  (issue #40, point 9), in `Metadata.stage_position`: they have no position and no
+  coordinate system, because the formats don't say which point of the image they give.
+  - VSI: the stack's `RWC_FRAME_ORIGIN` (x, y).
+  - Viventis: the position's x, y and z from the acquisition's
+    `Settings/STAGE_PositionSettings.json`, found by the name before `_Settings` in the
+    image's `Name` in the companion OME-XML (`Position 2_Settings 2`), not in the folder
+    name, so a renamed folder keeps its position. The folder only locates the Settings
+    file.
+  - An OME-TIFF image with no position of its own (a Harmony stitched image): its
+    `WellSample`'s x and y.
+
+- **CZI: the time step, the stitched scene's position and the focus as z** (issue #40,
+  points 10, 9 and 6), where micro-reader had none.
+  - Time step: a tile scan records no `Dimensions/T/.../Increment`; the step is
+    measured instead, the `AcquisitionTime` of the image's first subblock at its first
+    and at its last timepoint apart over the steps between them. Without those times,
+    the interval the experiment set, of its activated `TimeSeriesSetup` (in seconds,
+    though ZEN shows 60 as 1 min); a setup that is not activated (every ZEN file has
+    one) gives none. `Increment`, which ZEN's stitching writes, still comes first.
+  - A scene stitched in ZEN has no stage tags; its `Scene/CenterPosition` places it,
+    as the centre of the whole scene, after `Positions/Position`. On the data of issue
+    #40 that is the centre of the two tiles of the tile scan it was stitched from.
+  - z: the focus of the image's first plane, on every placed image: the `FocusPosition`
+    of its first subblock, less one z step per plane that subblock lies below the first
+    (a stitched scene can lack its first plane). An unplaced image gets no z.
+
+- **`Image.plane_positions()`: where each plane lies, for a file that records a position
+  per plane** (issue #40, point 6). It gives a `PlanePositions`: one read-only float64
+  array over the image's plane axes, each of size 1 where the positions do not change
+  along it, then x, y and z, with their units and coordinate system. It is read only
+  when asked, and kept; `metadata.position` stays the first plane's. `None` when no
+  timepoint lies elsewhere than the first, and for every format but CZI, Harmony, Columbus,
+  OME-TIFF and OME companion sets so far.
+  - CZI: each timepoint's position, from the stage tags and the focus of the first
+    subblock of its first plane (one small read per timepoint). On the tile scan of issue
+    #40, tile 0 lies 0.5 µm further left at its second timepoint.
+  - Harmony and Columbus: each timepoint's field position, from the index's
+    `PositionX` / `PositionY` of its first plane and `PositionZ` of its plane (c 0, z 0),
+    relative to the well centre as `metadata.position`. The autofocus can move z from one
+    timepoint to the next.
+  - OME-TIFF and OME companion sets: each timepoint's x and y, from `PositionX` /
+    `PositionY` of its first `Plane` (lowest `TheZ`, then `TheC`), moved to the first pixel
+    as `metadata.position` is. `PositionZ` stays out, as it does of `metadata.position`. A
+    member file opened on its own takes its timepoints from its own planes.
+
+### Changed
+
+- **CZI: a tile whose stage moved between timepoints keeps its size** (issue #40, point 6).
+  An image whose every plane is one subblock (a camera frame), at different places in the
+  file's pixel coordinates, reads each plane in its own box, as large as the largest. Before,
+  one box around all planes grew by the stage's moves and filled the rest with 0: tile 0
+  of the tile scan of issue #40 was 1024 × 1026, and is now 1024 × 1024, as Bio-Formats
+  reads it. Its `origin`, `read_region` and `metadata.position` are the first plane's;
+  `plane_positions()` gives the others. A scene read as a mosaic keeps ZEN's one canvas,
+  and so do images with resolution levels.
+
+### Fixed
+
+- **Concurrent reads under a small decoding budget no longer hang** (micro-glancer on a
+  Columbus plate, 2026-12-15). The read engine reserved memory for a whole batch on the
+  calling thread, then waited for its thread pool. While a thread waits there, rayon
+  may run other parallel work on it, and that work may wait for a part running on
+  another thread. That part could in turn be waiting for the room the first thread's
+  reservation kept, so neither ever went on. Under microgate's budget, decoding gets 64 MB
+  when the read units are small, and one batch reserved up to 37 MB of it. Now each job
+  reserves only what it decodes, and only while it decodes it: a segment and its
+  compressed bytes, or a raw read buffer. Nothing is held while a thread waits for
+  other threads. The limit is kept as before. The Python route (`MICRO_READER_ROUTE=python`)
+  still reserves per batch.
+- **Harmony and Columbus pixel sizes are calibrated by the channel's `OrientationMatrix`**
+  (issue #40, point 7). The index gives each channel a matrix
+  `[[sx,0,0,tx],[0,sy,0,ty],[0,0,sz,tz]]`, and Harmony's stitched images scale the
+  `ImageResolutionX/Y` and the `PositionZ` step by its x, y and z scales. On the data of
+  issue #40 that is 1.186753 µm × 0.997233 = 1.183469 µm in x and y, and a 5 µm step ×
+  1.33 = 6.65 µm in z, as in Harmony's stitched OME-TIFF; before, micro-reader gave
+  1.186753 µm and 5 µm. A field's first pixel moves with its pixel size: its x and y are
+  its centre minus half the field at the calibrated size. Its z stays the first plane's
+  `PositionZ`. An index without a matrix, or with one that is not 3 × 3 or larger, keeps
+  the sizes it gives.
+- **`set_open_hdf5_files` bounds every HDF5 file the process keeps open** (issue #40,
+  point 3). It bounded the read engine's files only: the HDF5 model kept the files it
+  parsed open as well, up to 64 whatever the setting. A Luxendo experiment of 12 files
+  held all 12 after `open`, and 16-18 while reading at a limit of 4. The model now closes
+  its files once the file is open and once a read is planned (what it read from them
+  stays), so between reads only the engine's files are open, at most the limit; and it
+  parses at most that many at once. `File._open_members()` counts both. On that
+  experiment at a limit of 4: no file open after `open`, 4 at most while reading.
+  - The Python route (`MICRO_READER_FILE=python`) keeps the same number: it kept 64
+    whatever `set_open_hdf5_files` said. Its HDF5 reader also opened each file once per
+    thread that read it. It now reads at an offset (`os.pread`) through one handle every
+    thread shares, as the read engine does. Windows has no such reads, so there each
+    reading thread keeps its own handle, as in the read engine. On an experiment of 12
+    uncompressed files read on 8 threads at a limit of 4: 4 handles between reads, and at
+    most one per file a read uses while it runs (12 and 32 before).
+  - `micro_reader_core.open_hdf5_files()` gives the setting.
+- **A forked child reads** (issue #40, point 4). A child of `multiprocessing`'s "fork"
+  (Linux's default before Python 3.14) hung on its first read once the parent had read on
+  its decoding threads: it had the parent's thread pools, but not their threads. The read
+  engine makes a child its own pools (the parent's are left alone), KLB decodes on them
+  rather than on rayon's global pool, which a child cannot make again, and the Python
+  route's decode pool is made anew in the child (it hung there too, as on a KLB file). The
+  child can read a `File` the parent opened, or open its own, with any number of decode
+  threads. On the Python route a child also read a file its parent had read through the
+  parent's handle, whose file position the two processes share: when both read, each
+  moved the other's position, and a read got another place's bytes or ended early
+  (`CorruptFileError`). A child now opens its own handles.
+  - Fork while no read is running in the parent. A child forked during a read gets that
+    read's locks and memory reservation, but not the thread that would release them, so
+    its own reads can wait forever (the usage examples say so).
+
+### Faster
+
+- **A large CZI opens without reading every subblock header.** The check that each
+  directory entry points at its subblock (the repair of damaged files, MR28) read
+  every subblock's header before `open` returned, one after the other: 4 ms each on
+  NFS, 81 minutes for a 586 GB tile scan of 1.16 million subblocks. It opens in 15 s
+  now, its images listed.
+  - A file of more than 1024 full-resolution subblocks is checked at open on 64 of
+    them: the first and last by position, the others spread between them. A file
+    damaged there is recovered at open as before.
+  - Every subblock is checked when it is read, in the same read that finds its pixels:
+    the entry stored in its header must be the directory's. On the first that is not,
+    the file's directory is recovered as at open, and the read goes on where the
+    subblock really is, with the same `DamagedFileWarning`, said once, and
+    `File.damage` filled in.
+  - A subblock's tags (its stage position, focus and acquisition time, read for
+    `metadata`) are checked the same way, in the same read that finds them: an image
+    whose first subblock lies where the directory points at another subblock takes
+    its position and time step from its own subblock, not from that other one, and
+    the warning is given when its metadata is read.
+  - What a damaged file found only when read keeps: its resolution levels and a
+    mosaic's levels in the summary, which a file found damaged at open does not list.
+    A pyramid subblock that is not where its entry says is an error.
+  - Smaller files are checked whole at open, as before.
+
+- **CZI metadata is read from one parse of the file's XML**: each image's metadata
+  parsed the whole XML two to four times (pixel sizes, channels, the scene's position,
+  the time series' interval), so a file of many scenes spent most of its time there.
+  The XML is now parsed once, on first use, and its pixel sizes, scenes and plate
+  kept; a channel list is kept once made. The full-plate CZI of 1,200 images: every
+  image's metadata in 0.05 s instead of 38 s; a CZI of 500 scenes in 0.02 s instead of
+  8.3 s; 151 CZIs, 13,701 images: 0.8 s instead of 85 s. The metadata is unchanged
+  (compared image by image on all 151).
+- **Reads of a set of many files run in parallel** (a plate of one file per field, as
+  Columbus, InCell or MetaXpress write them). Each read that opened a file copied the
+  list of all the set's files and opened the file inside the set's lock, and each file
+  closed (the set keeps only a few open) made the decode cache look through every
+  segment it held, inside the cache's lock. Reads of different files waited for one
+  another at about 1 ms each. Now a read looks up only its file and opens it outside
+  the lock, and the cache forgets a file's segments only. On the Columbus plate of
+  10,640 files, one channel of a field on 16 threads: 0.19 ms instead of 1.0-1.6 ms
+  per field, close to opening, reading and decoding the file alone (0.13-0.16 ms).
+  micro-glancer shows the whole plate sharp in 15-18 s instead of 24-31 s.
+- **A large Harmony export opens in a quarter of the time, at half the memory.** An
+  export of 776 161 planes (a 594 MB `Index.xml`, every plane in one `Images` folder on
+  NFS) opened in 91-97 s at 13.5 GB; it now opens in 21 s at 7.1 GB, with the same
+  images and metadata (`reader/examples/dump.rs`, every image and the file).
+  - Within one `open`, each folder is listed once (`text::listing`, `ListingScope`, as
+    `HeadScope` keeps the heads): the Leica and Harmony owner rules and the plate's
+    check of its planes listed `Images` three times, 30-40 s each while it was written.
+  - The check of a plate's planes reads the file types of a large folder on several
+    threads (as many as the reader reads with, at most 32): an NFSv3 listing gives none,
+    so each entry asks the server, 47 s for that folder one after the other.
+  - The index's values are borrowed from the parsed XML instead of copied, a channel's
+    `Maps` values are looked up instead of copied into each of its planes, and fields and
+    planes are found through hash maps.
+
+- **`group_files` and opening a folder list each folder once too** (`ListingScope`).
+  - `group_files` keeps one scope for the whole call: its walk, the owner rules' name
+    checks and the opens of the index files it finds share each folder's listing.
+    Before, a Harmony export's `Images` folder was listed by the walk and again by each
+    index file opened over it.
+  - The walk takes an entry's type from the listing and follows only links to what they
+    point to: it asked the server for every file (a `stat` each, 776 161 for that
+    export).
+  - Opening a folder lists it once for its own files and for the owner rules and the
+    format's checks that follow; a CV7000 plate finds its correction files in the
+    listing its plane check made.
+
 ## 0.7.2 (2026-12-14)
 
 Released with micro-reader-core 0.2.2; micro-reader-codecs is unchanged (0.0.8). Requires

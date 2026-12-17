@@ -21,7 +21,8 @@ the index file: micro-reader reads the plate it describes.
   write): a field missing some reads them as zeros, a field missing all is
   left out, with one ``MissingImagesWarning`` (``_fileset.keep_fields``).
 - Metadata: pixel sizes (``ImageResolutionX/Y``; z from the planes'
-  ``PositionZ``, t from ``MeasurementTimeOffset``), channel names and
+  ``PositionZ``; all three calibrated by the channel's ``OrientationMatrix``,
+  ``_calibration``; t from ``MeasurementTimeOffset``), channel names and
   main excitation / emission wavelengths, and the position of the field's
   first pixel RELATIVE TO ITS WELL'S CENTRE (``_HarmonyImage._field_position``).
 - Coordinate systems: one per well (``well-B2``; plan 4.9), since positions
@@ -38,9 +39,12 @@ the measurement folder and the measurement folder itself are parts of
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import xml.etree.ElementTree as ET
+
+import numpy as np
 
 from .. import _routes
 from .. import _parts
@@ -213,6 +217,36 @@ def _value(e, name, positive=True):
     return quantity(child.text, child.get("Unit"), positive=positive)
 
 
+def _calibration(e) -> tuple:
+    """How much the channel's ``OrientationMatrix`` stretches x, y and z: the
+    length of each of its first three columns (the absolute diagonal for
+    Harmony's ``[[sx,0,0,tx],[0,sy,0,ty],[0,0,sz,tz]]``).  Harmony's stitched
+    images have their pixel sizes calibrated so (micro-reader issue #40, point
+    7: 1.186753 um x 0.997233, a 5 um z step x 1.33).  1 for every axis
+    without a readable matrix."""
+    none = (1.0, 1.0, 1.0)
+    text = None if e is None else _text(e, "OrientationMatrix")
+    if not text:
+        return none
+    try:
+        rows = json.loads(text)
+    except ValueError:
+        return none
+    # the first three cells of the first three rows, as the Rust model reads them
+    if not (isinstance(rows, list) and len(rows) >= 3 and
+            all(isinstance(r, list) and len(r) >= 3 for r in rows[:3])):
+        return none
+    try:
+        s = np.linalg.norm(np.array([r[:3] for r in rows[:3]], dtype=float), axis=0)
+    except (ValueError, TypeError):
+        return none
+    return tuple(float(v) for v in s) if np.all(np.isfinite(s) & (s > 0)) else none
+
+
+def _scaled(q, by):
+    return None if q is None else quantity(q.value * by, q.unit)
+
+
 class _HarmonyImage(PlaneImage):
     """One field; metadata from its planes' ``<Image>`` entries."""
 
@@ -239,11 +273,12 @@ class _HarmonyImage(PlaneImage):
 
     def _read_metadata(self):
         first = self._entry()
-        sizes = {axis: _value(first, name) for axis, name in
-                 (("x", "ImageResolutionX"), ("y", "ImageResolutionY"))}
+        sx, sy, sz = _calibration(first)
+        sizes = {axis: _scaled(_value(first, name), s) for axis, name, s in
+                 (("x", "ImageResolutionX", sx), ("y", "ImageResolutionY", sy))}
         nt, nc, nz = self.shape[:3]
         if nz > 1:
-            sizes["z"] = self._step("PositionZ", (0, 0, 0), (0, 0, 1), True)
+            sizes["z"] = _scaled(self._step("PositionZ", (0, 0, 0), (0, 0, 1), True), sz)
         if nt > 1:
             sizes["t"] = self._step("MeasurementTimeOffset", (0, 0, 0), (1, 0, 0), False)
         channels = []
@@ -258,7 +293,26 @@ class _HarmonyImage(PlaneImage):
                         coordinate_system=self._system if position else None,
                         channels=tuple(channels))
 
-    def _field_position(self, e, sizes) -> dict:
+    def _read_plane_positions(self):
+        """Each timepoint's position (issue #40, point 6: autofocus moves z from one
+        timepoint to the next): its first plane's x and y, its plane (c 0, z 0)'s z; None
+        when no timepoint lies elsewhere."""
+        from .._metadata import per_timepoint
+        nt = self.shape[0]
+        if nt < 2:
+            return None
+        sizes = self.metadata.pixel_sizes
+        timepoints = []
+        for t in range(nt):
+            e = self._entry(t=t)
+            if e is None:
+                timepoints.append({})
+                continue
+            z0 = self._entry(t=t, c=0, z=0)
+            timepoints.append(self._field_position(e, sizes, e if z0 is None else z0))
+        return per_timepoint(self.metadata, timepoints)
+
+    def _field_position(self, e, sizes, z0=None) -> dict:
         """The centre of the field's first pixel, relative to the WELL centre
         (Harmony gives no stage coordinates): ``PositionX`` / ``PositionY`` are
         the field's centre with y up (the index's ``OrientationMatrix``
@@ -274,7 +328,7 @@ class _HarmonyImage(PlaneImage):
                 continue
             px = px.to(q.unit)
             out[axis] = quantity(sign * q.value - (n - 1) / 2 * px.value, q.unit, positive=False)
-        plane0 = self._entry(t=0, c=0, z=0)
+        plane0 = self._entry(t=0, c=0, z=0) if z0 is None else z0
         z = _value(e if plane0 is None else plane0, "PositionZ", positive=False)
         if z is not None:
             out["z"] = z

@@ -71,7 +71,7 @@ mod vms;
 mod vsi;
 
 pub use micro_reader_formats::error::{Error, ErrorKind, Result};
-pub use micro_reader_formats::model::{Category, Channel, DType, Metadata, Quantity, Warning};
+pub use micro_reader_formats::model::{Category, Channel, DType, Metadata, PlanePositions, Quantity, Warning};
 pub use micro_reader_formats::spatial::{self, Acquisition, CoordinateSystem, Endpoint, Plate, Transform,
                                         Transformation, Well};
 
@@ -213,6 +213,13 @@ pub trait FormatFile: Send + Sync {
             out: &mut [u8]) -> Result<()>;
     /// The file is closed: let go of what it holds in the engine.
     fn close(&self, engine: &Engine);
+    /// Where each plane of image `image` lies, for a file that records a position per
+    /// plane ([`PlanePositions`]; issue #40, point 6). Read only when asked. None by
+    /// default: the image's `Metadata::position` holds for every plane, as far as the
+    /// format reads.
+    fn plane_positions(&self, _image: usize) -> Result<Option<PlanePositions>> {
+        Ok(None)
+    }
     /// The shared coordinate systems the file's positions are in (plan 4.2), declared
     /// from what opening read, never from an image's metadata; `Metadata::coordinate_system`
     /// is an index into them. None by default.
@@ -324,6 +331,11 @@ pub trait FormatFile: Send + Sync {
     /// What the format says of the file beyond the common model. None by default.
     fn file_facts(&self) -> FileFacts {
         FileFacts::default()
+    }
+    /// What reads found since the last call that warns, once (a CZI whose directory a
+    /// read found damaged: a large one is checked on a sample at open). None by default.
+    fn late_warnings(&self) -> Vec<crate::Warning> {
+        Vec::new()
     }
 }
 
@@ -577,6 +589,9 @@ impl Reader {
         // an independent file: every multi-file reader asked for this one file alone
         let options = if options.independent_files { OpenOptions { multifile: false, ..options } } else { options };
         let _heads = HeadScope::enter();
+        // each folder listed once: the owner rules and the format's checks share it
+        // (a large folder's file types are read on at most the reader's threads)
+        let _listings = micro_reader_formats::text::ListingScope::enter(self.threads);
         let mut said = folders::Said::new();
         let main = match &options.backend {
             Some(_) => given.to_path_buf(),
@@ -1198,6 +1213,21 @@ impl File {
         Ok(levels::scaled(md, &info.levels[0].shape, &lv.shape))
     }
 
+    /// Where each plane of image `image` lies (its full resolution's, which every level
+    /// keeps, as it keeps `Metadata::position`), for a file that records a position per
+    /// plane; None when the image's position holds for every plane, as far as the format
+    /// reads. Over the image's stored plane axes ([`PlanePositions::axes`]), read only
+    /// when asked.
+    pub fn plane_positions(&self, image: usize) -> Result<Option<PlanePositions>> {
+        self.image(image)?;
+        let found = match &self.sources[image] {
+            lambda::Source::One(k) => self.inner.plane_positions(*k)?,
+            lambda::Source::Bands(_) => None,
+        };
+        // as `checked_metadata`: a position only in a nominal system the file declares
+        Ok(found.filter(|p| p.coordinate_system.is_none_or(|s| self.systems.get(s).is_some_and(|s| !s.estimated))))
+    }
+
     /// Image `image`'s metadata, its channels the folded ones (samples folded into c, as
     /// [`File::images`] lists the image).
     pub fn metadata(&self, image: usize) -> Result<Metadata> {
@@ -1534,6 +1564,11 @@ impl File {
     /// report, an HDF5 file's link files).
     pub fn file_facts(&self) -> FileFacts {
         self.inner.file_facts()
+    }
+
+    /// What reads found that warns, once (`FormatFile::late_warnings`): said after reads.
+    pub fn late_warnings(&self) -> Vec<Warning> {
+        self.inner.late_warnings()
     }
 
     /// Where the rectangle of `height` x `width` pixels at (`y`, `x`) in the file's own

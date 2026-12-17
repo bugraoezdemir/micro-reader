@@ -1,6 +1,7 @@
 //! Text and file-name helpers the formats share: Python's repr of a string (messages
-//! quote paths and values as the Python reader does) and `_parts.find` (a file a format
-//! names, found apart from letter case).
+//! quote paths and values as the Python reader does), `_parts.find` (a file a format
+//! names, found apart from letter case) and `datetime.fromisoformat` (the time stamps
+//! CV7000 and CZI measure their time steps from).
 
 use std::path::{Path, PathBuf};
 
@@ -84,19 +85,94 @@ impl Found {
     }
 }
 
+/// A folder's entries: each name (lossy) and its `DirEntry`, whose file type costs nothing
+/// more where the listing gives it.
+pub type Listing = Vec<(String, std::fs::DirEntry)>;
+
+thread_local! {
+    /// The folders listed within one `open` (`ListingScope`), by absolute path; None: the
+    /// folder could not be listed.
+    static LISTINGS: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, Option<std::sync::Arc<Listing>>>>> =
+        const { std::cell::RefCell::new(None) };
+    /// The threads a check of a listing may use within the scope (`ListingScope::enter`);
+    /// 1 outside one.
+    static LISTING_THREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
+}
+
+/// Within one `open`: each folder is listed once, however many owner rules and existence
+/// checks ask about it. A Harmony export keeps every plane in one `Images` folder (half a
+/// million files), and its index was looked up there by the Leica and Harmony owner rules
+/// and its planes checked there again: three listings of 30-40 s each on NFS (2026-12).
+/// Nested scopes share the outermost one, as `HeadScope` does.
+pub struct ListingScope {
+    outermost: bool,
+}
+
+impl ListingScope {
+    /// `threads`: the most threads a check of a listing may use within the scope (the
+    /// reader's own setting, `Reader::threads`); a nested scope keeps the outermost's.
+    pub fn enter(threads: usize) -> Self {
+        let outermost = LISTINGS.with(|l| {
+            let mut l = l.borrow_mut();
+            let first = l.is_none();
+            if first {
+                *l = Some(Default::default());
+            }
+            first
+        });
+        if outermost {
+            LISTING_THREADS.with(|t| t.set(threads.max(1)));
+        }
+        Self { outermost }
+    }
+}
+
+impl Drop for ListingScope {
+    fn drop(&mut self) {
+        if self.outermost {
+            LISTINGS.with(|l| *l.borrow_mut() = None);
+            LISTING_THREADS.with(|t| t.set(1));
+        }
+    }
+}
+
+/// The most threads a check of a listing may use: the outermost `ListingScope`'s, 1
+/// outside one.
+pub fn listing_threads() -> usize {
+    LISTING_THREADS.with(std::cell::Cell::get)
+}
+
+/// `folder`'s entries (`""`: the current folder), None when it cannot be listed: listed
+/// once within a `ListingScope`, else every time.
+pub fn listing(folder: &Path) -> Option<std::sync::Arc<Listing>> {
+    let dir = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+    let key = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if let Some(found) = LISTINGS.with(|l| l.borrow().as_ref().and_then(|m| m.get(&key).cloned())) {
+        return found;
+    }
+    let found = std::fs::read_dir(dir).ok().map(|rd| {
+        std::sync::Arc::new(rd.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e)).collect::<Listing>())
+    });
+    LISTINGS.with(|l| {
+        if let Some(m) = l.borrow_mut().as_mut() {
+            m.insert(key, found.clone());
+        }
+    });
+    found
+}
+
 /// `_parts.find`: `name` in `folder`, the exact name, else the one entry whose name
 /// differs only in letter case.
 pub fn find(folder: &Path, name: &str) -> Found {
-    let Ok(rd) = std::fs::read_dir(if folder.as_os_str().is_empty() { Path::new(".") } else { folder }) else {
+    let Some(entries) = listing(folder) else {
         let exact = folder.join(name);
         return if exact.exists() { Found::File(exact) } else { Found::None };
     };
-    let entries: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    if entries.iter().any(|e| e == name) {
+    if entries.iter().any(|(e, _)| e == name) {
         return Found::File(folder.join(name));
     }
     let lower = name.to_lowercase();
-    let mut matches: Vec<String> = entries.into_iter().filter(|e| e.to_lowercase() == lower).collect();
+    let mut matches: Vec<String> = entries.iter().filter(|(e, _)| e.to_lowercase() == lower).map(|(e, _)| e.clone()).collect();
     match matches.len() {
         0 => Found::None,
         1 => Found::File(folder.join(&matches[0])),
@@ -301,4 +377,114 @@ pub fn json_without_non_finite(text: &str) -> std::borrow::Cow<'_, str> {
     }
     out.push_str(&text[start..]);
     std::borrow::Cow::Owned(out)
+}
+
+/// Python's `datetime.fromisoformat` as microseconds since 1970 (UTC when the time names
+/// its offset), or None.
+pub fn iso_micros(v: &str) -> Option<i64> {
+    let v = v.trim();
+    let (date, rest) = if v.len() > 10 && matches!(v.as_bytes()[10], b'T' | b' ') { (&v[..10], &v[11..]) } else { (v, "") };
+    let d: Vec<&str> = date.split('-').collect();
+    if d.len() != 3 || d[0].len() != 4 || d[1].len() != 2 || d[2].len() != 2 {
+        return None;
+    }
+    let (y, mo, day): (i64, i64, i64) = (d[0].parse().ok()?, d[1].parse().ok()?, d[2].parse().ok()?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // the time and its offset
+    let (time, offset) = match rest.find(['+', '-', 'Z']) {
+        Some(k) => (&rest[..k], &rest[k..]),
+        None => (rest, ""),
+    };
+    let mut secs = 0i64;
+    let mut micros = 0i64;
+    if !time.is_empty() {
+        let (hms, frac) = match time.split_once(['.', ',']) {
+            Some((a, b)) => (a, b),
+            None => (time, ""),
+        };
+        let t: Vec<&str> = hms.split(':').collect();
+        let h: i64 = t.first()?.parse().ok()?;
+        let mi: i64 = t.get(1).map_or(Some(0), |s| s.parse().ok())?;
+        let s: i64 = t.get(2).map_or(Some(0), |s| s.parse().ok())?;
+        if h > 23 || mi > 59 || s > 59 || t.len() > 3 {
+            return None;
+        }
+        secs = h * 3600 + mi * 60 + s;
+        if !frac.is_empty() {
+            if !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let six: String = frac.chars().chain(std::iter::repeat('0')).take(6).collect();
+            micros = six.parse().ok()?;
+        }
+    }
+    let off = match offset {
+        "" => 0,
+        "Z" => 0,
+        o => {
+            let sign = if o.starts_with('-') { -1 } else { 1 };
+            let body = o[1..].replace(':', "");
+            if body.len() < 4 {
+                return None;
+            }
+            sign * (body[..2].parse::<i64>().ok()? * 3600 + body[2..4].parse::<i64>().ok()? * 60)
+        }
+    };
+    // days since 1970-01-01 (proleptic Gregorian)
+    let (yy, mm) = if mo <= 2 { (y - 1, mo + 9) } else { (y, mo - 3) };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * mm + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(((days * 86400 + secs - off) * 1_000_000) + micros)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    fn names(folder: &Path) -> BTreeSet<String> {
+        listing(folder).expect("listed").iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// Within a scope a folder is listed once, nested scopes share the outermost one (its
+    /// threads too), and after the scope it is listed again; outside one, every time.
+    #[test]
+    fn a_folder_is_listed_once_within_a_scope() {
+        let dir = std::env::temp_dir().join(format!("mr-listing-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let add = |name: &str| std::fs::write(dir.join(name), b"x").unwrap();
+        add("a");
+        assert_eq!(listing_threads(), 1);
+        assert_eq!(names(&dir), set(&["a"]));
+        add("b");
+        assert_eq!(names(&dir), set(&["a", "b"]), "outside a scope: listed every time");
+        {
+            let _outer = ListingScope::enter(4);
+            assert_eq!(listing_threads(), 4);
+            let first = listing(&dir).unwrap();
+            add("c");
+            {
+                let _inner = ListingScope::enter(2);
+                assert_eq!(listing_threads(), 4, "a nested scope keeps the outermost's threads");
+                assert!(Arc::ptr_eq(&first, &listing(&dir).unwrap()), "a nested scope shares the listing");
+            }
+            assert!(Arc::ptr_eq(&first, &listing(&dir).unwrap()), "the outer scope outlives the nested one");
+            assert_eq!(names(&dir), set(&["a", "b"]), "within the scope: listed once");
+            assert!(listing(&dir.join("missing")).is_none());
+        }
+        assert_eq!(listing_threads(), 1);
+        assert_eq!(names(&dir), set(&["a", "b", "c"]), "after the scope: listed again");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

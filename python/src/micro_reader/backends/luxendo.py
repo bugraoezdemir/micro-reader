@@ -44,7 +44,8 @@ The spec fixes the places, not the names::
 - Pixel sizes, channel names and wavelengths as one ``.lux.h5`` gives them
   (``hdf5``); the time step from the first and last stack's time stamps; the place
   from the JSON's ``affine_to_sample``, all of it, in the system ``sample``.
-- The ``.lux.h5`` files are opened when read, at most ``OPEN_FILES`` at once.
+- The ``.lux.h5`` files are opened when read, at most ``open_files()`` kept open
+  between reads.
 """
 from __future__ import annotations
 
@@ -79,10 +80,25 @@ STATED_STACK = re.compile(r"^\s*(\d+)(?:-x(\d+)-y(\d+))?\s*$", re.IGNORECASE)
 MAIN_FILES = ("main_raw.lux.h5", "main_processed.lux.h5", "main.lux.h5")
 #: link files in the experiment folder (and Imaris ones in ims/stacks/)
 LINK_SUFFIXES = (".ims", ".h5", ".xml")
-#: .lux.h5 files kept open at once (a long time series has thousands)
-OPEN_FILES = 64
+#: .lux.h5 files kept open at once (a long time series has thousands): None follows the
+#: process setting, ``micro_reader_core.set_open_hdf5_files`` (issue #40, point 3)
+OPEN_FILES = None
+#: that setting's default, for a micro-reader-core without ``open_hdf5_files``
+DEFAULT_OPEN_FILES = 64
 #: groups looked at in a link file before giving up (a link file is small)
 MAX_LINK_GROUPS = 1_000_000
+
+
+def open_files() -> int:
+    """The .lux.h5 files kept open between reads: ``OPEN_FILES``, else the process
+    setting the Rust route uses too (``micro_reader_core.set_open_hdf5_files``)."""
+    if OPEN_FILES is not None:
+        return OPEN_FILES
+    try:
+        from micro_reader_core import open_hdf5_files
+    except ImportError:                             # a core older than 0.2.3
+        return DEFAULT_OPEN_FILES
+    return open_hdf5_files()
 
 
 # -- which files belong ------------------------------------------------------------
@@ -406,7 +422,8 @@ class _Files:
     def __init__(self, reader: _hdf5.ChunkReader, limit: Optional[int] = None):
         self._h5py = _hdf5.h5py_module("reading Luxendo experiments")
         self._reader = reader
-        self._limit = OPEN_FILES if limit is None else limit
+        #: None: open_files(), read at every eviction (the setting may change)
+        self._limit = limit
         self._open: OrderedDict = OrderedDict()
         self._use: dict = {}
         self._checked: set = set()
@@ -440,8 +457,9 @@ class _Files:
             self._evict()
 
     def _evict(self) -> None:
+        limit = open_files() if self._limit is None else self._limit
         for path in list(self._open):
-            if len(self._open) <= self._limit:
+            if len(self._open) <= limit:
                 return
             if self._use.get(path, 0) == 0:
                 h5 = self._open.pop(path)

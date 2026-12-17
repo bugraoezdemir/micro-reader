@@ -458,11 +458,19 @@ impl FormatFile for TiffFile {
         // the model names the system ("stage", "slide"); its index among the declared ones
         let coordinate_system = m.system.and_then(|s| self.coordinate_systems().iter().position(|c| c.id == s));
         Ok(Metadata { pixel_sizes: m.pixel_sizes, channels: m.channels, position: m.position,
-                      index_values: m.index_values, coordinate_system,
+                      index_values: m.index_values, coordinate_system, stage_position: m.stage_position,
                       // the planes' time stamps against the declared step (Python warns it
                       // when it reads the metadata)
                       warnings: m.warnings.into_iter().map(|t| crate::Warning::new(crate::Category::User, t)).collect(),
                       ..Default::default() })
+    }
+
+    /// Each timepoint's position, from its first OME Plane (issue #40, point 6).
+    fn plane_positions(&self, image: usize) -> Result<Option<crate::PlanePositions>> {
+        let Some(m) = self.model.metadata(self.listed[image], true)? else { return Ok(None) };
+        let Some(mut p) = crate::PlanePositions::per_timepoint(&m.position, &m.timepoints) else { return Ok(None) };
+        p.coordinate_system = m.system.and_then(|s| self.coordinate_systems().iter().position(|c| c.id == s));
+        Ok(Some(p))
     }
 
     /// The plate its OME-XML describes (`put_plate`); none otherwise.

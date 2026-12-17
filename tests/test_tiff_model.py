@@ -288,6 +288,35 @@ def test_ome_metadata_and_its_warning(tmp_path, monkeypatch, increment):
     assert bool(wb) is (increment != 2.0)
 
 
+def test_an_ome_tiff_whose_stage_moves_has_plane_positions(tmp_path, monkeypatch):
+    """Issue #40, point 6: each timepoint's position, from its first Plane (PositionX / Y,
+    the field's centre, moved to the first pixel), the same on both routes; None when no
+    timepoint lies elsewhere."""
+    data = RNG.integers(0, 255, (3, 2, 16, 20), dtype="u1")                 # TCYX
+
+    def write(path, xs, ys):
+        planes = {"PositionX": xs, "PositionXUnit": ["µm"] * 6, "PositionY": ys, "PositionYUnit": ["µm"] * 6}
+        tifffile.imwrite(path, data, ome=True, metadata={
+            "axes": "TCYX", "PhysicalSizeX": 0.5, "PhysicalSizeY": 0.5, "PhysicalSizeXUnit": "µm",
+            "PhysicalSizeYUnit": "µm", "Plane": planes})
+    moving, still = tmp_path / "moving.ome.tif", tmp_path / "still.ome.tif"
+    write(moving, [100.0, 100.0, 102.0, 102.0, 105.0, 105.0], [-50.0] * 4 + [-49.0] * 2)
+    write(still, [100.0] * 6, [-50.0] * 6)
+    x0, y0 = 100.0 - (20 / 2 - 0.5) * 0.5, -50.0 - (16 / 2 - 0.5) * 0.5
+    for route in ("python", "rust"):
+        f, _ = _open(moving, route, monkeypatch)
+        with f:
+            p = f.images[0].plane_positions()
+            assert (p.axes, p.coordinates, p.coordinate_system) == ("tcz", "xy", "stage")
+            assert p.values.shape == (3, 1, 1, 2)
+            np.testing.assert_allclose(p.values[:, 0, 0], [[x0, y0], [x0 + 2, y0], [x0 + 5, y0 + 1]])
+            assert p.at(t=2)["x"].value == pytest.approx(x0 + 5)
+            assert p.at(t=0) == f.images[0].metadata.position
+        f, _ = _open(still, route, monkeypatch)
+        with f:
+            assert f.images[0].plane_positions() is None
+
+
 def test_the_rust_route_needs_no_tifffile(tmp_path, monkeypatch):
     """Workplan MR56 stage 6: with tifffile not installed (None in sys.modules), files open
     and read on the Rust model; a compression only tifffile decodes is refused by name on

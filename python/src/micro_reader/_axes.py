@@ -274,6 +274,10 @@ class AxesImage(Image):
         n = self.source.shape[self._names.index("c")] if "c" in self._names else 1
         return replace(meta, channels=folded_channels(meta.channels, n, self._samples))
 
+    def plane_positions(self):
+        """The native image's: over its own plane axes (``PlanePositions.axes``)."""
+        return self.source.plane_positions()
+
     @property
     def resolutions(self) -> list:
         """The native image's pyramid, each level with these axes."""

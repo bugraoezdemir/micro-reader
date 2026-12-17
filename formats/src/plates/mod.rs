@@ -74,18 +74,40 @@ impl Files {
         if cfg!(windows) { name.to_lowercase() } else { name.to_string() }
     }
 
+    /// Each entry's key and whether `is_file` must look at it (a link, a folder: true);
+    /// an entry whose file type cannot be read is left out. Where the listing gives no
+    /// file type (NFSv3), each entry asks the server (60 us): a Harmony `Images` folder
+    /// of 776 161 planes took 47 s (2026-12-16), so a large folder is typed on several
+    /// threads: as many as the open's `ListingScope` allows (the reader's), at most 32.
+    fn kinds(entries: &[(String, std::fs::DirEntry)]) -> std::collections::HashMap<String, bool> {
+        Files::kinds_on(entries, crate::text::listing_threads().min(32), 8192)
+    }
+
+    /// `kinds` on up to `threads` threads for a folder of more than `serial` entries.
+    fn kinds_on(entries: &[(String, std::fs::DirEntry)], threads: usize, serial: usize)
+                -> std::collections::HashMap<String, bool> {
+        let kind = |(name, e): &(String, std::fs::DirEntry)| {
+            let t = e.file_type().ok()?;
+            // a link is followed by is_file below (false: a plain file)
+            Some((Files::key(name), t.is_symlink() || !t.is_file()))
+        };
+        if entries.len() <= serial || threads <= 1 {
+            return entries.iter().filter_map(kind).collect();
+        }
+        std::thread::scope(|s| {
+            let parts: Vec<_> = entries.chunks(entries.len().div_ceil(threads))
+                .map(|part| s.spawn(move || part.iter().filter_map(kind).collect::<Vec<_>>()))
+                .collect();
+            parts.into_iter().flat_map(|p| p.join().expect("a thread typing a folder's entries panicked")).collect()
+        })
+    }
+
     /// `os.path.isfile(path)`.
     pub fn is_file(&mut self, path: &Path) -> bool {
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return path.is_file() };
         let listing = self.folders.entry(folder.to_path_buf()).or_insert_with(|| {
-            let dir = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
-            std::fs::read_dir(dir).ok().map(|rd| {
-                rd.flatten().filter_map(|e| {
-                    let t = e.file_type().ok()?;
-                    // a link is followed by is_file below (false: a plain file)
-                    Some((Files::key(&e.file_name().to_string_lossy()), t.is_symlink() || !t.is_file()))
-                }).collect()
-            })
+            // listed once per open (`text::listing`): the owner rules list it too
+            crate::text::listing(folder).map(|entries| Files::kinds(&entries))
         });
         match listing {
             None => path.is_file(),
@@ -398,5 +420,34 @@ mod tests {
         let ((r, c), w) = layout(1, 4, &[(2, 5)], "x");
         assert_eq!((r, c), (3, 6));
         assert!(w.unwrap().contains("wells C6 hold images"));
+    }
+
+    /// A folder's file types read on several threads are the ones read on one: every
+    /// file, and a folder marked for `is_file` to look at.
+    #[test]
+    fn a_folder_is_typed_the_same_on_several_threads() {
+        let dir = std::env::temp_dir().join(format!("mr-files-kinds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for k in 0..37 {
+            std::fs::write(dir.join(format!("plane {k}.tiff")), b"x").unwrap();
+        }
+        let entries = crate::text::listing(&dir).unwrap();
+        let one = Files::kinds_on(&entries, 1, 0);
+        assert_eq!(one.len(), 38);
+        assert!(one[&Files::key("sub")]);
+        assert!(!one[&Files::key("plane 0.tiff")]);
+        for threads in [2, 3, 8, 64] {
+            assert_eq!(Files::kinds_on(&entries, threads, 0), one, "{threads} threads");
+        }
+        // a folder no larger than `serial` stays on one thread, with the same result
+        assert_eq!(Files::kinds_on(&entries, 8, 8192), one);
+        // outside a ListingScope a listing is checked on one thread
+        assert_eq!(crate::text::listing_threads(), 1);
+        let mut files = Files::default();
+        assert!(files.is_file(&dir.join("plane 36.tiff")));
+        assert!(!files.is_file(&dir.join("sub")));
+        assert!(!files.is_file(&dir.join("plane 37.tiff")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -197,6 +197,69 @@ pub struct Metadata {
     pub warnings: Vec<Warning>,
 }
 
+/// Where each plane's first pixel lies (issue #40, point 6): `Metadata::position` per
+/// plane, for a file that records a position per plane, not only per image (a CZI
+/// tile whose stage moves between timepoints). Read only when asked: it may cost a
+/// read per plane.
+///
+/// One array over the image's plane axes (those before y and x), each of size 1 where
+/// the positions do not change along it, then the coordinates: a tile scan's T x 1 x 1
+/// x 3. The planes at index 0 hold `Metadata::position`; NaN where a plane records none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanePositions {
+    /// the plane axes, in the image's order ("tcz")
+    pub axes: String,
+    /// along each of `axes`: the image's size, or 1 where the positions do not change
+    pub shape: Vec<usize>,
+    /// the coordinates, as `Metadata::position` has them, with their units
+    pub coordinates: Vec<(char, &'static str)>,
+    /// C order over `shape`, then `coordinates`
+    pub values: Vec<f64>,
+    /// as `Metadata::coordinate_system`
+    pub coordinate_system: Option<usize>,
+}
+
+impl PlanePositions {
+    /// Positions per timepoint (over (t, c, z), c and z of size 1) from each timepoint's
+    /// position (empty: none recorded), in the coordinates and units of the image's
+    /// `position`. None when the image has no position, or when no timepoint lies
+    /// elsewhere: `position` then holds for every plane. `coordinate_system` is left
+    /// None, for the caller.
+    pub fn per_timepoint(position: &[(char, Quantity)], timepoints: &[Vec<(char, Quantity)>]) -> Option<Self> {
+        if position.is_empty() || timepoints.len() < 2 {
+            return None;
+        }
+        let coordinates: Vec<(char, &'static str)> = position.iter().map(|(a, q)| (*a, q.unit)).collect();
+        let mut values = vec![f64::NAN; timepoints.len() * coordinates.len()];
+        for (t, found) in timepoints.iter().enumerate() {
+            for (k, (a, unit)) in coordinates.iter().enumerate() {
+                if let Some(v) = found.iter().find(|(b, _)| b == a).and_then(|(_, q)| crate::units::to(*q, unit)) {
+                    values[t * coordinates.len() + k] = v.value;
+                }
+            }
+        }
+        let first: Vec<f64> = coordinates.iter().map(|(a, unit)| position.iter().find(|(b, _)| b == a)
+            .and_then(|(_, q)| crate::units::to(*q, unit)).map_or(f64::NAN, |q| q.value)).collect();
+        if values.chunks(coordinates.len()).all(|row| row.iter().zip(&first).all(|(v, f)| v == f || v.is_nan())) {
+            return None;
+        }
+        Some(PlanePositions { axes: "tcz".to_string(), shape: vec![timepoints.len(), 1, 1], coordinates, values,
+                              coordinate_system: None })
+    }
+
+    /// The positions of plane `at` (an index along each of `axes`; along an axis of
+    /// size 1 any index is that one entry).
+    pub fn at(&self, at: &[usize]) -> Vec<(char, Quantity)> {
+        let mut k = 0;
+        for (n, i) in self.shape.iter().zip(at) {
+            k = k * n + if *n == 1 { 0 } else { (*i).min(n - 1) };
+        }
+        let m = self.coordinates.len();
+        self.coordinates.iter().zip(&self.values[k * m..k * m + m])
+            .map(|(&(a, unit), &value)| (a, Quantity { value, unit })).collect()
+    }
+}
+
 /// An affine from the image's own coordinates (pixel index times pixel size along
 /// x, y and z, in the pixel sizes' unit) into a shared coordinate system: rows x, y,
 /// z of a 3 x 4 matrix, the shift last.

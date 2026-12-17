@@ -16,7 +16,7 @@ from micro_reader_core import (INDEX_NAMES, PLATE_INDICES, SAMPLED_INDICES, Acqu
                                Collection, CompanionWarning, CompositeWarning, CoordinateSystem,
                                CorruptFileError, DamagedFileWarning, Field, FileGroup, Grouping,
                                InvariantError, MemoryLimitError, Metadata, MicroReaderError,
-                               MissingImagesWarning, NotInItsSet, Plate, PlateLayoutWarning, Quantity,
+                               MissingImagesWarning, NotInItsSet, Plate, PlateLayoutWarning, PlanePositions, Quantity,
                                ReadStats, SkewedGridWarning, StoredValuesWarning, Transformation,
                                UnsupportedFormatError, Well)
 
@@ -52,7 +52,7 @@ del _os
 
 __all__ = [
     "open", "read_many", "group_files", "FileGroup", "Grouping", "File", "Image", "INDEX_NAMES", "PLATE_INDICES", "SAMPLED_INDICES", "ReadStats",
-    "BACKENDS", "Metadata", "Channel", "Quantity", "Plate", "Well", "Field", "Acquisition",
+    "BACKENDS", "Metadata", "PlanePositions", "Channel", "Quantity", "Plate", "Well", "Field", "Acquisition",
     "Axis", "CoordinateSystem", "Transformation", "Collection",
     "decode_threads", "set_decode_threads", "memory_limit", "set_memory_limit",
     "cache_limit", "set_cache_limit", "cached_bytes",

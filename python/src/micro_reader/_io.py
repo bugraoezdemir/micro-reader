@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import builtins
+import os
 import threading
 from collections import OrderedDict
 
@@ -10,36 +11,102 @@ import numpy as np
 from ._errors import CorruptFileError
 
 
+#: positioned reads (``os.pread``) where the platform has them: every platform but Windows
+_PREAD = hasattr(os, "pread")
+_PREADV = hasattr(os, "preadv")
+
+
 class ThreadHandles:
     """One read-only file handle per thread for one file (seek + read on a
     shared handle is not thread-safe), kept open until :meth:`close`; a read after
     :meth:`close` opens the file again (a well-plate run closes the handles of the
-    member files it read least recently)."""
+    member files it read least recently).
 
-    def __init__(self, path: str):
+    *positioned*: :meth:`read` and :meth:`readinto` read at an offset (``os.pread``) on
+    one OS handle every thread shares, as the read engine does, so a file holds one
+    handle however many threads read it (issue #40, point 3). Windows has no positioned
+    reads: there, as in the read engine, each thread that reads keeps its own."""
+
+    def __init__(self, path: str, positioned: bool = False):
         self.path = path
         self._local = threading.local()
         self._lock = threading.Lock()
         self._all: list = []
         #: (engine, file number) of this file in the read engine (``_engine``)
         self._engine = None
+        self._positioned = positioned and _PREAD
+        #: (process id, descriptor) of the shared handle (*positioned*)
+        self._fd = None
 
     def get(self):
+        """This thread's handle.  A forked child gets its own, not its parent's: the two
+        would share one file position, and a seek in one process would move the other's
+        read (issue #40, point 4)."""
         fh = getattr(self._local, "fh", None)
-        if fh is None or fh.closed:
+        pid = os.getpid()
+        if fh is None or fh.closed or getattr(self._local, "pid", pid) != pid:
             fh = self._local.fh = builtins.open(self.path, "rb", buffering=0)
+            self._local.pid = pid
             with self._lock:
                 self._all.append(fh)
         return fh
 
+    def _shared(self) -> int:
+        """The descriptor every thread reads at an offset; a forked child opens its own
+        (and closes its copy of the parent's)."""
+        pid = os.getpid()
+        with self._lock:
+            if self._fd is None or self._fd[0] != pid:
+                if self._fd is not None:
+                    _close_fd(self._fd[1])
+                self._fd = (pid, os.open(self.path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)))
+            return self._fd[1]
+
+    def _short(self, offset: int) -> CorruptFileError:
+        return CorruptFileError(f"{self.path!r}: data at byte {offset} ends early "
+                                "(truncated file?)")
+
     def read(self, offset: int, size: int) -> bytes:
+        if self._positioned:
+            fd, parts, done = self._shared(), [], 0
+            while done < size:
+                data = os.pread(fd, size - done, offset + done)
+                if not data:
+                    raise self._short(offset)
+                parts.append(data)
+                done += len(data)
+            return parts[0] if len(parts) == 1 else b"".join(parts)
         fh = self.get()
         fh.seek(offset)
         data = fh.read(size)
         if len(data) != size:
-            raise CorruptFileError(f"{self.path!r}: data at byte {offset} ends early "
-                                   "(truncated file?)")
+            raise self._short(offset)
         return data
+
+    def readinto(self, offset: int, out) -> None:
+        """Fill the contiguous buffer *out* from the file at *offset*."""
+        buf = memoryview(out).cast("B")
+        done = 0
+        if self._positioned:
+            fd = self._shared()
+            while done < len(buf):
+                if _PREADV:
+                    n = os.preadv(fd, [buf[done:]], offset + done)
+                else:
+                    data = os.pread(fd, len(buf) - done, offset + done)
+                    n = len(data)
+                    buf[done:done + n] = data
+                if not n:
+                    raise self._short(offset)
+                done += n
+            return
+        fh = self.get()
+        fh.seek(offset)
+        while done < len(buf):
+            n = fh.readinto(buf[done:])
+            if not n:
+                raise self._short(offset)
+            done += n
 
     def engine_file(self, engine) -> int:
         """This file's number in the read engine *engine*, opened there on first
@@ -53,19 +120,33 @@ class ThreadHandles:
         with self._lock:
             handles, self._all = self._all, []
             engine, self._engine = self._engine, None
+            shared, self._fd = self._fd, None
         for fh in handles:
             fh.close()
+        if shared is not None:
+            _close_fd(shared[1])
         if engine is not None:
             engine[0].close(engine[1])
 
     def __del__(self):
-        # the engine's handle is not garbage-collected with this object
+        # neither the shared descriptor nor the engine's handle is garbage-collected
+        # with this object
+        shared = getattr(self, "_fd", None)
+        if shared is not None:
+            _close_fd(shared[1])
         engine = getattr(self, "_engine", None)
         if engine is not None:
             try:
                 engine[0].close(engine[1])
             except Exception:                       # noqa: BLE001 - interpreter exit
                 pass
+
+
+def _close_fd(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:                                 # already closed
+        pass
 
 
 #: what all decoded-block caches of a process may hold together, by default

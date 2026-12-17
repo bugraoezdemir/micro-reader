@@ -62,13 +62,14 @@ fn number(v: &Value) -> Option<f64> {
     }
 }
 
-/// `vsi._length`.
-fn length(value: Option<f64>, unit_text: &Value) -> Option<crate::Quantity> {
+/// `vsi._length`: a size (its magnitude) or, `signed`, a position.
+fn length(value: Option<f64>, unit_text: &Value, signed: bool) -> Option<crate::Quantity> {
     let (kind, factor) = unit(unit_text)?;
     if kind != "meter" {
         return None;
     }
-    quantity_of(value?.abs() * factor, Some("meter"), true, None)
+    let v = value? * factor;
+    quantity_of(if signed { v } else { v.abs() }, Some("meter"), !signed, None)
 }
 
 /// `color_hex` of a VSI colour: an (r, g, b) list's entry, or an RGBA int.
@@ -264,16 +265,18 @@ impl FormatFile for VsiFile {
         let mut md = Metadata::default();
         let Some(f) = &im.facts else { return Ok(md) };
         let (t, _, z) = im.extents;
-        if let Some(scale) = f.scale.as_ref().filter(|s| s.len() == 2) {
-            for (axis, v) in ['x', 'y'].into_iter().zip(scale) {
-                if let Some(q) = length(Some(*v), &f.unit) {
-                    md.pixel_sizes.push((axis, q));
+        // the pixel size, and the stack's RWC_FRAME_ORIGIN as recorded (the stage's
+        // directions are not checked); `facts` keeps only pairs
+        for (pair, signed, out) in [(&f.scale, false, &mut md.pixel_sizes), (&f.origin, true, &mut md.stage_position)] {
+            for (axis, v) in ['x', 'y'].into_iter().zip(pair.iter().flatten()) {
+                if let Some(q) = length(Some(*v), &f.unit, signed) {
+                    out.push((axis, q));
                 }
             }
         }
         let step = |d: &str| f.steps.iter().find(|(k, _, _)| *k == d);
         if let Some((_, v, u)) = step("z").filter(|_| z > 1) {
-            if let Some(q) = length(number(v), u) {
+            if let Some(q) = length(number(v), u, false) {
                 md.pixel_sizes.push(('z', q));
             }
         }

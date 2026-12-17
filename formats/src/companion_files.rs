@@ -18,8 +18,8 @@ use crate::model::Quantity;
 use crate::plates::{layout, row_label, Files};
 use crate::text::repr;
 use crate::tiff::fileset::{MemberCheck, PlaneSet};
-use crate::tiff::metadata::{channels, fmt_g, ome_image, ImageMeta};
-use crate::units::{quantity, quantity_of, to};
+use crate::tiff::metadata::{channels, fmt_g, ome_image, ome_plane_position, ImageMeta};
+use crate::units::quantity_of;
 
 /// A plane of an image: (t, c, z), its member and IFD.
 pub type PlaneOf = ((i64, i64, i64), PathBuf, usize);
@@ -31,6 +31,32 @@ pub const Z_STEP_TOLERANCE: f64 = 0.01;
 
 fn corrupt(m: String) -> Error {
     Error::new(ErrorKind::Malformed, m)
+}
+
+/// Where Viventis keeps the stage positions of an acquisition, next to its position folders.
+pub const VIVENTIS_STAGE: &str = "Settings/STAGE_PositionSettings.json";
+
+/// `companion._viventis_stage`: the stage position Viventis records for the image named
+/// `image_name` of the companion at `path`, as recorded (micrometres; which point of the
+/// field it is, is not stated). Viventis names the image `<Name>_Settings <k>`
+/// (`Position 1_Settings 1`) in the companion's OME-XML, and the acquisition's
+/// `Settings/STAGE_PositionSettings.json` lists `{"Name", "PositionX", "PositionY",
+/// "PositionZ"}` per position (micro-reader issue #40, point 9). The name comes from the
+/// OME-XML, not from the folder, so a renamed folder keeps its position; the folder only
+/// locates the Settings file (its parent's, else its own). Empty without such a name, the
+/// file or an entry of that name.
+pub fn viventis_stage(path: &Path, image_name: Option<&str>) -> Vec<(char, Quantity)> {
+    let Some(name) = image_name.and_then(|n| n.split_once("_Settings")).map(|(head, _)| head.trim().to_string())
+        .filter(|n| !n.is_empty()) else { return Vec::new() };
+    let Some(folder) = path.parent() else { return Vec::new() };
+    let Some(text) = folder.parent().into_iter().chain([folder])
+        .find_map(|f| std::fs::read_to_string(f.join(VIVENTIS_STAGE)).ok()) else { return Vec::new() };
+    let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(&text) else { return Vec::new() };
+    let Some(entry) = entries.iter().find(|e| e.get("Name").and_then(|n| n.as_str()).map(str::trim) == Some(name.as_str()))
+        else { return Vec::new() };
+    [('x', "PositionX"), ('y', "PositionY"), ('z', "PositionZ")].into_iter()
+        .filter_map(|(axis, key)| entry.get(key)?.as_f64().and_then(|v| quantity_of(v, Some("micrometer"), false, None)).map(|q| (axis, q)))
+        .collect()
 }
 
 fn unsupported(m: String) -> Error {
@@ -305,6 +331,9 @@ impl Companion {
                     self.core_text(), fmt_g(step.value), step.unit)));
             }
         }
+        if meta.position.is_empty() && meta.stage_position.is_empty() {
+            meta.stage_position = viventis_stage(&self.core.path, s.name_attr.as_deref());
+        }
         self.meta.lock().unwrap().insert(number, meta.clone());
         meta
     }
@@ -321,19 +350,27 @@ impl Companion {
         let c0 = start.1.max(0) as usize;
         meta.channels = meta.channels.iter().skip(c0).take(n).cloned().collect();
         if start != (0, 0, 0) {
+            let size_of = |a: char| "tczyx".find(a).map(|k| s.sizes[k] as u64);
             if let Some(plane) = plane_at(s, start) {
-                let mut position = Vec::new();
-                for (axis, a, count) in [('x', "PositionX", s.sizes[4]), ('y', "PositionY", s.sizes[3])] {
-                    let q = quantity(attr(plane, a), attr(plane, &format!("{a}Unit")), false, None);
-                    let size = meta.pixel_sizes.iter().find(|(x, _)| *x == axis).map(|(_, q)| *q);
-                    if let (Some(q), Some(size)) = (q, size) {
-                        if let Some(step) = to(size, q.unit) {
-                            position.push((axis, Quantity { value: q.value - (count as f64 / 2.0 - 0.5) * step.value, unit: q.unit }));
+                let position = ome_plane_position(plane, &meta.pixel_sizes, size_of);
+                meta.system = (!position.is_empty()).then_some("stage");
+                meta.position = position;
+            }
+            // each timepoint's from the block's own first channel and z (issue #40, point 6)
+            if !meta.timepoints.is_empty() {
+                let int = |a: &Vec<(&'static str, String)>, k: &str| attr(a, k).and_then(crate::value::py_int).unwrap_or(0);
+                let mut timepoints = vec![Vec::new(); (s.sizes[0] - start.0).max(0) as usize];
+                for plane in &s.plane_attrs {
+                    let (t, c, z) = (int(plane, "TheT"), int(plane, "TheC"), int(plane, "TheZ"));
+                    if (c, z) == (start.1, start.2) && t >= start.0 {
+                        if let Some(slot) = timepoints.get_mut((t - start.0) as usize) {
+                            if slot.is_empty() {
+                                *slot = ome_plane_position(plane, &meta.pixel_sizes, size_of);
+                            }
                         }
                     }
                 }
-                meta.system = (!position.is_empty()).then_some("stage");
-                meta.position = position;
+                meta.timepoints = timepoints;
             }
         }
         if !meta.pixel_sizes.iter().any(|(a, _)| *a == 't') && s.sizes[0] > 1 {
