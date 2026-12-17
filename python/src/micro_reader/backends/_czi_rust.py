@@ -163,7 +163,11 @@ class _RustCziImage(Image):
 
     def _read_metadata(self):
         from ._czi_metadata import STAGE
-        md = self._czi._model.metadata(self._rid)
+        try:
+            md = self._czi._model.metadata(self._rid)
+        finally:
+            # reading a subblock's tags checks it as a read does, and may find damage
+            self._czi._warn_late()
         position = {a: _q(q) for a, q in md["position"].items()}
         channels = tuple(Channel(name=c["name"], color=c["color"],
                                  emission_wavelength=_q(c["emission"]),

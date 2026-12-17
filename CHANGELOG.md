@@ -59,6 +59,11 @@
     the file's directory is recovered as at open, and the read goes on where the
     subblock really is, with the same `DamagedFileWarning`, said once, and
     `File.damage` filled in.
+  - A subblock's tags (its stage position, focus and acquisition time, read for
+    `metadata`) are checked the same way, in the same read that finds them: an image
+    whose first subblock lies where the directory points at another subblock takes
+    its position and time step from its own subblock, not from that other one, and
+    the warning is given when its metadata is read.
   - What a damaged file found only when read keeps: its resolution levels and a
     mosaic's levels in the summary, which a file found damaged at open does not list.
     A pyramid subblock that is not where its entry says is an error.

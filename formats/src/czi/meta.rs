@@ -18,7 +18,7 @@
 
 use roxmltree::{Document, Node};
 
-use super::structure::View;
+use super::structure::{parse_entry, Key, View, SUBBLOCK_MAGIC};
 use crate::model::{Channel, Quantity};
 use crate::text::iso_micros;
 use crate::units::{color_hex, quantity, to, unit_name};
@@ -291,15 +291,27 @@ pub fn channels_of(root: Option<Node>, start: usize, n: usize) -> Vec<Channel> {
     out
 }
 
-/// The `Tags` of the subblock segment at `position`: (tag, text) in order.
-pub fn subblock_tags(v: &View, position: i64) -> Vec<(String, String)> {
+/// The `Tags` of the subblock segment at `position`, (tag, text) in order, when the
+/// entry stored in its header is `key`; None when no subblock starts there or it is
+/// another one (a damaged directory: `Czi::tags` then looks where it really is). The
+/// entry is checked in the same read that finds the tags, as `checked_data_range` does
+/// for the pixels: a large file is only checked on a sample at open.
+pub fn subblock_tags(v: &View, position: i64, key: &Key) -> Option<Vec<(String, String)>> {
     if position < 0 {
-        return Vec::new();
+        return None;
     }
-    let Some(head) = read(v, position as u64, 32 + 48) else { return Vec::new() };
-    if head.len() < 80 || !head.starts_with(b"ZISRAWSUBBLOCK") {
-        return Vec::new();
+    let head = read(v, position as u64, 32 + 16 + 32 + 20 * 16)?;
+    if head.len() < 80 || &head[..16] != SUBBLOCK_MAGIC {
+        return None;
     }
+    if parse_entry(&head, 32 + 16).ok().map(|(e, _)| e.key).as_ref() != Some(key) {
+        return None;
+    }
+    Some(tags_after(v, position, &head))
+}
+
+/// The `Tags` of the subblock segment at `position`, whose header starts `head`.
+fn tags_after(v: &View, position: i64, head: &[u8]) -> Vec<(String, String)> {
     let metadata_size = i32::from_le_bytes(head[32..36].try_into().unwrap());
     let ndims = i32::from_le_bytes(head[76..80].try_into().unwrap()) as i64;
     if metadata_size <= 0 {

@@ -440,11 +440,9 @@ impl Czi {
         let view = View { f: &self.file, base: v.base, len: v.len };
         let named = |e: Error| Error::new(e.kind, format!("{path:?}: {}", e.message));
         let mut found = structure::checked_data_range(&view, s.entry.position, &s.entry.key).map_err(named)?;
-        if found.is_none() && v.level0.iter().any(|e| e.order == s.entry.order) {
-            let rec = self.late[s.view].get_or_init(|| recover_view(&view, &v.level0)).as_ref()
-                .map_err(|m| Error::new(ErrorKind::Malformed, format!("{path:?}: {m}")))?;
-            match rec.positions.get(&s.entry.order) {
-                Some(&p) if p >= 0 => found = structure::checked_data_range(&view, p, &s.entry.key).map_err(named)?,
+        if found.is_none() {
+            match self.recovered(source, &view).map_err(|m| Error::new(ErrorKind::Malformed, format!("{path:?}: {m}")))? {
+                Some(p) if p >= 0 => found = structure::checked_data_range(&view, p, &s.entry.key).map_err(named)?,
                 Some(_) => return Err(lost()),
                 None => {}
             }
@@ -455,6 +453,40 @@ impl Czi {
         let r = (v.base + offset, size);
         let _ = self.offsets[source].set(r);
         Ok(r)
+    }
+
+    /// Where the subblock of `source` really is, by its view's recovery: run once, by the
+    /// first read that finds a segment holding another entry (a large file is only
+    /// checked on a sample at open). Some(-1) when it could not be found; None for an
+    /// entry recovery does not cover (pyramid levels).
+    fn recovered(&self, source: usize, view: &View) -> std::result::Result<Option<i64>, String> {
+        let s = &self.sources[source];
+        let v = &self.views[s.view];
+        if !v.level0.iter().any(|e| e.order == s.entry.order) {
+            return Ok(None);
+        }
+        let rec = self.late[s.view].get_or_init(|| recover_view(view, &v.level0)).as_ref().map_err(|m| m.clone())?;
+        Ok(rec.positions.get(&s.entry.order).copied())
+    }
+
+    /// The `Tags` of the subblock of `source` (stage position, focus, acquisition time),
+    /// checked as `data` checks a read: the segment must hold the source's entry, else
+    /// the subblock is read where recovery finds it. Empty when it has none or cannot be
+    /// found.
+    fn tags(&self, source: usize) -> Vec<(String, String)> {
+        let s = &self.sources[source];
+        let v = &self.views[s.view];
+        if s.entry.position < 0 {
+            return Vec::new();
+        }
+        let view = View { f: &self.file, base: v.base, len: v.len };
+        if let Some(tags) = subblock_tags(&view, s.entry.position, &s.entry.key) {
+            return tags;
+        }
+        match self.recovered(source, &view) {
+            Ok(Some(p)) if p >= 0 => subblock_tags(&view, p, &s.entry.key).unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
 
     /// How the engine reads a placed tile, or None when micro-reader's Python path
@@ -485,10 +517,9 @@ impl Czi {
         let mut measured = None;
         if let Some(first) = rd.first {
             let s = &self.sources[first].entry;
-            let view = View { f: &self.file, base: info.base, len: info.len };
             let mut tags = Vec::new();
             if s.position >= 0 {
-                tags = subblock_tags(&view, s.position);
+                tags = self.tags(first);
                 let centre = position_from_tags(&tags);
                 position = first_pixel_position(rd.origin, &centre, (s.x, s.y, s.width, s.height), &sizes);
             }
@@ -522,8 +553,7 @@ impl Czi {
             // the time step: the first subblock's at the first and at the last timepoint
             // apart, over the steps between them
             if let Some((steps, src)) = rd.last {
-                let e = &self.sources[src].entry;
-                let end = if e.position >= 0 { time_from_tags(&subblock_tags(&view, e.position)) } else { None };
+                let end = time_from_tags(&self.tags(src));
                 if let (Some(a), Some(b)) = (time_from_tags(&tags), end) {
                     measured = units::quantity_of((b - a) as f64 / 1e6 / steps as f64, Some("second"), true, None);
                 }

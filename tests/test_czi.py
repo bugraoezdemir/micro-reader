@@ -6,6 +6,7 @@ image keys and separate tiles are in test_czi_keys.py."""
 from __future__ import annotations
 
 import os
+import shutil
 import struct
 import threading
 import warnings
@@ -574,6 +575,50 @@ def test_a_subblock_a_read_cannot_find_is_named(tmp_path):
         assert img.damage["unrecoverable"] == 1
         z = victim.plane["Z"]
         np.testing.assert_array_equal(img.images[0][:, :, z + 1:], expected[:, :, z + 1:])
+
+
+def test_a_large_files_stage_position_comes_from_its_own_subblock(tmp_path):
+    """A subblock's tags (stage position, focus, time) are checked as a read checks its
+    pixels: where the directory points at another subblock, outside the sample checked
+    at open, the file is recovered and the tags read where the subblock really is,
+    instead of taking the other subblock's position without a word."""
+    from _czi_writer import raw_payload, write_czi as write_raw
+    scaling = ("<Scaling><Items>"
+               '<Distance Id="X"><Value>1E-06</Value></Distance>'
+               '<Distance Id="Y"><Value>1E-06</Value></Distance>'
+               "</Items></Scaling>")
+    # the image's first plane (z 0) second by position: the sample at open leaves it out
+    order = [1, 0] + list(range(2, CHECK_ALL + 100))
+    tiles = [dict(series=0, plane={"T": 0, "C": 0, "Z": z}, x=0, y=0, height=8, width=8, dtype="u2",
+                  compression=0, payload=raw_payload(_plane(8, 8)),
+                  tags={"StageXPosition": f"{1000 + z:.1f}", "StageYPosition": "50.0"})
+             for z in order]
+    sound, damaged = str(tmp_path / "sound.czi"), str(tmp_path / "damaged.czi")
+    write_raw(sound, tiles, scaling)
+    with _native(sound, tiles="mosaic") as f:
+        expected = f.images[0].metadata.position
+    with open(sound, "rb") as fh:
+        entries = sorted(_directory(fh), key=lambda e: e.position)
+    first, other = entries[1], entries[2]
+    assert first.plane["Z"] == 0 and other.plane["Z"] == 2
+    shutil.copy(sound, damaged)
+    _move_to_end(damaged, first)
+    with open(damaged, "r+b") as fh:                 # where z 0 was: a copy of z 2's subblock
+        fh.seek(other.position + 16)
+        allocated, = struct.unpack("<q", fh.read(8))
+        fh.seek(other.position)
+        segment = fh.read(32 + allocated)
+        fh.seek(first.position)
+        fh.write(segment)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DamagedFileWarning)
+        f = _native(damaged, tiles="mosaic")           # the sample misses the damage
+    with f:
+        assert f.damage == {}
+        with pytest.warns(DamagedFileWarning, match=r"DAMAGED CZI FILE.*recovered the real position of 1 "):
+            position = f.images[0].metadata.position
+        assert position == expected
+        assert f.damage["misplaced"] == f.damage["recovered"] == 1
 
 
 def test_close_releases_the_file(tmp_path, decode_threads):
