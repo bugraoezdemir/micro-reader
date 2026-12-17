@@ -88,6 +88,14 @@
     A pyramid subblock that is not where its entry says is an error.
   - Smaller files are checked whole at open, as before.
 
+- **CZI metadata is read from one parse of the file's XML**: each image's metadata
+  parsed the whole XML two to four times (pixel sizes, channels, the scene's position,
+  the time series' interval), so a file of many scenes spent most of its time there.
+  The XML is now parsed once, on first use, and its pixel sizes, scenes and plate
+  kept; a channel list is kept once made. The full-plate CZI of 1,200 images: every
+  image's metadata in 0.05 s instead of 38 s; a CZI of 500 scenes in 0.02 s instead of
+  8.3 s; 151 CZIs, 13,701 images: 0.8 s instead of 85 s. The metadata is unchanged
+  (compared image by image on all 151).
 - **A large Harmony export opens in a quarter of the time, at half the memory.** An
   export of 776 161 planes (a 594 MB `Index.xml`, every plane in one `Images` folder on
   NFS) opened in 91-97 s at 13.5 GB; it now opens in 21 s at 7.1 GB, with the same
