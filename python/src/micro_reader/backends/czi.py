@@ -413,7 +413,8 @@ class _CziImage(Image):
     all series), composed from its subblocks."""
 
     def __init__(self, czi: "_CziFile", index: int, subblocks: list, name: str,
-                 key: dict, box: tuple = None, channels: Optional[list] = None):
+                 key: dict, box: tuple = None, channels: Optional[list] = None,
+                 own_boxes: bool = False):
         #: a part of an image whose channels differ in pixel type: the file's
         #: channel numbers (C) this image holds, in order; None: all of them
         self._channel_ids = list(channels) if channels is not None else None
@@ -435,14 +436,6 @@ class _CziImage(Image):
         # plane axes: T C Z always; B I H only where the file has several
         axes = [d for d in AXIS_DIMS if d in "TCZ" or czi._dim_sizes.get(d, 1) > 1]
         self._plane_dims = axes
-        if box is not None:                        # a resolution level: the series' box, scaled
-            x0, y0, x1, y1 = box
-        else:
-            x0 = min(s.x for s in subblocks)
-            y0 = min(s.y for s in subblocks)
-            x1 = max(s.x + s.width for s in subblocks)
-            y1 = max(s.y + s.height for s in subblocks)
-        self._xy = (x0, y0)                        # series box corner, file pixel coordinates (x, y)
         # plane -> subblocks in drawing order: series, mosaic index, directory
         # order (libCZI's order; the series only matters on the whole-file canvas)
         by_plane: dict = {}
@@ -453,7 +446,29 @@ class _CziImage(Image):
                         s.plane.get(d, czi._dim_starts.get(d, 0)) - czi._dim_starts.get(d, 0)
                         for d in axes)
             by_plane.setdefault(key, []).append(s)
-        self._planes = {key: _PlaneTiles(tiles, self._xy) for key, tiles in by_plane.items()}
+        # a box per plane (issue #40, point 6): every plane one subblock (a camera frame)
+        # and not all in one place (a tile whose stage moved between timepoints); the
+        # planes as large as the largest
+        corners = {(tiles[0].x, tiles[0].y) for tiles in by_plane.values()}
+        #: {plane: its box corner (x, y)} when each plane has its own box, else None
+        self._plane_xy = ({key: (tiles[0].x, tiles[0].y) for key, tiles in by_plane.items()}
+                          if own_boxes and box is None and len(corners) > 1
+                          and all(len(tiles) == 1 for tiles in by_plane.values()) else None)
+        if box is not None:                        # a resolution level: the series' box, scaled
+            x0, y0, x1, y1 = box
+        elif self._plane_xy is not None:           # the first plane's corner
+            x0, y0 = self._plane_xy[min(by_plane)]
+            x1 = x0 + max(s.width for s in subblocks)
+            y1 = y0 + max(s.height for s in subblocks)
+        else:
+            x0 = min(s.x for s in subblocks)
+            y0 = min(s.y for s in subblocks)
+            x1 = max(s.x + s.width for s in subblocks)
+            y1 = max(s.y + s.height for s in subblocks)
+        #: the box's corner, file pixel coordinates (x, y); with a box per plane, the first plane's
+        self._xy = (x0, y0)
+        self._planes = {key: _PlaneTiles(tiles, self._xy if self._plane_xy is None else self._plane_xy[key])
+                        for key, tiles in by_plane.items()}
         shape = [len(ids) if d == "C" and ids is not None else czi._dim_sizes.get(d, 1)
                  for d in axes] + [y1 - y0, x1 - x0]
         letters = "".join(d.lower() for d in axes) + "yx"
@@ -651,11 +666,18 @@ class _CziImage(Image):
             decoded = decoded[..., [2, 1, 0, 3][:self._samples]]      # R G B -> stored B G R
         tile[...] = decoded.reshape(tile.shape)
 
+    def _box_place(self, s: Subblock) -> tuple:
+        """``(y, x)`` of subblock *s* in its plane's box: from the image's corner, or 0
+        for a plane in its own box (one subblock, the box's corner)."""
+        if self._plane_xy is not None:
+            return (0, 0)
+        ox, oy = self._xy
+        return (s.y - oy, s.x - ox)
+
     def _draw(self, s: Subblock, piece, band_y0, xs, dst) -> int:
         """Draw *piece* (y0, y1, x0, x1 in series coordinates, inside subblock
         *s* and inside the band) onto *dst* (the band: rows, cols[, samples])."""
-        ox, oy = self._xy
-        sy0, sx0 = s.y - oy, s.x - ox                       # tile's place in the series
+        sy0, sx0 = self._box_place(s)                       # tile's place in the series
         y0, y1, x0, x1 = piece
         item = self._file_dtype.itemsize * self._samples
         target = dst[y0 - band_y0:y1 - band_y0, x0 - xs.start:x1 - xs.start]
@@ -733,8 +755,7 @@ class _CziImage(Image):
         """*piece* of subblock *s* from its rows alone, decoded as a stream in
         pieces of rows, each held within the memory budget."""
         codec, offset, length = source
-        ox, oy = self._xy
-        sy0, sx0 = s.y - oy, s.x - ox
+        sy0, sx0 = self._box_place(s)
         y0, y1, x0, x1 = piece
         row = s.width * self._samples
         row_bytes = row * self._file_dtype.itemsize
@@ -758,8 +779,7 @@ class _CziImage(Image):
         covering it) or of a JPEG subblock with restart markers (cut out of
         it, ``_jpeg_restarts``), in bands of rows within the budget; None
         for a JPEG that cannot be cut."""
-        ox, oy = self._xy
-        sy0, sx0 = s.y - oy, s.x - ox
+        sy0, sx0 = self._box_place(s)
         y0, y1, x0, x1 = piece
         base, size = self._data_offset(s), s.data_size
         what = f"{self._czi.path!r}: rows of a subblock"
@@ -824,8 +844,7 @@ class _CziImage(Image):
     def _draw_span(self, s: Subblock, pieces, band_y0, xs, dst) -> int:
         """Uncompressed *pieces* of subblock *s* from ONE contiguous read: from
         the first piece pixel to the last, the bytes between them included."""
-        ox, oy = self._xy
-        sy0, sx0 = s.y - oy, s.x - ox
+        sy0, sx0 = self._box_place(s)
         by0, by1 = min(p[0] for p in pieces), max(p[1] for p in pieces)
         bx0, bx1 = min(p[2] for p in pieces), max(p[3] for p in pieces)
         row = s.width * self._samples                        # elements per tile row
@@ -931,7 +950,6 @@ class _CziImage(Image):
         many pieces need it."""
         if not self._file_dtype.isnative:
             return (items,)
-        ox, oy = self._xy
         ns, item = self._samples, self._file_dtype.itemsize
         handles, sources, rest = self._czi._handles, {}, []
         for job in items:
@@ -944,7 +962,7 @@ class _CziImage(Image):
                 continue
             spec, offset, count, raw = source
             y0, y1, x0, x1 = piece
-            sy0, sx0 = s.y - oy, s.x - ox
+            sy0, sx0 = self._box_place(s)
             target = dst[y0 - band_y0:y1 - band_y0, x0 - xs.start:x1 - xs.start]
             if ns == 1:
                 target = target[..., None]
@@ -1023,9 +1041,23 @@ class _CziImage(Image):
     @property
     def origin(self) -> tuple:
         """``(y, x)`` of the series' corner in the file's own pixel coordinates
-        (libCZI's bounding box; libCZI writes it x first)."""
+        (libCZI's bounding box; libCZI writes it x first).  An image whose planes each
+        have their own box (a tile whose stage moved between timepoints): the first
+        plane's, and ``read_region`` reads in that box; ``plane_positions()`` says where
+        the other planes lie."""
         x, y = self._xy
         return (y, x)
+
+    def _plane_origin(self, key) -> tuple:
+        """``(y, x)`` of plane *key*'s box corner in the file's pixel coordinates."""
+        x, y = self._xy if self._plane_xy is None else self._plane_xy[key]
+        return (y, x)
+
+    def _read_plane_positions(self):
+        if getattr(self, "_attachment", False):
+            return None
+        from ._czi_metadata import plane_positions
+        return plane_positions(self, self._czi._handles.get(), self._czi._xml_root)
 
     def read_region(self, *args, y: int = None, x: int = None, height: int = None,
                     width: int = None, **planes) -> np.ndarray:
@@ -1285,7 +1317,9 @@ class _CziFile(File):
             if mixed:                               # channels of different pixel types
                 image = self._mixed(len(images), groups[values], name, key)
             else:
-                image = _CziImage(self, len(images), groups[values], name, key)
+                # a box per plane only where no resolution levels are built from one box
+                image = _CziImage(self, len(images), groups[values], name, key,
+                                  own_boxes=not with_levels)
             images.append(image)
             if with_levels and not mixed:
                 levels = self._resolution_levels(image, pyramid, values, name, key)
@@ -1332,7 +1366,7 @@ class _CziFile(File):
             chosen = [s for s in subblocks if s.plane.get("C", self._dim_starts.get("C", 0))
                       in channels]
             parts.append(_CziImage(self, position, chosen, f"{name} part {k}",
-                                   {**key, "part": k}, channels=channels))
+                                   {**key, "part": k}, channels=channels, own_boxes=True))
         order = sorted((c, part, j) for part in parts for j, c in enumerate(part._channel_ids))
         return ChannelStack(position, parts, [(part, j) for _c, part, j in order], name, key)
 

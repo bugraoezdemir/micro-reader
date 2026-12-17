@@ -293,7 +293,26 @@ class _HarmonyImage(PlaneImage):
                         coordinate_system=self._system if position else None,
                         channels=tuple(channels))
 
-    def _field_position(self, e, sizes) -> dict:
+    def _read_plane_positions(self):
+        """Each timepoint's position (issue #40, point 6: autofocus moves z from one
+        timepoint to the next): its first plane's x and y, its plane (c 0, z 0)'s z; None
+        when no timepoint lies elsewhere."""
+        from .._metadata import per_timepoint
+        nt = self.shape[0]
+        if nt < 2:
+            return None
+        sizes = self.metadata.pixel_sizes
+        timepoints = []
+        for t in range(nt):
+            e = self._entry(t=t)
+            if e is None:
+                timepoints.append({})
+                continue
+            z0 = self._entry(t=t, c=0, z=0)
+            timepoints.append(self._field_position(e, sizes, e if z0 is None else z0))
+        return per_timepoint(self.metadata, timepoints)
+
+    def _field_position(self, e, sizes, z0=None) -> dict:
         """The centre of the field's first pixel, relative to the WELL centre
         (Harmony gives no stage coordinates): ``PositionX`` / ``PositionY`` are
         the field's centre with y up (the index's ``OrientationMatrix``
@@ -309,7 +328,7 @@ class _HarmonyImage(PlaneImage):
                 continue
             px = px.to(q.unit)
             out[axis] = quantity(sign * q.value - (n - 1) / 2 * px.value, q.unit, positive=False)
-        plane0 = self._entry(t=0, c=0, z=0)
+        plane0 = self._entry(t=0, c=0, z=0) if z0 is None else z0
         z = _value(e if plane0 is None else plane0, "PositionZ", positive=False)
         if z is not None:
             out["z"] = z

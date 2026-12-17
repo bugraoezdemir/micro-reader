@@ -18,8 +18,8 @@ use crate::model::Quantity;
 use crate::plates::{layout, row_label, Files};
 use crate::text::repr;
 use crate::tiff::fileset::{MemberCheck, PlaneSet};
-use crate::tiff::metadata::{channels, fmt_g, ome_image, ImageMeta};
-use crate::units::{quantity, quantity_of, to};
+use crate::tiff::metadata::{channels, fmt_g, ome_image, ome_plane_position, ImageMeta};
+use crate::units::quantity_of;
 
 /// A plane of an image: (t, c, z), its member and IFD.
 pub type PlaneOf = ((i64, i64, i64), PathBuf, usize);
@@ -350,19 +350,27 @@ impl Companion {
         let c0 = start.1.max(0) as usize;
         meta.channels = meta.channels.iter().skip(c0).take(n).cloned().collect();
         if start != (0, 0, 0) {
+            let size_of = |a: char| "tczyx".find(a).map(|k| s.sizes[k] as u64);
             if let Some(plane) = plane_at(s, start) {
-                let mut position = Vec::new();
-                for (axis, a, count) in [('x', "PositionX", s.sizes[4]), ('y', "PositionY", s.sizes[3])] {
-                    let q = quantity(attr(plane, a), attr(plane, &format!("{a}Unit")), false, None);
-                    let size = meta.pixel_sizes.iter().find(|(x, _)| *x == axis).map(|(_, q)| *q);
-                    if let (Some(q), Some(size)) = (q, size) {
-                        if let Some(step) = to(size, q.unit) {
-                            position.push((axis, Quantity { value: q.value - (count as f64 / 2.0 - 0.5) * step.value, unit: q.unit }));
+                let position = ome_plane_position(plane, &meta.pixel_sizes, size_of);
+                meta.system = (!position.is_empty()).then_some("stage");
+                meta.position = position;
+            }
+            // each timepoint's from the block's own first channel and z (issue #40, point 6)
+            if !meta.timepoints.is_empty() {
+                let int = |a: &Vec<(&'static str, String)>, k: &str| attr(a, k).and_then(crate::value::py_int).unwrap_or(0);
+                let mut timepoints = vec![Vec::new(); (s.sizes[0] - start.0).max(0) as usize];
+                for plane in &s.plane_attrs {
+                    let (t, c, z) = (int(plane, "TheT"), int(plane, "TheC"), int(plane, "TheZ"));
+                    if (c, z) == (start.1, start.2) && t >= start.0 {
+                        if let Some(slot) = timepoints.get_mut((t - start.0) as usize) {
+                            if slot.is_empty() {
+                                *slot = ome_plane_position(plane, &meta.pixel_sizes, size_of);
+                            }
                         }
                     }
                 }
-                meta.system = (!position.is_empty()).then_some("stage");
-                meta.position = position;
+                meta.timepoints = timepoints;
             }
         }
         if !meta.pixel_sizes.iter().any(|(a, _)| *a == 't') && s.sizes[0] > 1 {

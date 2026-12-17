@@ -30,7 +30,7 @@ The end of the printout shows the read unit, which is `any rectangle` or a unit 
 | `stats` | [`ReadStats`](#readstats) | The counts of what this image has read so far. |
 | `metadata` | [`Metadata`](metadata.md#metadata) | Pixel sizes, position, coordinate system, channels and index values. They are read on first access. |
 | `source` | `Image` | **Only for images made by `as_axes`, `squeeze` or `open(axes=...)`, and for RGB images of `open` with its default `samples="channels"`.** The native image. |
-| `origin` | `tuple[int, int]` | **Only for CZI images and images made with `tiles="mosaic"`.** The `(y, x)` of the corner of the image, in the order of the axes of the image. On CZI, it is in the pixel coordinates of the file itself, which libCZI and ZEN write with x first. On mosaics from other formats, it is in the pixel grid of the tiles. The tiles are placed from the corner of the canvas, so it is `(0, 0)`, and the stage position of the corner is `metadata.position`. Changed in 0.4.2: CZI images gave `(x, y)` before. |
+| `origin` | `tuple[int, int]` | **Only for CZI images and images made with `tiles="mosaic"`.** The `(y, x)` of the corner of the image, in the order of the axes of the image. On CZI, it is in the pixel coordinates of the file itself, which libCZI and ZEN write with x first. A CZI image whose every plane is one subblock, at different places (a tile whose stage moved between timepoints), reads each plane in its own box; `origin` is then the first plane's, and `plane_positions()` says where the others lie. On mosaics from other formats, it is in the pixel grid of the tiles. The tiles are placed from the corner of the canvas, so it is `(0, 0)`, and the stage position of the corner is `metadata.position`. Changed in 0.4.2: CZI images gave `(x, y)` before. |
 | `tiles` | `list[tuple[Image, int, int]]` | **Only for images made with `tiles="mosaic"` from other formats.** A `(tile, y, x)` entry for each tile and its corner on the canvas, in drawing order. Later tiles are drawn on top. |
 | `palette` | `numpy.ndarray` or `None` | **Only for PNG and BMP.** The colour palette, of shape `(n, 3 or 4)` and type `uint8`, when the pixels are palette indices. |
 
@@ -91,7 +91,7 @@ image.read(y=slice(0, None, 2), x=slice(0, None, 2))  # every second pixel
 Image.read_region(*, y, x, height, width, **planes) -> numpy.ndarray     # CZI only
 ```
 
-Reads a rectangle in the pixel coordinates of the file itself (see `origin`), composed from the tiles of the series. Parts outside the image are 0. `planes` selects the other axes like `read()`. It raises `ValueError` for a negative size. All arguments are keywords. A positional call raises `TypeError`, so that it cannot read with y and x swapped. Changed in 0.4.2: it took `(x, y, width, height)` by position before.
+Reads a rectangle in the pixel coordinates of the file itself (see `origin`), composed from the tiles of the series. Parts outside the image are 0. On a CZI image whose planes each have their own box (a tile whose stage moved between timepoints), the rectangle is in the first plane's box. `planes` selects the other axes like `read()`. It raises `ValueError` for a negative size. All arguments are keywords. A positional call raises `TypeError`, so that it cannot read with y and x swapped. Changed in 0.4.2: it took `(x, y, width, height)` by position before.
 
 ## Layout
 
@@ -122,6 +122,20 @@ Image.squeeze(axes=None) -> Image
 Returns this image without its size-1 axes. By default it drops all of them except `y` and `x`. With `axes`, it drops only the axes named there, and each of them must have size 1, otherwise `ValueError` is raised.
 
 ## Other
+
+### `plane_positions`
+
+```python
+Image.plane_positions() -> PlanePositions | None
+```
+
+Where the first pixel of each plane lies, for a file that records a position per plane and not only per image. It returns `None` when `metadata.position` holds for every plane, as far as the format reads. It is read on the first call, which can read a little of the file per plane, and kept. Every resolution level, part and view of an image has the image's. New in 0.8.0 (issue #40, point 6). Formats that fill it:
+
+- **CZI**: each timepoint's position, from the stage tags (`StageXPosition`, `StageYPosition`) and the focus (`FocusPosition`, as z) of the first subblock of its first plane, over `(t, c, z)` with `c` and `z` of size 1. A tile whose stage moved between timepoints gets the stage's moves; a scene read as a mosaic keeps ZEN's one canvas, so its timepoints lie where the canvas does.
+- **Harmony and Columbus**: each timepoint's field position, over `(t, c, z)` with `c` and `z` of size 1: `PositionX` / `PositionY` of the timepoint's first plane and `PositionZ` of its plane (c 0, z 0), relative to the well centre as `metadata.position`. The autofocus can move z from one timepoint to the next.
+- **OME-TIFF and OME companion sets**: each timepoint's x and y, over `(t, c, z)` with `c` and `z` of size 1: `PositionX` / `PositionY` of the timepoint's first `Plane` (lowest `TheZ`, then `TheC`), moved from the field's centre to the first pixel as `metadata.position` is. `PositionZ` stays out, as it does of `metadata.position`. A member file opened on its own takes its timepoints from its own planes.
+
+See [`PlanePositions`](metadata.md#planepositions).
 
 ### `close`
 

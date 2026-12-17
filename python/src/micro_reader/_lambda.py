@@ -49,6 +49,10 @@ class LambdaStack(ChannelStack):
                          first.name, index)
         _copy_names(self, first)
 
+    def _read_plane_positions(self):
+        """None, as the reader crate: a lambda scan's bands are images of their own."""
+        return None
+
     @property
     def metadata(self):
         if self._metadata is None:

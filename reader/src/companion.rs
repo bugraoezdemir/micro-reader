@@ -306,6 +306,19 @@ impl FormatFile for CompanionFile {
                       ..Default::default() })
     }
 
+    /// Each timepoint's position, from its first OME Plane (issue #40, point 6); the
+    /// companion's own, without the members' (they fill sizes, never positions).
+    fn plane_positions(&self, image: usize) -> Result<Option<crate::PlanePositions>> {
+        let im = &self.file.images[image];
+        let n_channels = self.member_of.is_some().then_some(im.shape[1] as usize);
+        let (m, _) = self.companion.metadata(im.series, im.start, n_channels, None)?;
+        let mut timepoints = m.timepoints;
+        timepoints.resize(im.shape[0] as usize, Vec::new());
+        let Some(mut p) = crate::PlanePositions::per_timepoint(&m.position, &timepoints) else { return Ok(None) };
+        p.coordinate_system = m.system.map(|_| 0);
+        Ok(Some(p))
+    }
+
     fn read(&self, cx: &ReadContext<'_>, image: usize, _level: usize, region: &[(usize, usize)],
             out: &mut [u8]) -> Result<()> {
         let im = &self.file.images[image];

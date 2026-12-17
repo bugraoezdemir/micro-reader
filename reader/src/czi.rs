@@ -252,6 +252,15 @@ impl FormatFile for CziFile {
         Ok(md)
     }
 
+    /// Each timepoint's position (issue #40, point 6); a stack's, its first part's.
+    fn plane_positions(&self, image: usize) -> Result<Option<crate::PlanePositions>> {
+        let r = match &self.stacks[image] {
+            Some(st) => st.parts[0],
+            None => self.levels[image][0],
+        };
+        Ok(self.czi.plane_positions(r))
+    }
+
     fn read(&self, cx: &ReadContext<'_>, image: usize, level: usize, region: &[(usize, usize)],
             out: &mut [u8]) -> Result<()> {
         match &self.stacks[image] {

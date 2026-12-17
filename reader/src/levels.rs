@@ -99,6 +99,11 @@ impl FormatFile for AllLevels {
         self.inner.close(engine)
     }
 
+    /// A level's planes lie where the full resolution's do (as its position).
+    fn plane_positions(&self, image: usize) -> Result<Option<crate::PlanePositions>> {
+        self.inner.plane_positions(self.at[image].0)
+    }
+
     fn coordinate_systems(&self) -> Vec<CoordinateSystem> {
         self.inner.coordinate_systems()
     }

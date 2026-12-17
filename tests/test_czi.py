@@ -1040,3 +1040,81 @@ def test_a_stack_whose_first_plane_is_missing_takes_its_focus_down(tmp_path):
     with _native(path) as f:
         found = {im.index["series"]: set(im.metadata.position) for im in f.images}
         assert found == {0: {"x", "y"}, 1: {"x", "y", "z"}}
+
+
+def _drifting_scan():
+    """A tile scan of two tiles at three timepoints whose first tile moves: 2 px right at
+    t 1, then 1 px down at t 2 (the stage drifts: issue #40, point 6), its stage tags and
+    focus moving with it; the second tile stays.  Plane t of tile 0 holds t + 1."""
+    tiles = []
+    for t, (dx, dy, focus) in enumerate([(0, 0, 10.0), (2, 0, 11.0), (2, 1, 12.5)]):
+        tiles.append(dict(series=0, mosaic=0, plane={"C": 0, "T": t}, x=dx, y=dy, height=8, width=10,
+                          dtype="u2", compression=0, payload=raw_payload(np.full((8, 10), t + 1, np.uint16)),
+                          tags={"StageXPosition": 105.0 + dx, "StageYPosition": 204.0 + dy,
+                                "FocusPosition": focus}))
+        tiles.append(dict(series=0, mosaic=1, plane={"C": 0, "T": t}, x=10, y=0, height=8, width=10,
+                          dtype="u2", compression=0, payload=raw_payload(np.full((8, 10), 9, np.uint16)),
+                          tags={"StageXPosition": 115.0, "StageYPosition": 204.0, "FocusPosition": focus}))
+    return tiles
+
+
+def test_a_tile_that_moves_reads_each_timepoint_in_its_own_box(tmp_path):
+    """Issue #40, point 6 (a): a tile is what the camera took, so it stays one frame (8 x
+    10) at every timepoint, each read from its own subblock, where one box over all
+    timepoints grew to 9 x 12 with rows and columns never acquired.  Bio-Formats reads a
+    tile so too.  Its position is the first timepoint's; ``plane_positions()`` holds each
+    timepoint's (the stage tags of its plane, the focus as z)."""
+    path = str(tmp_path / "drift.czi")
+    write_raw(path, _drifting_scan(), SCALING)
+    with _native(path, tiles="separate") as f:
+        moving, still = f.images
+        assert moving.shape == still.shape == (3, 1, 1, 8, 10)
+        for t in range(3):
+            assert (moving[t] == t + 1).all()
+        md = moving.metadata
+        assert {a: q.value for a, q in md.position.items()} == \
+            pytest.approx({"x": 100.5, "y": 200.5, "z": 10.0})
+        found = moving.plane_positions()
+        assert isinstance(found, micro_reader.PlanePositions)
+        assert (found.axes, found.coordinates, found.units) == ("tcz", "xyz", ("micrometer",) * 3)
+        assert found.coordinate_system == md.coordinate_system == "stage"
+        assert found.values.shape == (3, 1, 1, 3) and not found.values.flags.writeable
+        np.testing.assert_allclose(found.values[:, 0, 0], [[100.5, 200.5, 10.0], [102.5, 200.5, 11.0],
+                                                           [102.5, 201.5, 12.5]])
+        np.testing.assert_allclose(found["x"][:, 0, 0], [100.5, 102.5, 102.5])
+        assert found.at() == md.position                  # the planes at 0: the image's position
+        assert found.at(t=2, c=0) == {"x": micro_reader.Quantity(102.5, "micrometer"),
+                                      "y": micro_reader.Quantity(201.5, "micrometer"),
+                                      "z": micro_reader.Quantity(12.5, "micrometer")}
+        with pytest.raises(IndexError):
+            found.at(t=3)
+        with pytest.raises(KeyError):
+            found.at(y=0)
+        assert moving.plane_positions() is found         # read once
+        # the tile that stays: one box, as before, and its focus per timepoint
+        np.testing.assert_allclose(still.plane_positions().values[:, 0, 0, 2], [10.0, 11.0, 12.5])
+
+
+def test_a_scene_read_as_a_mosaic_keeps_one_canvas(tmp_path):
+    """ZEN places a mosaic's tiles on one canvas: the scene keeps its box around every
+    tile at every timepoint, so each timepoint's first pixel lies where the first one's
+    does when the stage and the canvas agree."""
+    path = str(tmp_path / "drift.czi")
+    write_raw(path, _drifting_scan(), SCALING)
+    with _native(path, tiles="mosaic") as f:
+        (scene,) = f.images
+        assert scene.shape == (3, 1, 1, 9, 20)
+        found = scene.plane_positions()
+        np.testing.assert_allclose(found.values[:, 0, 0, :2], [[100.5, 200.5]] * 3)
+
+
+def test_an_image_without_a_position_has_no_plane_positions(tmp_path):
+    a = np.zeros((8, 10), np.uint16)
+    path = str(tmp_path / "unplaced.czi")
+    write_raw(path, [dict(series=0, plane={"C": 0, "T": t}, x=t, y=0, height=8, width=10, dtype="u2",
+                          compression=0, payload=raw_payload(a)) for t in range(2)], SCALING)
+    with _native(path) as f:
+        (image,) = f.images
+        assert image.shape == (2, 1, 1, 8, 10)            # one frame: its own box per plane
+        assert image.metadata.position == {}
+        assert image.plane_positions() is None

@@ -15,7 +15,35 @@ import re
 from typing import Optional
 
 # the classes are Rust's (micro-reader-core, api_values.rs), one set for both routes
-from micro_reader_core import Channel, Metadata, Quantity  # noqa: F401
+from micro_reader_core import Channel, Metadata, PlanePositions, Quantity  # noqa: F401
+
+
+def per_timepoint(metadata, timepoints):
+    """``PlanePositions`` over (t, c, z), c and z of size 1, from each timepoint's position
+    (*timepoints*: a dict per timepoint, empty where none is recorded), in the coordinates,
+    units and system of *metadata*'s position; None when it has none, or when no timepoint
+    lies elsewhere (its position then holds for every plane).  As the crate's
+    ``PlanePositions::per_timepoint``."""
+    import numpy as np
+    position = metadata.position
+    if not position or len(timepoints) < 2:
+        return None
+    coordinates = tuple(position)
+    values = np.full((len(timepoints), 1, 1, len(coordinates)), np.nan)
+    for t, found in enumerate(timepoints):
+        for k, a in enumerate(coordinates):
+            q = found.get(a)
+            if q is not None:
+                try:
+                    values[t, 0, 0, k] = q.to(position[a].unit).value
+                except (KeyError, ValueError):
+                    pass
+    first = np.array([position[a].value for a in coordinates])
+    rows = values[:, 0, 0]
+    if np.all((rows == first) | np.isnan(rows)):
+        return None
+    return PlanePositions("tcz", "".join(coordinates), tuple(position[a].unit for a in coordinates), values,
+                          metadata.coordinate_system)
 
 
 #: OME-Zarr's units (UDUNITS-2 names), with each one's size in metres or

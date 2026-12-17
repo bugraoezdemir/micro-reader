@@ -177,6 +177,10 @@ class _RustCziImage(Image):
                         position=position, channels=channels,
                         coordinate_system=STAGE if md["coordinate_system"] is not None else None)
 
+    def _read_plane_positions(self):
+        from ._czi_metadata import STAGE
+        return self._czi._model.plane_positions(self._rid, STAGE)
+
     def close(self) -> None:
         self._closed = True
 

@@ -365,6 +365,8 @@ struct State {
     exact: Option<bool>,
     facts: Option<Py<PyDict>>,
     tiles: Option<Py<PyList>>,
+    /// `plane_positions()`, once read (its inner None: the file records none per plane)
+    plane_positions: Option<Option<Py<crate::api_values::PlanePositions>>>,
 }
 
 /// One image of a file (one spatial frame), read by rectangle: the crate's image ``k`` at
@@ -711,6 +713,31 @@ impl Image {
             observer.call1(py, (slf, md.clone_ref(py)))?;
         }
         Ok(md)
+    }
+
+    /// Where each plane's first pixel lies, for a file that records a position per plane
+    /// (a CZI tile whose stage moves between timepoints: issue #40, point 6), as a
+    /// ``PlanePositions`` over the image's stored plane axes; None when ``metadata.position``
+    /// holds for every plane, as far as the format reads. Read on first call (it may read
+    /// a little of the file per plane); every resolution level and part has the image's.
+    fn plane_positions(&self, py: Python<'_>) -> PyResult<Option<Py<crate::api_values::PlanePositions>>> {
+        if let Some(found) = self.state.lock().unwrap().plane_positions.as_ref() {
+            return Ok(found.as_ref().map(|p| p.clone_ref(py)));
+        }
+        let file = self.handle().live(py)?;
+        let k = self.k;
+        let found = py.detach(|| file.plane_positions(k)).map_err(fail)?;
+        let built = match found {
+            Some(p) => {
+                let systems = file.coordinate_systems();
+                let system = p.coordinate_system.and_then(|s| systems.get(s)).map(|s| s.id.clone());
+                Some(Py::new(py, crate::api_values::PlanePositions::of(py, &p, system.as_deref())?)?)
+            }
+            None => None,
+        };
+        let mut state = self.state.lock().unwrap();
+        let kept = state.plane_positions.get_or_insert(built);
+        Ok(kept.as_ref().map(|p| p.clone_ref(py)))
     }
 
     /// This image's pyramid, full resolution first.
