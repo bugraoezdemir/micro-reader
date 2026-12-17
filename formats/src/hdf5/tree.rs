@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use super::objects::{Link, Object, TypeDesc, H5};
@@ -28,9 +29,24 @@ pub struct Node {
     pub name: String,
 }
 
-/// HDF5 files kept open at once by a tree (a Luxendo experiment has thousands); a file
-/// closed is opened again when asked for.
-pub const OPEN_FILES: usize = 64;
+/// The HDF5 files whose parse a tree keeps open at once by default (a Luxendo experiment
+/// has thousands).
+pub const DEFAULT_OPEN_FILES: usize = 64;
+
+static OPEN_FILES: AtomicUsize = AtomicUsize::new(DEFAULT_OPEN_FILES);
+
+/// The HDF5 files whose parse a tree keeps open at once (issue #40, point 3):
+/// [`set_open_files`], else [`DEFAULT_OPEN_FILES`]. A file closed is opened again when
+/// asked for; what was read from it (objects, chunk maps) stays.
+pub fn open_files() -> usize {
+    OPEN_FILES.load(Relaxed)
+}
+
+/// Set [`open_files`] (at least 1), for every tree from now on; None sets the default
+/// back. The reader crate's `settings::set_open_hdf5_files` sets it.
+pub fn set_open_files(n: Option<usize>) {
+    OPEN_FILES.store(n.unwrap_or(DEFAULT_OPEN_FILES).max(1), Relaxed);
+}
 
 /// One file of a tree: its path, root group, and its open parse (None: closed).
 struct Slot {
@@ -68,9 +84,10 @@ impl Tree {
         self.files.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Keep at most `OPEN_FILES` parses open (the least recently opened closed first).
+    /// Keep at most [`open_files`] parses open (the least recently opened closed first).
     fn evict(files: &mut (Vec<Slot>, std::collections::VecDeque<usize>)) {
-        while files.1.len() > OPEN_FILES {
+        let keep = open_files();
+        while files.1.len() > keep {
             let Some(k) = files.1.pop_front() else { break };
             files.0[k].h5 = None;
         }
@@ -103,6 +120,24 @@ impl Tree {
 
     pub fn path(&self, file: usize) -> PathBuf {
         self.slots().0[file].path.clone()
+    }
+
+    /// The files whose parse is open now.
+    pub fn parsed(&self) -> usize {
+        self.slots().0.iter().filter(|s| s.h5.is_some()).count()
+    }
+
+    /// Close every file's parse: what was read from them stays (objects, chunk maps), and
+    /// a file is opened again when asked for. A model is done with its files once open,
+    /// and a read once planned (the read engine reads the pixels with its own handles):
+    /// they are closed then, so that between reads a set of thousands of files keeps no
+    /// parse open (issue #40, point 3).
+    pub fn close_parses(&self) {
+        let mut files = self.slots();
+        for s in files.0.iter_mut() {
+            s.h5 = None;
+        }
+        files.1.clear();
     }
 
     fn h5(&self, file: usize) -> Result<Arc<Mutex<H5>>> {

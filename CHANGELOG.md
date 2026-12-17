@@ -43,6 +43,21 @@
   its centre minus half the field at the calibrated size. Its z stays the first plane's
   `PositionZ`. An index without a matrix, or with one that is not 3 × 3 or larger, keeps
   the sizes it gives.
+- **`set_open_hdf5_files` bounds every HDF5 file the process keeps open** (issue #40,
+  point 3). It bounded the read engine's files only: the HDF5 model kept the files it
+  parsed open as well, up to 64 whatever the setting. A Luxendo experiment of 12 files
+  held all 12 after `open`, and 16-18 while reading at a limit of 4. The model now closes
+  its files once the file is open and once a read is planned (what it read from them
+  stays), so between reads only the engine's files are open, at most the limit; and it
+  parses at most that many at once. `File._open_members()` counts both.
+- **A forked child reads** (issue #40, point 4). A child of `multiprocessing`'s "fork"
+  (Linux's default before Python 3.14) hung on its first read once the parent had read on
+  its decoding threads: it had the parent's thread pools, but not their threads. The read
+  engine makes a child its own pools (the parent's are left alone), KLB decodes on them
+  rather than on rayon's global pool, which a child cannot make again, and on the Python
+  route the decode pool and the per-thread file handles are made anew in the child (a
+  handle shared with the parent shares its file position). The child can read a `File`
+  the parent opened, or open its own, with any number of decode threads.
 
 ### Faster
 

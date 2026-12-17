@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import builtins
+import os
 import threading
 from collections import OrderedDict
 
@@ -25,9 +26,14 @@ class ThreadHandles:
         self._engine = None
 
     def get(self):
+        """This thread's handle.  A forked child gets its own, not its parent's: the two
+        would share one file position, and a seek in one process would move the other's
+        read (issue #40, point 4)."""
         fh = getattr(self._local, "fh", None)
-        if fh is None or fh.closed:
+        pid = os.getpid()
+        if fh is None or fh.closed or getattr(self._local, "pid", pid) != pid:
             fh = self._local.fh = builtins.open(self.path, "rb", buffering=0)
+            self._local.pid = pid
             with self._lock:
                 self._all.append(fh)
         return fh

@@ -350,7 +350,8 @@ impl Piece {
 pub struct Engine {
     pub files: Files,
     pub cache: Mutex<Cache>,
-    pools: Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>,
+    /// the process the pools were made in, and the pools by size
+    pools: Mutex<(u32, HashMap<usize, Arc<rayon::ThreadPool>>)>,
 }
 
 /// What one call reads: checked pieces and what they point to.
@@ -393,11 +394,23 @@ enum Job {
 impl Engine {
     pub fn new(cache_limit: usize, item_limit: usize) -> Self {
         Self { files: Files::default(), cache: Mutex::new(Cache::new(cache_limit, item_limit)),
-               pools: Mutex::new(HashMap::new()) }
+               pools: Mutex::new((std::process::id(), HashMap::new())) }
     }
 
+    /// The pool of `threads` threads, made on first use in this process. A forked child
+    /// (`multiprocessing`'s "fork") has its parent's engine, but not the threads of its
+    /// pools: a read on one would wait for them forever (issue #40, point 4). The child
+    /// makes its own pools, and leaves its parent's alone: dropping one would wake threads
+    /// that are not there. The files stay: they are read at an offset (`pread`), not from
+    /// a shared position.
     pub(crate) fn pool(&self, threads: usize) -> Result<Arc<rayon::ThreadPool>, String> {
-        let mut pools = self.pools.lock().unwrap();
+        let mut guard = self.pools.lock().unwrap_or_else(|p| p.into_inner());
+        let (made_in, pools) = &mut *guard;
+        let pid = std::process::id();
+        if *made_in != pid {
+            pools.drain().for_each(std::mem::forget);
+            *made_in = pid;
+        }
         if let Some(p) = pools.get(&threads) {
             return Ok(p.clone());
         }
