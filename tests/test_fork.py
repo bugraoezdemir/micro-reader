@@ -2,7 +2,8 @@
 before Python 3.14) reads after its parent read on its decoding threads. The child has
 its parent's memory but not its threads: a pool made in the parent has none there, and a
 read waiting on one waited forever. The child now makes its own pools (the read engine's,
-the Python route's), and its own file handles where they read from a shared position.
+the Python route's), and its own file handles where they read from a shared position (the
+Python route's).
 
 Each child reads another half of the image than its parent read, so that it decodes
 rather than finds its pixels in the parent's cache, and enough for the engine to use its
@@ -92,3 +93,46 @@ def test_a_forked_child_opens_a_file_of_its_own(path, data, four_threads):
     with micro_reader.open(path) as f:
         np.testing.assert_array_equal(_half(f.images[0], 0), data[:HALF])
         assert _in_child(read) == ("ok", int(data[HALF:].astype(np.int64).sum()))
+
+
+def test_a_forked_child_reads_through_handles_of_its_own(tmp_path):
+    """The Python route's per-thread handles (``_io.ThreadHandles``) read with a seek and
+    a read. A forked child had its parent's handle, and the two processes share its file
+    position: while both read, each moved the other's, and a read got another place's
+    bytes or ended early (CorruptFileError). The child opens its own."""
+    from micro_reader._io import ThreadHandles
+
+    path = tmp_path / "blocks.bin"
+    path.write_bytes(b"".join(bytes([k]) * 4096 for k in range(256)))    # block k: byte k
+    handles = ThreadHandles(str(path))
+    handles.read(0, 16)                                                  # the parent's handle
+
+    def reads(seed, rounds=200000):
+        wrong = 0
+        for i in range(rounds):
+            k = (seed + 7 * i) % 256
+            wrong += handles.read(k * 4096, 4096) != bytes([k]) * 4096
+        return wrong
+
+    ctx = mp.get_context("fork")
+    answer, go = ctx.Queue(), ctx.Event()
+
+    def run():
+        go.wait(10)                                                     # both read at once
+        try:
+            answer.put(("ok", reads(1)))
+        except BaseException as e:  # noqa: BLE001 - reported to the parent
+            answer.put(("error", repr(e)))
+
+    child = ctx.Process(target=run)
+    child.start()
+    go.set()
+    try:
+        assert reads(2) == 0
+    finally:
+        child.join(120)
+        if child.is_alive():
+            child.kill()
+            child.join()
+    assert answer.get(timeout=10) == ("ok", 0)
+    handles.close()

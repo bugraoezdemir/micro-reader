@@ -49,15 +49,19 @@
   held all 12 after `open`, and 16-18 while reading at a limit of 4. The model now closes
   its files once the file is open and once a read is planned (what it read from them
   stays), so between reads only the engine's files are open, at most the limit; and it
-  parses at most that many at once. `File._open_members()` counts both.
+  parses at most that many at once. `File._open_members()` counts both. On that
+  experiment at a limit of 4: no file open after `open`, 4 at most while reading.
 - **A forked child reads** (issue #40, point 4). A child of `multiprocessing`'s "fork"
   (Linux's default before Python 3.14) hung on its first read once the parent had read on
   its decoding threads: it had the parent's thread pools, but not their threads. The read
   engine makes a child its own pools (the parent's are left alone), KLB decodes on them
-  rather than on rayon's global pool, which a child cannot make again, and on the Python
-  route the decode pool and the per-thread file handles are made anew in the child (a
-  handle shared with the parent shares its file position). The child can read a `File`
-  the parent opened, or open its own, with any number of decode threads.
+  rather than on rayon's global pool, which a child cannot make again, and the Python
+  route's decode pool is made anew in the child (it hung there too, as on a KLB file). The
+  child can read a `File` the parent opened, or open its own, with any number of decode
+  threads. On the Python route a child also read a file its parent had read through the
+  parent's handle, whose file position the two processes share: when both read, each
+  moved the other's position, and a read got another place's bytes or ended early
+  (`CorruptFileError`). A child now opens its own handles.
 
 ### Faster
 
