@@ -150,6 +150,10 @@ impl FormatFile for AllLevels {
         self.inner.file_facts()
     }
 
+    fn late_warnings(&self) -> Vec<crate::Warning> {
+        self.inner.late_warnings()
+    }
+
     fn open_members(&self) -> usize {
         self.inner.open_members()
     }

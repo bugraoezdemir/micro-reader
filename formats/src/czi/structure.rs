@@ -455,6 +455,48 @@ pub fn attachments(f: &View) -> Result<Vec<Attachment>> {
     Ok(out)
 }
 
+/// Files with at most this many full-resolution subblocks are checked whole at open;
+/// larger ones only on a sample (`SAMPLE` entries), and each subblock when it is read.
+pub const CHECK_ALL: usize = 1024;
+/// Entries a large file is checked on at open: the first and last by position, and
+/// the others spread evenly between them.
+pub const SAMPLE: usize = 64;
+
+/// What `open_view` runs: `recover` over every entry of a small file; on a large one,
+/// `recover` only when an entry of the sample does not point at its subblock (each
+/// subblock is checked again when it is read: `Czi::data`). Reading every subblock
+/// header took 81 minutes for a 586 GB tile scan of 1.2 million subblocks on NFS.
+pub fn check(f: &View, entries: &mut [Entry]) -> Result<Option<Damage>> {
+    if entries.len() > CHECK_ALL {
+        let mut by_position: Vec<usize> = (0..entries.len()).collect();
+        by_position.sort_by_key(|&k| entries[k].position);
+        let n = by_position.len();
+        let sound = (0..SAMPLE).map(|i| by_position[i * (n - 1) / (SAMPLE - 1)])
+            .all(|k| inline_key(f, entries[k].position).as_ref() == Some(&entries[k].key));
+        if sound {
+            return Ok(None);
+        }
+    }
+    recover(f, entries)
+}
+
+/// The pixel data (offset, size) of the subblock at `position`, when the entry stored
+/// in its segment header is `key`; None when no subblock starts there or it is
+/// another one (the directory is damaged). One read, as `data_range`'s.
+pub fn checked_data_range(f: &View, position: i64, key: &Key) -> Result<Option<(u64, u64)>> {
+    if position < 0 {
+        return Ok(None);
+    }
+    let head = read_at(f, position as u64, 32 + 16 + 32 + 20 * 16)?;
+    if head.len() < 80 || &head[..16] != SUBBLOCK_MAGIC {
+        return Ok(None);
+    }
+    if parse_entry(&head, 32 + 16).ok().map(|(e, _)| e.key).as_ref() != Some(key) {
+        return Ok(None);
+    }
+    data_range_of(&head, position).map(Some)
+}
+
 /// A subblock's pixel data: (offset, size), from its segment header.
 pub fn data_range(f: &View, position: i64) -> Result<(u64, u64)> {
     if position < 0 {
@@ -464,9 +506,14 @@ pub fn data_range(f: &View, position: i64) -> Result<(u64, u64)> {
     if head.len() < 80 || text(&head[..16]) != "ZISRAWSUBBLOCK" {
         return Err(Error::new(ErrorKind::Malformed, format!("no subblock at byte {position}")).at(position as u64));
     }
-    let metadata_size = i32_at(&head, 32) as i64;
-    let data_size = i64_at(&head, 40);
-    let ndims = i32_at(&head, 32 + 44) as i64;
+    data_range_of(&head, position)
+}
+
+/// `data_range` from the first 80 bytes of the segment at `position`.
+fn data_range_of(head: &[u8], position: i64) -> Result<(u64, u64)> {
+    let metadata_size = i32_at(head, 32) as i64;
+    let data_size = i64_at(head, 40);
+    let ndims = i32_at(head, 32 + 44) as i64;
     let offset = position + 32 + 16 + 240.max(32 + 20 * ndims) + metadata_size;
     Ok((offset as u64, data_size as u64))
 }
@@ -494,7 +541,7 @@ pub fn open_view(f: &View) -> Result<CziStructure> {
     let mut idx: Vec<usize> = (0..entries.len()).filter(|&k| !any_level0 || entries[k].level0).collect();
     // recover works on a slice: gather the checked entries, then put them back
     let mut checked: Vec<Entry> = idx.iter().map(|&k| entries[k].clone()).collect();
-    let damage = recover(f, &mut checked)?;
+    let damage = check(f, &mut checked)?;
     for (k, e) in idx.drain(..).zip(checked) {
         entries[k] = e;
     }

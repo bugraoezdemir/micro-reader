@@ -64,6 +64,12 @@ fn say<'a>(py: Python<'_>, said: impl IntoIterator<Item = (&'a str, String)>) ->
     Ok(())
 }
 
+/// What reads of *file* found that warns, said once (a CZI whose directory a read found
+/// damaged: a large one is checked on a sample at open).
+fn say_late(py: Python<'_>, file: &micro_reader::File) -> PyResult<()> {
+    say(py, file.late_warnings().iter().map(|w| (w.category.python_name(), w.text.clone())))
+}
+
 fn warn_as(py: Python<'_>, category: &Bound<'_, PyType>, text: &str) -> PyResult<()> {
     let text = CString::new(text.replace('\0', " ")).unwrap_or_default();
     PyErr::warn(py, category.as_any(), &text, 1)
@@ -478,6 +484,7 @@ impl Image {
             })
         };
         drop(buf);
+        say_late(py, file)?;
         found.map_err(fail)
     }
 
@@ -506,6 +513,7 @@ impl Image {
             }
         });
         drop(buf);
+        say_late(py, file)?;
         found.map_err(fail)
     }
 
@@ -579,6 +587,8 @@ impl Image {
             py.detach(|| file.view_level_metadata(k, level, view)
                 .and_then(|md| micro_reader::json::view_metadata(file, k, view, &md)))
         };
+        // reading a CZI subblock's tags checks it as a read does, and may find damage
+        say_late(py, file)?;
         found.map_err(fail)
     }
 }
@@ -1359,6 +1369,15 @@ impl File {
     }
 
     fn __getattr__<'py>(slf: &Bound<'py, Self>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+        // a CZI's damage report as it is now: a read can find damage after open (a large
+        // file is checked on a sample at open, and each subblock when it is read)
+        if name == "damage" {
+            if let Value::Object(facts) = micro_reader::json::file_facts(&slf.get().h.get().file.file_facts()) {
+                if let Some(damage) = facts.get("damage") {
+                    return json_py(slf.py(), damage);
+                }
+            }
+        }
         if let Some(found) = slf.get().attrs.bind(slf.py()).get_item(name)? {
             return Ok(found);
         }

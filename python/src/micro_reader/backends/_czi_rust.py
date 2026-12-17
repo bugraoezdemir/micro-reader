@@ -105,6 +105,8 @@ class _RustCziImage(Image):
                 strides, _raw_task_bytes(), _stream_bytes(), _engine.has("HAS_JXRLIB"))
         except _core.FormatError as exc:
             raise _error(exc) from None
+        finally:
+            self._czi._warn_late()
         if left:
             raise CorruptFileError(f"{self._czi.path!r}: {left} pieces the read engine cannot read")
         read = 0
@@ -161,7 +163,11 @@ class _RustCziImage(Image):
 
     def _read_metadata(self):
         from ._czi_metadata import STAGE
-        md = self._czi._model.metadata(self._rid)
+        try:
+            md = self._czi._model.metadata(self._rid)
+        finally:
+            # reading a subblock's tags checks it as a read does, and may find damage
+            self._czi._warn_late()
         position = {a: _q(q) for a, q in md["position"].items()}
         channels = tuple(Channel(name=c["name"], color=c["color"],
                                  emission_wavelength=_q(c["emission"]),
@@ -188,7 +194,6 @@ class _RustCziFile(File):
         self._model = model
         self._handles = ThreadHandles(path)
         self._number = None
-        self.damage = model.damage or {}
         self.decode_cache = None
         for w in model.warnings:
             if w.startswith("DAMAGED CZI FILE"):
@@ -230,6 +235,19 @@ class _RustCziFile(File):
             image._position = n
         plate = self._plate(model.plate) if model.plate else None
         super().__init__(path, images, plates=[plate] if plate else [])
+
+    @property
+    def damage(self) -> dict:
+        """The damage report, {} for a sound file: found at open, or by a read (a large
+        file is checked on a sample at open, and each subblock when it is read)."""
+        return self._model.damage or {}
+
+    def _warn_late(self) -> None:
+        """Warns of damage a read found, once."""
+        w = self._model.take_late_warning()
+        if w:
+            from .czi import DamagedFileWarning
+            warnings.warn(DamagedFileWarning(w), stacklevel=5)
 
     @property
     def _level0(self) -> list:

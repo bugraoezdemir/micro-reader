@@ -5,7 +5,8 @@
 For every CZI file: the subblock directory (every entry, field by field), the
 check and recovery of damaged files, and the attachment directory, from
 micro_reader_core.czi_structure (Rust) and from backends/czi.py's _directory,
-_recover and _attachments. Prints one line per file that differs, and a summary
+_check (the sampled check of large files, then _recover) and _attachments. Prints
+one line per file that differs, and a summary
 with both parsers' times.
 """
 import builtins
@@ -24,7 +25,7 @@ def python_side(path):
     with builtins.open(path, "rb") as fh:
         entries = czi._directory(fh)
         level0 = [e for e in entries if e.level0] or entries
-        damage = czi._recover(fh, path, level0)
+        damage = czi._check(fh, path, level0)
         if damage:
             for e in level0:
                 if e.key in damage["unresolved_keys"]:

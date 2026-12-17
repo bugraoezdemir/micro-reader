@@ -64,10 +64,13 @@ def read_xml(fh):
         return None
 
 
-def subblock_tags(fh, position: int) -> dict:
-    """The ``Tags`` of the subblock segment at *position*: {tag: text}."""
-    fh.seek(position)
-    head = fh.read(32 + 48)
+def subblock_tags(fh, position: int, head: bytes = None) -> dict:
+    """The ``Tags`` of the subblock segment at *position*: {tag: text}. *head*: the
+    start of the segment, when the caller has read it (``_CziImage._tags``, which
+    checks the segment holds the subblock's own entry)."""
+    if head is None:
+        fh.seek(position)
+        head = fh.read(32 + 48)
     if head[:14] != b"ZISRAWSUBBLOCK":
         return {}
     metadata_size, = struct.unpack_from("<i", head, 32)
@@ -307,7 +310,7 @@ def measured_step(image, fh, tags: dict):
         return None
     last = image._planes[min(k for k in image._planes if k[t] == t1)].subblocks[0]
     a = acquisition_time(tags)
-    b = acquisition_time(subblock_tags(fh, last.position)) if last.position >= 0 else None
+    b = acquisition_time(image._tags(last))
     if a is None or b is None:
         return None
     return quantity((b - a).total_seconds() / (t1 - t0), "second")
@@ -322,7 +325,7 @@ def plane_position(image, fh, root, key, sizes: dict, scene=None) -> tuple:
     origin = image._plane_origin(key)
     position, tags = {}, {}
     if s.position >= 0:
-        tags = subblock_tags(fh, s.position)
+        tags = image._tags(s)
         if scene is not True:
             position = first_pixel_position(origin, position_from_tags(tags), s, sizes)
     if not position and scene is not False:
