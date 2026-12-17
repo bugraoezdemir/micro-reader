@@ -33,6 +33,17 @@
 
 ### Fixed
 
+- **Concurrent reads under a small decoding budget no longer hang** (micro-glancer on a
+  Columbus plate, 2026-12-15). The read engine reserved memory for a whole batch on the
+  calling thread, then waited for its thread pool. While a thread waits there, rayon
+  may run other parallel work on it, and that work may wait for a part running on
+  another thread. That part could in turn be waiting for the room the first thread's
+  reservation kept, so neither ever went on. Under microgate's budget, decoding gets 64 MB
+  when the read units are small, and one batch reserved up to 37 MB of it. Now each job
+  reserves only what it decodes, and only while it decodes it: a segment and its
+  compressed bytes, or a raw read buffer. Nothing is held while a thread waits for
+  other threads. The limit is kept as before. The Python route (`MICRO_READER_ROUTE=python`)
+  still reserves per batch.
 - **Harmony and Columbus pixel sizes are calibrated by the channel's `OrientationMatrix`**
   (issue #40, point 7). The index gives each channel a matrix
   `[[sx,0,0,tx],[0,sy,0,ty],[0,0,sz,tz]]`, and Harmony's stitched images scale the

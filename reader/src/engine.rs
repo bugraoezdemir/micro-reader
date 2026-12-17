@@ -493,6 +493,12 @@ impl Engine {
                 Job::Area(i) | Job::Stream(i) => *i,
                 Job::Raw(v) | Job::Segment(v) => v[0],
             };
+            // a raw job's read buffer (segments reserve in `segment`, after the cache)
+            let _hold = match job {
+                Job::Raw(_) => Some(crate::memory::reserve(CHUNK_BYTES, "a raw read buffer of the read engine")
+                    .map_err(|e| e.message)?),
+                _ => None,
+            };
             run(job).map(|n| (first, n))
         };
         let work: usize = jobs.iter().map(|job| match job {
@@ -512,26 +518,13 @@ impl Engine {
                 8 * p.seg_rows * p.seg_cols * c.samples * c.itemsize
             }
         }).sum();
-        // the memory budget (`_engine.Batch._run`): at most one decoded segment per
-        // thread at once, plus a raw read buffer each
-        let max_segment = jobs.iter().map(|job| match job {
-            Job::Segment(v) => {
-                let p = &plan.pieces[v[0]];
-                let c = &plan.codecs[p.codec];
-                p.seg_rows * p.seg_cols * c.samples * c.itemsize
-            }
-            _ => 0,
-        }).max().unwrap_or(0);
-        // streamed and area jobs reserve their own bands as they decode them: they are left
-        // out of the batch's hold, and the hold leaves them half the budget at least (a
-        // hold of the whole budget made them wait for room that never came)
-        let whole = jobs.iter().filter(|j| matches!(j, Job::Raw(_) | Job::Segment(_))).count();
-        let own = jobs.len() - whole;
-        let limit = crate::memory::limit();
-        let hold = if whole == 0 { 0 } else {
-            (threads.max(1).min(whole) * (max_segment + (4 << 20))).min(if own > 0 { limit / 2 } else { limit })
-        };
-        let _hold = crate::memory::reserve(hold, "segments decoded by the read engine").map_err(|e| e.message)?;
+        // the memory budget: each job reserves what it decodes while it decodes it (a
+        // segment and its compressed bytes, a raw read buffer; streamed and area jobs
+        // their bands), never more. A hold for the whole batch, taken on this thread
+        // before the pool runs the jobs, could deadlock: while this thread waits for the
+        // pool it may run other parallel work (rayon steals), and that work could wait
+        // for a thread that waits for the room this hold keeps (a viewer's concurrent
+        // overview reads of a Columbus plate hung so, 2026-12-15)
         if threads <= 1 || jobs.len() < 2 || work < SMALL_WORK {
             return jobs.iter().map(counted).collect();
         }
@@ -568,6 +561,11 @@ impl Engine {
             return Err(crate::memory::too_large(&format!("a segment at byte {} of {}{how}", first.offset,
                                                          quoted(&source.path)), need).message);
         }
+        // this segment and its compressed bytes, reserved while they are decoded (on the
+        // thread that decodes them: nothing else runs on it meanwhile)
+        let bytes = if crate::memory::fits(need + first.count) { need + first.count } else { need };
+        let _hold = crate::memory::reserve(bytes, &format!("a segment at byte {} of {}", first.offset, quoted(&source.path)))
+            .map_err(|e| e.message)?;
         let table = first.table.map(|t| plan.tables[t].as_slice());
         SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
