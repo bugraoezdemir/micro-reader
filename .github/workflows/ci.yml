@@ -163,5 +163,8 @@ jobs:
           python -m twine check --strict dist/* wheels/*
       - name: the built wheel installs and imports with its native packages (not the source tree)
         run: |
+          # this PR's native wheels first, never PyPI's: until a release bumps core's version,
+          # PyPI has a wheel of the same version without what the PR added to it
+          python -m pip install --no-index --find-links wheels micro-reader-core micro-reader-codecs
           python -m pip install --find-links wheels dist/*.whl
           cd /tmp && python -c "import micro_reader, micro_reader_codecs, micro_reader_core as m; from micro_reader import _engine; assert _engine.enabled(); print(micro_reader.__file__, m.__version__, m.CODECS_VERSION)"
