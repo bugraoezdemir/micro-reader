@@ -237,8 +237,11 @@ impl H5Files {
     #[new]
     #[pyo3(signature = (path, backend, mosaic=false, all_levels=false))]
     fn new(py: Python<'_>, path: &str, backend: &str, mosaic: bool, all_levels: bool) -> PyResult<Self> {
-        py.detach(|| micro_reader_formats::hdf5::models::Files::open(path, backend, mosaic, all_levels))
-            .map(H5Files).map_err(crate::errors::to_py_err)
+        let m = py.detach(|| micro_reader_formats::hdf5::models::Files::open(path, backend, mosaic, all_levels))
+            .map_err(crate::errors::to_py_err)?;
+        // the model is built: its files' parses are closed (issue #40, point 3)
+        m.tree.close_parses();
+        Ok(H5Files(m))
     }
 
     /// {"format", "warnings": [(kind, text)], "images": [{"axes", "shape", "dtype", "name",
@@ -364,7 +367,10 @@ impl H5Files {
         }
         let (addr, len) = (buf.buf_ptr() as usize, buf.len_bytes());
         let plan = py.detach(|| -> micro_reader_formats::error::Result<micro_reader_formats::hdf5::plan::Plan> {
-            let plan = self.0.plan(k, &ranges, &strides)?;
+            let plan = self.0.plan(k, &ranges, &strides);
+            // planned: the engine reads with its own handles, the parses can go
+            self.0.tree.close_parses();
+            let plan = plan?;
             for f in &plan.fills {
                 fill(addr, len, f)?;
             }

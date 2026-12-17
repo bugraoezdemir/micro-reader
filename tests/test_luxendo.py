@@ -239,6 +239,39 @@ def test_open_files_are_bounded(tmp_path, monkeypatch, request):
         assert open_members(f, lambda f: len(f._files._open)) <= 2
 
 
+def _h5_handles() -> int:
+    """The HDF5 files this process holds open now (Linux)."""
+    n = 0
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            n += os.readlink(f"/proc/self/fd/{fd}").endswith(".h5")
+        except OSError:
+            pass
+    return n
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="counts the process's open files (Linux)")
+def test_the_process_holds_no_more_hdf5_files_than_the_limit(tmp_path, monkeypatch, request):
+    """Issue #40, point 3: the HDF5 model parses an experiment's files to open it and to
+    plan a read, and closes them once done; between reads the process holds the read
+    engine's files only, at most the limit. Before, every file parsed stayed open (up to
+    64 at any limit), so an experiment of 8 files held 8 after opening it."""
+    limit_open_members(request, monkeypatch, 2, luxendo, "OPEN_FILES", "set_open_hdf5_files")
+    root = tmp_path / "exp"
+    data = experiment(root, n_t=4)[(0, "long")]                  # 8 files
+    before = _h5_handles()
+    with micro_reader.open(root) as f:
+        assert _h5_handles() == before                            # opened: nothing kept open
+        image = f.images[0]
+        for t in range(4):
+            for c in range(2):
+                np.testing.assert_array_equal(image.read(t=t, c=c), data[t, c])
+                assert _h5_handles() - before <= 2
+        np.testing.assert_array_equal(image[...], data)
+        assert _h5_handles() - before <= 2
+    assert _h5_handles() == before
+
+
 def test_reading_after_close(tmp_path):
     root = tmp_path / "exp"
     experiment(root, n_t=1)
