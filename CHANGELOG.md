@@ -43,6 +43,25 @@
   its centre minus half the field at the calibrated size. Its z stays the first plane's
   `PositionZ`. An index without a matrix, or with one that is not 3 × 3 or larger, keeps
   the sizes it gives.
+- **`set_open_hdf5_files` bounds every HDF5 file the process keeps open** (issue #40,
+  point 3). It bounded the read engine's files only: the HDF5 model kept the files it
+  parsed open as well, up to 64 whatever the setting. A Luxendo experiment of 12 files
+  held all 12 after `open`, and 16-18 while reading at a limit of 4. The model now closes
+  its files once the file is open and once a read is planned (what it read from them
+  stays), so between reads only the engine's files are open, at most the limit; and it
+  parses at most that many at once. `File._open_members()` counts both. On that
+  experiment at a limit of 4: no file open after `open`, 4 at most while reading.
+- **A forked child reads** (issue #40, point 4). A child of `multiprocessing`'s "fork"
+  (Linux's default before Python 3.14) hung on its first read once the parent had read on
+  its decoding threads: it had the parent's thread pools, but not their threads. The read
+  engine makes a child its own pools (the parent's are left alone), KLB decodes on them
+  rather than on rayon's global pool, which a child cannot make again, and the Python
+  route's decode pool is made anew in the child (it hung there too, as on a KLB file). The
+  child can read a `File` the parent opened, or open its own, with any number of decode
+  threads. On the Python route a child also read a file its parent had read through the
+  parent's handle, whose file position the two processes share: when both read, each
+  moved the other's position, and a read got another place's bytes or ended early
+  (`CorruptFileError`). A child now opens its own handles.
 
 ### Faster
 
@@ -69,6 +88,14 @@
     A pyramid subblock that is not where its entry says is an error.
   - Smaller files are checked whole at open, as before.
 
+- **CZI metadata is read from one parse of the file's XML**: each image's metadata
+  parsed the whole XML two to four times (pixel sizes, channels, the scene's position,
+  the time series' interval), so a file of many scenes spent most of its time there.
+  The XML is now parsed once, on first use, and its pixel sizes, scenes and plate
+  kept; a channel list is kept once made. The full-plate CZI of 1,200 images: every
+  image's metadata in 0.05 s instead of 38 s; a CZI of 500 scenes in 0.02 s instead of
+  8.3 s; 151 CZIs, 13,701 images: 0.8 s instead of 85 s. The metadata is unchanged
+  (compared image by image on all 151).
 - **Reads of a set of many files run in parallel** (a plate of one file per field, as
   Columbus, InCell or MetaXpress write them). Each read that opened a file copied the
   list of all the set's files and opened the file inside the set's lock, and each file

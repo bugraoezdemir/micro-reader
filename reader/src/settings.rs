@@ -110,14 +110,18 @@ pub fn set_open_members(n: Option<usize>) {
 }
 
 /// The HDF5 files of a Luxendo experiment (or any HDF5 set) kept open between reads
-/// (`luxendo.OPEN_FILES`, 64).
+/// (`luxendo.OPEN_FILES`, 64): by the read engine, and as parses by the HDF5 model while
+/// it opens or plans a read (`micro_reader_formats::hdf5::tree::open_files`), which
+/// closes them once done (issue #40, point 3).
 pub fn open_hdf5_files() -> usize {
     OPEN_HDF5_FILES.load(Relaxed)
 }
 
-/// Set [`open_hdf5_files`] (at least 1); None sets the default back.
+/// Set [`open_hdf5_files`] (at least 1), the HDF5 model's parses included; None sets the
+/// default back.
 pub fn set_open_hdf5_files(n: Option<usize>) {
     OPEN_HDF5_FILES.store(n.unwrap_or(64).max(1), Relaxed);
+    micro_reader_formats::hdf5::tree::set_open_files(n);
 }
 
 /// The most bytes an uncompressed read skips between rows rather than issuing one more

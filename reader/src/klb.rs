@@ -1,7 +1,8 @@
 //! KLB reads (moved from micro-reader-core's `KlbModel`, so that the Rust API and the
 //! Python binding read one way): the blocks a read touches are read and decoded (bzip2,
-//! zlib; micro-reader-codecs) on rayon's threads, kept in a block cache, and put into
-//! place.
+//! zlib; micro-reader-codecs) on the process engine's threads (`settings::decode_threads`;
+//! a pool a forked child makes anew, not rayon's global one: issue #40, point 4), kept in
+//! a block cache, and put into place.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -206,7 +207,16 @@ impl KlbReader {
         let need: Vec<usize> = (0..touched.len()).filter(|i| have[*i].is_none()).collect();
         let f = if need.is_empty() { None } else { Some(self.handle()?) };
         let decoded: Vec<Result<Vec<u8>, String>> = match &f {
-            Some(f) => need.par_iter().map(|i| decode_block(k, f, touched[*i].0)).collect(),
+            Some(f) => {
+                let decode = || -> Vec<Result<Vec<u8>, String>> {
+                    need.par_iter().map(|i| decode_block(k, f, touched[*i].0)).collect()
+                };
+                let threads = crate::settings::decode_threads();
+                match crate::settings::engine().pool(threads) {
+                    Ok(pool) if threads > 1 && need.len() > 1 => pool.install(decode),
+                    _ => need.iter().map(|i| decode_block(k, f, touched[*i].0)).collect(),
+                }
+            }
             None => Vec::new(),
         };
         let mut read = 0u64;

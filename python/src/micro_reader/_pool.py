@@ -63,6 +63,20 @@ def set_decode_threads(n: int) -> None:
         old.shutdown(wait=False)
 
 
+def _after_fork_in_child() -> None:
+    """A forked child (``multiprocessing``'s "fork") has its parent's pool but not its
+    threads: the pool would take tasks and never run them (issue #40, point 4).  The
+    child makes its own pool on first use; the parent's is left as it is (it has no
+    threads here to stop), and so is the lock, made anew in case a parent thread held it."""
+    global _lock, _pool
+    _lock = threading.Lock()
+    _pool = None
+
+
+if hasattr(os, "register_at_fork"):                 # not on Windows: no fork there
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
+
 def _get_pool() -> Optional[ThreadPoolExecutor]:
     global _pool
     if decode_threads() < 2:
