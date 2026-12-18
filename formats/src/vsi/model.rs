@@ -43,6 +43,9 @@ const FRAME_SCALE: i32 = 2019;
 const FRAME_UNIT: i32 = 2020;
 /// `RWC_FRAME_ORIGIN` in the stack properties (in a frame, the same tag is `EXTERNAL_FILE`)
 const FRAME_ORIGIN: i32 = 2018;
+const FRAME_PROPERTIES: i32 = 2006;
+/// The stage z of a frame, in its frame properties (slideio does not name it)
+const FRAME_Z: i32 = 2014;
 const CHANNEL_NAME: i32 = 2419;
 const CHANNEL_WAVELENGTH: i32 = 2417;
 const DISPLAY_COLOR: i32 = 2008;
@@ -198,6 +201,8 @@ pub struct Facts {
     /// the stage position of the first pixel, x and y, in `unit`
     pub origin: Option<Vec<f64>>,
     pub unit: Value,
+    /// the stage z of the first frame that records one, (value, unit)
+    pub z: Option<(Value, Value)>,
     /// (dimension, step value, unit value)
     pub steps: Vec<(&'static str, Value, Value)>,
     /// per channel: name, emission wavelength, colour (the last entry of DISPLAY_COLOR or
@@ -241,12 +246,38 @@ fn value_text(v: &Value) -> Option<String> {
     }
 }
 
+/// Every node with `tag` below `n`, depth first, in file order.
+fn below<'a>(n: &'a Node, tag: i32, out: &mut Vec<&'a Node>) {
+    for c in &n.children {
+        if c.tag == tag {
+            out.push(c);
+        }
+        below(c, tag, out);
+    }
+}
+
+/// The stage z of a volume: the first `FRAME_Z` in the frame properties of its first frame
+/// that records a number there, (value, unit). cellSens records it for multi-tile
+/// acquisitions; a single-tile one has none.
+fn frame_z(volume: &Node) -> Option<(Value, Value)> {
+    let mut frames = Vec::new();
+    below(volume, FRAME_PROPERTIES, &mut frames);
+    frames.into_iter().find_map(|f| {
+        let mut zs = Vec::new();
+        below(f, FRAME_Z, &mut zs);
+        let z = zs.first()?;
+        let (v, u) = (z.child(VALUE)?, z.child(UNITS)?);
+        matches!(v.value, Value::Int(_) | Value::UInt(_) | Value::Float(_)).then(|| (v.value.clone(), u.value.clone()))
+    })
+}
+
 fn facts(v: &Volume, n_c: i64) -> Facts {
     let props = v.node.child(STACK_PROPERTIES);
     let mut f = Facts {
         scale: props.and_then(|p| p.child(FRAME_SCALE)).and_then(|s| list_f64(&s.value)).filter(|s| s.len() == 2),
         origin: props.and_then(|p| p.child(FRAME_ORIGIN)).and_then(|s| list_f64(&s.value)).filter(|s| s.len() == 2),
         unit: props.and_then(|p| p.child(FRAME_UNIT)).map(|u| u.value.clone()).unwrap_or(Value::None),
+        z: frame_z(&v.node),
         steps: v.steps.clone(),
         channels: Vec::new(),
     };

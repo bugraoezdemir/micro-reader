@@ -76,11 +76,14 @@ def channel(name=None, wavelength=None, color=None) -> dict:
 
 
 def image_volume(stack, size, *, name="image", stack_type=64, pixel=(0.5, 0.25),
-                 pixel_unit="10^-6m^1", dims=(), channels=(), stack_channel=None, origin=None):
+                 pixel_unit="10^-6m^1", dims=(), channels=(), stack_channel=None, origin=None,
+                 frame_z=()):
     """A ``MULTIDIM_IMAGE_VOLUME``.  *size* (rows, cols) or None (no image: a
     focus map); *dims*: (DIMENSION_INDEX, step, step unit) per tile coordinate
     after the tile row, in order; *channels*: per channel of a C dimension;
-    *origin*: the stack's ``RWC_FRAME_ORIGIN`` (x, y) in *pixel_unit*."""
+    *origin*: the stack's ``RWC_FRAME_ORIGIN`` (x, y) in *pixel_unit*;
+    *frame_z*: per frame after the first, its stage z (value, unit) in its frame
+    properties (2006 > 2014), or None for frame properties without one."""
     props = [value(2030, STRING, name), value(2074, INT32, stack_type),
              value(2019, DOUBLE_LIST, list(pixel)), value(2020, STRING, pixel_unit)]
     if origin is not None:
@@ -91,6 +94,10 @@ def image_volume(stack, size, *, name="image", stack_type=64, pixel=(0.5, 0.25),
     if size is not None:
         boundary = value(2053, INT_LIST, [0, 0, size[1], size[0]])
         children.append(volume(2002, [volume(2018, [boundary])]))
+    for z in frame_z:                     # the frames of a tile scan: their properties only
+        props_z = [] if z is None else [volume(2014, [value(268435456, STRING, z[1]),
+                                                      value(268435458, DOUBLE, z[0])], code=2)]
+        children.append(volume(2002, [volume(2006, props_z)]))
     for k, (index, step, unit) in enumerate(dims):
         first = [value(2023, INT32, index)]
         if step is not None:

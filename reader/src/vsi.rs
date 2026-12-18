@@ -274,6 +274,10 @@ impl FormatFile for VsiFile {
                 }
             }
         }
+        // the stage z of the first frame that records one (multi-tile acquisitions), as recorded
+        if let Some(q) = f.z.as_ref().and_then(|(v, u)| length(number(v), u, true)) {
+            md.stage_position.push(('z', q));
+        }
         let step = |d: &str| f.steps.iter().find(|(k, _, _)| *k == d);
         if let Some((_, v, u)) = step("z").filter(|_| z > 1) {
             if let Some(q) = length(number(v), u, false) {

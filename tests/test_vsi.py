@@ -89,6 +89,30 @@ def test_the_stack_origin_is_kept_as_its_stage_position(tmp_path):
         assert f.images[0].metadata.stage_position == {}
 
 
+def test_the_stage_z_of_a_tile_scan_is_kept_with_the_origin(tmp_path):
+    """A multi-tile acquisition records the stage z of each frame (tag 2014 in its frame
+    properties, 2006): the first frame's that records one is ``stage_position["z"]``, in
+    its own unit, as recorded. A frame whose properties lack it is skipped; a file
+    without one has no z."""
+    levels = _levels((45, 70), 2)
+    path = _simple(tmp_path, levels, origin=(-47381.66, -64377.37),
+                   frame_z=[None, (7835.71, "10^-6m^1"), (7840.0, "10^-6m^1")])
+    with _native(path) as f:
+        for level in f.images[0].resolutions:
+            stage = level.metadata.stage_position
+            assert set(stage) == {"x", "y", "z"}
+            assert stage["z"].value == pytest.approx(7835.71) and stage["z"].unit == "micrometer"
+            assert stage["x"].value == pytest.approx(-47381.66)
+    (tmp_path / "mm").mkdir()
+    with _native(_simple(tmp_path / "mm", levels, frame_z=[(-1.5, "10^-3m^1")])) as f:
+        stage = f.images[0].metadata.stage_position
+        assert set(stage) == {"z"}
+        assert stage["z"].to("micrometer").value == pytest.approx(-1500.0)
+    (tmp_path / "no-z").mkdir()
+    with _native(_simple(tmp_path / "no-z", levels, origin=(1.0, 2.0), frame_z=[None])) as f:
+        assert set(f.images[0].metadata.stage_position) == {"x", "y"}
+
+
 def test_z_channels_and_time(tmp_path):
     """Tile coordinates (x, y, c, t, z, level), steps and per-channel properties."""
     levels = _levels((3, 2, 4, 21, 37), 2)                 # c, t, z, rows, cols
