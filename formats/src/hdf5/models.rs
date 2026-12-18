@@ -251,6 +251,10 @@ pub struct Image {
     pub listed: bool,
     /// warnings given when the metadata is read: (kind, text)
     pub notes: Vec<(&'static str, String)>,
+    /// a Luxendo stack that is mirrored or turned: its affine from its own coordinates
+    /// (pixel index times pixel size) into Luxendo's sample frame, instead of a position
+    /// (level 0 only)
+    pub edge: Option<super::luxendo::M4>,
 }
 
 /// The images of an HDF5 file of one layout.
@@ -260,7 +264,8 @@ pub struct Files {
     pub images: Vec<Image>,
     /// (kind, text), in the order the Python backend warns
     pub warnings: Vec<(&'static str, String)>,
-    /// the images' positions are in one stage frame (system "stage")
+    /// the images' positions are in one frame: system "stage" (Imaris), "sample" (Luxendo,
+    /// [`Files::system`])
     pub placed: bool,
     /// the file opened (a Luxendo experiment: its folder)
     pub path: std::path::PathBuf,
@@ -428,7 +433,7 @@ pub(super) fn luxendo_metadata(tree: &Tree, root: &Node, ds: &Node) -> Metadata 
 fn image(axes: &str, shape: Vec<u64>, dtype: String, name: String, index: Vec<(&'static str, i64)>,
          read_unit: Option<Vec<u64>>, source: Source, metadata: Option<Metadata>) -> Image {
     Image { axes: axes.into(), shape, dtype, name, own_name: None, label: None, index, read_unit, source, metadata,
-            pyramid: Vec::new(), listed: true, notes: Vec::new() }
+            pyramid: Vec::new(), listed: true, notes: Vec::new(), edge: None }
 }
 
 /// `_luxendo`: `Data` and its lower resolutions `Data_<a>_<b>_<c>`.
@@ -451,7 +456,8 @@ fn luxendo(tree: &Tree, path: &str, all_levels: bool) -> Result<Vec<Image>> {
             (n, size)
         }).collect();
     levels.sort_by_key(|(_, s)| std::cmp::Reverse(*s));
-    let meta = luxendo_metadata(tree, &root, &base);
+    let mut meta = luxendo_metadata(tree, &root, &base);
+    let edge = super::luxendo::place_alone(tree, &root, &mut meta);
     let mut images = Vec::new();
     let names: Vec<String> = std::iter::once("Data".to_string()).chain(levels.into_iter().map(|(n, _)| n)).collect();
     for (r, name) in names.iter().enumerate() {
@@ -463,6 +469,9 @@ fn luxendo(tree: &Tree, path: &str, all_levels: bool) -> Result<Vec<Image>> {
                            index, chunks.map(|c| [1, 1].into_iter().chain(c).collect()),
                            Source::Grid { cells: vec![vec![Some(ds)]] }, (r == 0).then(|| meta.clone()));
         im.listed = all_levels || r == 0;
+        if r == 0 {
+            im.edge = edge;
+        }
         images.push(im);
     }
     let pyramid: Vec<usize> = (0..images.len()).collect();
@@ -682,7 +691,9 @@ impl Files {
             let mut warnings = Vec::new();
             let (tree, images, link_files, root) =
                 super::luxendo::open(&|p| Tree::open(p), path, mosaic, all_levels, &mut warnings)?;
-            return Ok(Files { format: "luxendo", tree, images, warnings, placed: false, path: root, link_files,
+            // placed in the sample frame: a position, or an edge into it
+            let placed = images.iter().any(|im| im.edge.is_some() || im.metadata.as_ref().is_some_and(|m| m.coordinate_system.is_some()));
+            return Ok(Files { format: "luxendo", tree, images, warnings, placed, path: root, link_files,
                               checked: Default::default(), bdv: None, members: None });
         }
         if backend == "bdv" {
@@ -706,7 +717,12 @@ impl Files {
                 ("ims", images)
             }
             "hdf5" => match classify(&tree)? {
-                Some("luxendo") => ("luxendo", luxendo(&tree, path, all_levels)?),
+                Some("luxendo") => {
+                    let images = luxendo(&tree, path, all_levels)?;
+                    placed = images.iter().any(|im| im.edge.is_some()
+                        || im.metadata.as_ref().is_some_and(|m| m.coordinate_system.is_some()));
+                    ("luxendo", images)
+                }
                 Some("fiji-hdf5") => ("fiji-hdf5", fiji(&tree, path, &mut warnings)?),
                 _ => return Err(unsupported(format!("{}: not a Luxendo or Fiji HDF5 file", repr(path)))),
             },
@@ -714,6 +730,12 @@ impl Files {
         };
         Ok(Files { format, tree, images, warnings, placed, path: path.into(), link_files: Vec::new(),
                    checked: Default::default(), bdv: None, members: None })
+    }
+
+    /// The system the images are placed in when `placed`: Luxendo's sample frame
+    /// (`affine_to_sample`), else the stage.
+    pub fn system(&self) -> &'static str {
+        if self.format == "luxendo" { "sample" } else { "stage" }
     }
 
     /// Image `k`'s metadata, or None (a pyramid level: level 0's, scaled). A

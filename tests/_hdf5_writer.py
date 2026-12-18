@@ -30,18 +30,20 @@ def write_ilastik(path, data: np.ndarray, keys: str, name="exported_data", chunk
 def write_luxendo(path, data: np.ndarray, size_zyx=(2.0, 0.26, 0.26), levels=(2,),
                   lasers_on=(445,), band="BP 459-499", description="Cyan", channel=0,
                   time_point=0, stack=0, objective="bottom", camera="long", stamp=None,
-                  sidecar=False):
+                  sidecar=False, affine=None):
     """A Luxendo .lux.h5 (github.com/Luxendo/luxendo-image): Data (z, y, x),
     uncompressed 64^3-style chunks, Data_f_f_f levels, element_size_um as
     float32, JSON metadata saying the stack's place (numbers as strings, as
     Luxendo writes them); *stamp* (ISO time) its first plane's time stamp;
-    *sidecar*: the same JSON next to it as ``<stem>.json``.  -> {level name: array}."""
+    *sidecar*: the same JSON next to it as ``<stem>.json``; *affine* its
+    ``affine_to_sample`` (a list of {"matrix", "translation"}).  -> {level name: array}."""
     place = {"time_point": str(time_point), "channel": str(channel),
              "channel_description": description, "stack": str(stack),
              "stack_description": "Zstack", "objective": objective, "camera": camera}
     meta = {"processingInformation": {**place,
                                       "voxel_size_um": {"width": size_zyx[2], "height": size_zyx[1],
-                                                        "depth": size_zyx[0]}},
+                                                        "depth": size_zyx[0]},
+                                      **({"affine_to_sample": affine} if affine is not None else {})},
             "acquisition": [{**place, "time_stamps": [stamp] if stamp else []}],
             "metaData": {"lasers": [{"name": f"{nm} nm", "on": nm in lasers_on, "intensity": 50,
                                      "wavelength_nm": nm} for nm in (445, 488, 561)]

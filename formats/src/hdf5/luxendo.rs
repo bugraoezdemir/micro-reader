@@ -7,10 +7,19 @@
 //! <experiment>/main_raw.lux.h5 (.ims, ims/stacks/*.ims, bdv.xml + .h5)   link files
 //! ```
 //!
-//! Pixels always come from raw/, found by place: one image per stack, objective and
-//! camera, `tczyx` (t the file number, c the channels by Luxendo channel number). Link
-//! files say what should exist (a file one names that raw/ lacks reads as zeros). Each
-//! file's JSON and Data are checked against its place when it is first read.
+//! Pixels always come from raw/. Every stack file's place is what its own JSON (the
+//! `metadata` dataset the microscope writes into it) says: stack, grid position, channel,
+//! objective, camera and time point; folder and file names are never read for it (Bugra,
+//! 2026-12-14). One image per stack, grid position, objective and camera, `tczyx` (t the
+//! JSON's time point, c the channels by Luxendo channel number). A file whose JSON lacks
+//! its place is refused. Link files say what should exist: a file one names that raw/
+//! lacks is counted in a warning (it has no JSON to place it). Each file's JSON and Data
+//! are checked against its place again when it is first read.
+//!
+//! A stack scanned as a grid of tiles names each tile `<stack>-x<column>-y<row>`
+//! (`stack_0-x01-y00`, JSON `"stack": "0-x01-y00"`). The index (decision ZS-6, Bugra
+//! 2026-12-14): `series` the stack, `tile` its grid position row by row (when a stack has
+//! several), `view` the objective and camera (when there are several).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -18,7 +27,7 @@ use std::path::{Path, PathBuf};
 use super::models::{dataset_of, iso_micros, luxendo_metadata, small_value, Image, Source};
 use super::tree::{Tree, Value};
 use crate::error::{Error, ErrorKind, Result};
-use crate::model::{Channel, Metadata};
+use crate::model::{Channel, Metadata, Quantity};
 use crate::text::repr;
 use crate::units::quantity_of;
 
@@ -113,7 +122,7 @@ pub fn experiment_folder(path: &Path) -> Option<PathBuf> {
     None
 }
 
-// ---------------------------------------------------------------- names
+// ---------------------------------------------------------------- what the JSON says
 
 /// A value of a stack's identity: a number or text (as Python's str prints it).
 #[derive(Debug, Clone, PartialEq)]
@@ -138,13 +147,11 @@ impl V {
     }
 }
 
-fn same(a: &V, b: &V) -> bool {
-    a.s().to_lowercase() == b.s().to_lowercase()
-}
-
 #[derive(Debug, Clone, Default)]
 struct Identity {
     stack: Option<V>,
+    /// a grid tile's (column, row): `0-x01-y00` is (1, 0) of stack 0
+    grid: Option<(i64, i64)>,
     channel: Option<V>,
     channel_description: Option<String>,
     objective: Option<V>,
@@ -162,67 +169,32 @@ impl Identity {
     }
 }
 
-/// `STACK_FILE`: `<prefix>_<t>.lux.h5` -> (prefix, t digits).
-fn stack_file(name: &str) -> Option<(String, String)> {
-    let low = name.to_lowercase();
-    let stem_len = low.strip_suffix(SUFFIX)?.len();
-    let stem = &name[..stem_len];
-    // (.+?)_(\d+): the shortest prefix whose rest is _digits to the end
-    for (k, _) in stem.match_indices('_') {
-        let digits = &stem[k + 1..];
-        if k > 0 && !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
-            return Some((stem[..k].to_string(), digits.to_string()));
-        }
-    }
-    None
+/// A grid position as Luxendo writes it, `x01-y00` (case ignored) -> (column, row).
+fn grid_of(t: &str) -> Option<(i64, i64)> {
+    let low = t.trim().to_lowercase();
+    let (x, y) = low.strip_prefix('x')?.split_once("-y")?;
+    let num = |d: &str| (!d.is_empty() && d.chars().all(|c| c.is_ascii_digit())).then(|| d.parse::<i64>().ok()).flatten();
+    Some((num(x)?, num(y)?))
 }
 
-/// The parts of a stack folder's name: (stack, channel, channel description, objective).
-fn named(folder: &str, prefix: &str) -> Identity {
-    let low = folder.to_lowercase();
-    let at_start = |k: usize| k == 0 || folder.as_bytes()[k - 1] == b'_';
-    let find_num = |word: &str| -> Option<(usize, String)> {
-        let mut from = 0;
-        while let Some(i) = low[from..].find(word) {
-            let k = from + i;
-            if at_start(k) {
-                let rest = &folder[k + word.len()..];
-                let d: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if !d.is_empty() {
-                    return Some((k + word.len() + d.len(), d));
-                }
-            }
-            from = k + 1;
-        }
-        None
-    };
-    let stack = find_num("stack_").map(|(_, d)| V::Int(d.parse().unwrap_or(0)));
-    let (mut channel, mut description) = (None, None);
-    if let Some((end, d)) = find_num("channel_") {
-        channel = Some(V::Int(d.parse().unwrap_or(0)));
-        let rest = &folder[end..];
-        if let Some(r) = rest.strip_prefix('-') {
-            let t: String = r.chars().take_while(|c| *c != '_').collect();
-            if !t.is_empty() {
-                description = Some(t);
-            }
-        }
+/// A stack as Luxendo's JSON states it: `"2"`, or `"0-x01-y00"` for grid tile (1, 0) of
+/// stack 0 -> (stack, grid).
+fn stack_of(v: &serde_json::Value) -> Option<(V, Option<(i64, i64)>)> {
+    if let Some(n) = int_of(v) {
+        return Some((n, None));
     }
-    let mut objective = None;
-    let mut from = 0;
-    while let Some(i) = low[from..].find("obj_") {
-        let k = from + i;
-        if at_start(k) {
-            let t: String = folder[k + 4..].chars().take_while(|c| *c != '_').collect();
-            if !t.is_empty() {
-                objective = Some(V::Str(t));
-                break;
-            }
-        }
-        from = k + 1;
+    let t = v.as_str()?.trim();
+    let (n, grid) = t.split_once('-')?;
+    let n = crate::value::py_int(n)?;
+    Some((V::Int(n), Some(grid_of(grid)?)))
+}
+
+/// A stack and its grid position as Luxendo names them: `0`, `0-x01-y00`.
+fn stack_shown(stack: i64, grid: Option<(i64, i64)>) -> String {
+    match grid {
+        Some((x, y)) => format!("{stack}-x{x:02}-y{y:02}"),
+        None => stack.to_string(),
     }
-    let camera = if prefix.to_lowercase().starts_with("cam_") && prefix.len() > 4 { &prefix[4..] } else { prefix };
-    Identity { stack, channel, channel_description: description, objective, camera: Some(V::Str(camera.to_string())) }
 }
 
 /// `_int`: int(str(value).strip()).
@@ -251,8 +223,11 @@ fn text_of(v: &serde_json::Value) -> Option<V> {
 
 /// `_info`: a file's JSON `metadata` (empty when absent or not a JSON object).
 fn info(tree: &Tree, file: usize) -> serde_json::Map<String, serde_json::Value> {
-    let root = tree.root_of(file);
-    let text = tree.get(&root, "metadata").and_then(|m| small_value(tree, &m)).and_then(|v| match v {
+    info_at(tree, &tree.root_of(file))
+}
+
+fn info_at(tree: &Tree, root: &super::tree::Node) -> serde_json::Map<String, serde_json::Value> {
+    let text = tree.get(root, "metadata").and_then(|m| small_value(tree, &m)).and_then(|v| match v {
         Value::Strs(s) => s.first().cloned(),
         Value::Bytes(b) => b.first().map(|x| String::from_utf8_lossy(x).into_owned()),
         _ => None,
@@ -265,22 +240,122 @@ fn info(tree: &Tree, file: usize) -> serde_json::Map<String, serde_json::Value> 
 fn stated(info: &serde_json::Map<String, serde_json::Value>) -> (Option<V>, Identity) {
     let process = info.get("processingInformation").and_then(|p| p.as_object()).cloned().unwrap_or_default();
     let g = |k: &str| process.get(k);
+    let (stack, grid) = g("stack").and_then(stack_of).map_or((None, None), |(s, g)| (Some(s), g));
     (g("time_point").and_then(int_of), Identity {
-        stack: g("stack").and_then(int_of), channel: g("channel").and_then(int_of),
+        stack, grid, channel: g("channel").and_then(int_of),
         channel_description: g("channel_description").and_then(text_of).map(|v| v.s()),
         objective: g("objective").and_then(text_of), camera: g("camera").and_then(text_of),
     })
 }
 
+// ---------------------------------------------------------------- placement
+
+/// An affine of x, y and z: rows x, y, z and (0, 0, 0, 1), the shift last.
+pub type M4 = [[f64; 4]; 4];
+
+const EYE: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+/// How far a Luxendo scale may be from the pixel size and still be it: the JSON's
+/// values are float32 ones (0.39000002), the file's element size may be read as either.
+const SAME_SCALE: f64 = 1e-6;
+
+fn mul(a: &M4, b: &M4) -> M4 {
+    let mut out = [[0.0; 4]; 4];
+    for (r, row) in out.iter_mut().enumerate() {
+        for (c, v) in row.iter_mut().enumerate() {
+            *v = (0..4).map(|k| a[r][k] * b[k][c]).sum();
+        }
+    }
+    out
+}
+
+/// `_to_sample`: a stack's affine from pixel index (x, y, z) into Luxendo's sample frame,
+/// in micrometres: its JSON's `affine_to_sample`, every entry composed in its order (the
+/// rule for affines: all of them are read, micro-reader issue #40 point 2). Luxendo writes
+/// three: the centring (-1023.5 for 2048 pixels), the voxel scale (x negative for a
+/// mirrored camera) with the stage's translation, and the stage's rotation (45 or 90
+/// degrees on a MuVi SPIM, none on others). The result is the affine Luxendo's own
+/// BigDataViewer export (bdv.xml) gives each view. None when the JSON gives no affine or
+/// a malformed one.
+fn to_sample(info: &serde_json::Map<String, serde_json::Value>) -> Option<M4> {
+    let list = info.get("processingInformation")?.get("affine_to_sample")?.as_array()?;
+    let mut entries = Vec::new();
+    for e in list {
+        let m = e.get("matrix")?.as_array()?;
+        let t = e.get("translation")?.as_array()?;
+        if m.len() != 3 || t.len() != 3 {
+            return None;
+        }
+        let mut a = EYE;
+        for r in 0..3 {
+            let row = m[r].as_array().filter(|row| row.len() == 3)?;
+            for c in 0..3 {
+                a[r][c] = row[c].as_f64()?;
+            }
+            a[r][3] = t[r].as_f64()?;
+        }
+        if !a.iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        entries.push(a);
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    Some(entries.iter().fold(EYE, |out, e| mul(e, &out)))
+}
+
+/// Where a stack lies in the sample frame, given its [`to_sample`] affine and pixel sizes:
+/// `Ok(position)`, the first pixel's centre, when the affine only scales by the pixel
+/// sizes and shifts; else `Err(edge)`, the affine from the image's own coordinates
+/// (pixel index times pixel size) into the sample frame: a turned stack (the stage's
+/// rotation) or a mirrored camera (a negative x scale, the second camera of a MuVi SPIM).
+/// None without x, y and z pixel sizes in micrometres.
+#[allow(clippy::type_complexity)]
+fn placement(stage: &M4, sizes: &[(char, Quantity)]) -> Option<std::result::Result<Vec<(char, Quantity)>, M4>> {
+    let size = |a: char| sizes.iter().find(|(b, _)| *b == a).filter(|(_, q)| q.unit == "micrometer").map(|(_, q)| q.value);
+    let px = [size('x')?, size('y')?, size('z')?];
+    let mut own = EYE;
+    for r in 0..3 {
+        for c in 0..3 {
+            let v = stage[r][c] / px[c];
+            // a scale this close to the pixel size is it
+            own[r][c] = if (v.abs() - 1.0).abs() <= SAME_SCALE { v.signum() } else if v.abs() <= SAME_SCALE { 0.0 } else { v };
+        }
+        own[r][3] = stage[r][3] + 0.0;
+    }
+    if (0..3).all(|r| (0..3).all(|c| own[r][c] == if r == c { 1.0 } else { 0.0 })) {
+        let position = ['x', 'y', 'z'].iter().enumerate()
+            .filter_map(|(r, a)| quantity_of(own[r][3], Some("micrometer"), false, None).map(|q| (*a, q))).collect();
+        return Some(Ok(position));
+    }
+    Some(Err(own))
+}
+
+/// A stack file opened alone (`multifile=False`): its place, as in an experiment, put
+/// into `meta` (a position) or returned (an edge).
+pub(super) fn place_alone(tree: &Tree, root: &super::tree::Node, meta: &mut Metadata) -> Option<M4> {
+    match placement(&to_sample(&info_at(tree, root))?, &meta.pixel_sizes)? {
+        Ok(position) => {
+            meta.position = position;
+            meta.coordinate_system = Some(0);
+            None
+        }
+        Err(m) => Some(m),
+    }
+}
+
 // ---------------------------------------------------------------- groups
 
-/// The files of one camera in one stack folder.
+/// An image's place: (stack, grid position, objective, camera), the last two lower case.
+type Key = (i64, Option<(i64, i64)>, String, String);
+
+/// The files of one stack, grid position, objective, camera and channel, by the time
+/// point each file's own JSON states.
 struct Group {
+    /// the raw/ folder of its first file (for messages only)
     folder: String,
-    prefix: String,
     files: BTreeMap<i64, PathBuf>,
-    expected: Vec<i64>,
-    digits: usize,
     identity: Identity,
     shape: Vec<u64>,
     dtype: String,
@@ -288,24 +363,25 @@ struct Group {
     levels: Vec<(String, Vec<u64>)>,
     chunks: HashMap<String, Option<Vec<u64>>>,
     metadata: Option<Metadata>,
+    /// its first file's affine from pixel index into the sample frame ([`to_sample`])
+    stage: Option<M4>,
 }
 
 impl Group {
-    fn new(folder: &str, prefix: &str, digits: usize) -> Group {
-        Group { folder: folder.into(), prefix: prefix.into(), files: BTreeMap::new(), expected: Vec::new(), digits,
-                identity: Identity::default(), shape: Vec::new(), dtype: String::new(), levels: Vec::new(),
-                chunks: HashMap::new(), metadata: None }
+    fn new(folder: &str, identity: Identity) -> Group {
+        Group { folder: folder.into(), files: BTreeMap::new(), identity, shape: Vec::new(), dtype: String::new(),
+                levels: Vec::new(), chunks: HashMap::new(), metadata: None, stage: None }
     }
 
-    fn name(&self, t: i64) -> String {
-        format!("{}_{:0w$}{SUFFIX}", self.prefix, t, w = self.digits)
-    }
-
-    fn key(&self) -> (i64, String, String) {
+    fn key(&self) -> Key {
         let i = &self.identity;
-        (match &i.stack { Some(V::Int(s)) => *s, _ => 0 },
+        (match &i.stack { Some(V::Int(s)) => *s, _ => 0 }, i.grid,
          i.objective.as_ref().map_or(String::new(), V::s).to_lowercase(),
          i.camera.as_ref().map_or(String::new(), V::s).to_lowercase())
+    }
+
+    fn channel(&self) -> i64 {
+        match &self.identity.channel { Some(V::Int(c)) => *c, _ => 1 << 30 }
     }
 }
 
@@ -320,8 +396,55 @@ fn level_name(n: &str) -> bool {
     })
 }
 
-/// `_identify`: the group's place (JSON first, else names) and what its first file holds.
-fn identify(tree: &Tree, g: &mut Group, warnings: &mut Vec<(&'static str, String)>) -> Result<()> {
+/// Every `.lux.h5` file in raw/'s folders: (its folder, its path). Where a file lies
+/// only finds it; its place in the experiment is what its own JSON says.
+fn stack_files(raw: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    for (folder, folder_path, _, is_dir) in entries(raw) {
+        if !is_dir {
+            continue;
+        }
+        for (name, path, is_file, _) in entries(&folder_path) {
+            if is_file && name.to_lowercase().ends_with(SUFFIX) {
+                out.push((folder.clone(), path));
+            }
+        }
+    }
+    out
+}
+
+/// The most threads reading the stack files' JSON at once.
+const PLACE_THREADS: usize = 16;
+
+/// One file's place: its time point (None: not stated) and its identity.
+type Place = Result<(Option<V>, Identity)>;
+
+/// What each file's own JSON (the `metadata` dataset the microscope writes into it)
+/// says of its place: (time point, identity). Read in parallel: an experiment holds a
+/// file per stack, grid position, channel, camera and time point, often thousands.
+fn places(paths: &[PathBuf]) -> Vec<Place> {
+    let one = |path: &PathBuf| -> Place {
+        let tree = Tree::open(path).map_err(|e| corrupt(format!("{}: {}", repr(&text(path)), e.message)))?;
+        Ok(stated(&info(&tree, 0)))
+    };
+    let n = std::thread::available_parallelism().map_or(4, |n| n.get()).min(PLACE_THREADS).min(paths.len()).max(1);
+    let mut out: Vec<Option<Place>> = (0..paths.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let one = &one;
+        let workers: Vec<_> = (0..n).map(|k| scope.spawn(move || {
+            paths.iter().enumerate().skip(k).step_by(n).map(|(i, p)| (i, one(p))).collect::<Vec<_>>()
+        })).collect();
+        for w in workers {
+            for (i, r) in w.join().expect("a thread reading Luxendo JSON panicked") {
+                out[i] = Some(r);
+            }
+        }
+    });
+    out.into_iter().map(|r| r.expect("every file read")).collect()
+}
+
+/// `_identify`: what a group's first file holds (its place is already read).
+fn identify(tree: &Tree, g: &mut Group) -> Result<()> {
     let path = g.files.values().next().unwrap().clone();
     let p = repr(&text(&path));
     let file = tree.add(&path).map_err(|e| corrupt(format!("{p}: {}", e.message)))?;
@@ -330,24 +453,7 @@ fn identify(tree: &Tree, g: &mut Group, warnings: &mut Vec<(&'static str, String
     let Some((data, (shape, dtype, _))) = data.filter(|(_, (s, _, _))| s.len() == 3) else {
         return Err(corrupt(format!("{p}: not a Luxendo stack (no 3-D Data dataset)")));
     };
-    let mut ident = named(&g.folder, &g.prefix);
-    let (_, st) = stated(&info(tree, file));
-    for key in ["stack", "channel", "objective", "camera"] {
-        if let (Some(a), Some(b)) = (st.get(key), ident.get(key)) {
-            if !same(a, b) {
-                warnings.push(("composite", format!("{p}: its metadata says {key} {}, its name {}: the metadata is used",
-                                                    a.repr(), b.repr())));
-            }
-        }
-    }
-    if st.stack.is_some() { ident.stack = st.stack.clone(); }
-    if st.channel.is_some() { ident.channel = st.channel.clone(); }
-    if st.channel_description.is_some() { ident.channel_description = st.channel_description.clone(); }
-    if st.objective.is_some() { ident.objective = st.objective.clone(); }
-    if st.camera.is_some() { ident.camera = st.camera.clone(); }
-    if ident.stack.is_none() { ident.stack = Some(V::Int(0)); }
-    if ident.objective.as_ref().is_none_or(|o| o.s().is_empty()) { ident.objective = Some(V::Str(String::new())); }
-    g.identity = ident;
+    g.stage = to_sample(&info(tree, file));
     g.shape = shape;
     g.dtype = numpy_native(&dtype);
     g.levels = tree.keys(&root).into_iter().filter(|n| level_name(n))
@@ -360,8 +466,6 @@ fn identify(tree: &Tree, g: &mut Group, warnings: &mut Vec<(&'static str, String
     g.metadata = Some(luxendo_metadata(tree, &root, &data));
     Ok(())
 }
-
-// ---------------------------------------------------------------- link files
 
 /// `_linked`: an external link's file -> (stack folder, file name) in raw/.
 fn linked(filename: &str) -> Option<(String, String)> {
@@ -538,82 +642,101 @@ pub fn open(tree_of: &dyn Fn(&Path) -> Result<Tree>, path: &str, mosaic: bool, a
     let root = experiment_folder(Path::new(path)).ok_or_else(|| unsupported(format!(
         "{} is not a part of a Luxendo experiment (a folder holding raw/ with folders of .lux.h5 stacks)", repr(path))))?;
     let raw = root.join(RAW);
-    // _scan: (stack folder, prefix) lower case -> group
-    let mut order: Vec<(String, String)> = Vec::new();
-    let mut groups: HashMap<(String, String), Group> = HashMap::new();
-    for (folder, folder_path, _, is_dir) in entries(&raw) {
-        if !is_dir {
-            continue;
-        }
-        for (name, p, is_file, _) in entries(&folder_path) {
-            if !is_file {
-                continue;
-            }
-            let Some((prefix, t)) = stack_file(&name) else { continue };
-            let key = (folder.to_lowercase(), prefix.to_lowercase());
-            let g = groups.entry(key.clone()).or_insert_with(|| {
-                order.push(key.clone());
-                Group::new(&folder, &prefix, t.len())
-            });
-            g.files.insert(t.parse().unwrap_or(0), p);
-        }
-    }
-    let (named_files, link_paths) = expected(&root, warnings);
-    for (folder, name) in named_files {
-        let Some((prefix, t)) = stack_file(&name) else { continue };
-        let key = (folder.to_lowercase(), prefix.to_lowercase());
-        let g = groups.entry(key.clone()).or_insert_with(|| {
-            order.push(key.clone());
-            Group::new(&folder, &prefix, t.len())
-        });
-        let t: i64 = t.parse().unwrap_or(0);
-        if !g.expected.contains(&t) {
-            g.expected.push(t);
-        }
-    }
-    let present: Vec<(String, String)> = order.iter().filter(|k| !groups[*k].files.is_empty()).cloned().collect();
-    // the tree: the first file of the experiment opens it; the others are added as read
-    let first_path = present.first().map(|k| groups[k].files.values().next().unwrap().clone());
-    let Some(first_path) = first_path else {
+    let found = stack_files(&raw);
+    if found.is_empty() {
         return Err(corrupt(format!("{}: no stack file of the experiment is there (raw/ holds no .lux.h5)",
                                    repr(&text(&root)))));
-    };
-    let tree = tree_of(&first_path).map_err(|e| corrupt(format!("{}: {}", repr(&text(&first_path)), e.message)))?;
-    for k in &present {
-        identify(&tree, groups.get_mut(k).unwrap(), warnings)?;
     }
-    // groups only a link file names take their place from their names
-    for k in &order {
-        let g = groups.get_mut(k).unwrap();
-        if g.files.is_empty() {
-            let mut ident = named(&g.folder, &g.prefix);
-            if ident.stack.is_none() { ident.stack = Some(V::Int(0)); }
-            if ident.objective.is_none() { ident.objective = Some(V::Str(String::new())); }
-            g.identity = ident;
+    let shown_path = |p: &Path| p.strip_prefix(&root).map_or(text(p), |r| r.to_string_lossy().replace('\\', "/"));
+    // every file's place is what its own JSON says, never its folder's or file's name
+    // (Bugra, 2026-12-14): stack, grid position, channel, objective, camera, time point
+    let paths: Vec<PathBuf> = found.iter().map(|f| f.1.clone()).collect();
+    let mut groups: Vec<Group> = Vec::new();
+    let mut group_at: HashMap<(Key, i64), usize> = HashMap::new();
+    for ((folder, path), said) in found.iter().zip(places(&paths)) {
+        let (time_point, mut ident) = said?;
+        let p = repr(&text(path));
+        let t = match time_point { Some(V::Int(t)) => Some(t), _ => None };
+        for (key, given) in [("stack", ident.stack.is_some()), ("channel", ident.channel.is_some()),
+                             ("camera", ident.camera.is_some()), ("time_point", t.is_some())] {
+            if !given {
+                return Err(unsupported(format!("{p}: its metadata gives no {key} (processingInformation.{key}): \
+                                                a Luxendo stack's place is read from its metadata only")));
+            }
+        }
+        // a microscope with one detection objective may name none
+        if ident.objective.is_none() {
+            ident.objective = Some(V::Str(String::new()));
+        }
+        let t = t.unwrap();
+        let g = Group::new(folder, ident);
+        let at = (g.key(), g.channel());
+        let i = match group_at.get(&at) {
+            Some(&i) => i,
+            None => {
+                groups.push(g);
+                group_at.insert(at, groups.len() - 1);
+                groups.len() - 1
+            }
+        };
+        if let Some(other) = groups[i].files.insert(t, path.clone()) {
+            let (g, key) = (&groups[i], groups[i].key());
+            return Err(unsupported(format!("{}: channel {} twice for stack {}, objective {}, camera {}, time point {t}: {} and {}",
+                                           repr(&text(&root)), g.channel(), stack_shown(key.0, key.1), repr(&key.2),
+                                           repr(&key.3), shown_path(&other), shown_path(path))));
         }
     }
-    let mut by_image: BTreeMap<(i64, String, String), Vec<(String, String)>> = BTreeMap::new();
-    for k in &order {
-        by_image.entry(groups[k].key()).or_default().push(k.clone());
+    // the link files say which files should exist; one raw/ lacks has no JSON to say
+    // its place, so it is only counted
+    let (named_files, link_paths) = expected(&root, warnings);
+    let on_disk: std::collections::HashSet<String> = found.iter()
+        .map(|(f, p)| format!("{}/{}", f, name_of(p)).to_lowercase()).collect();
+    let lost: Vec<String> = named_files.iter().map(|(f, n)| format!("{f}/{n}"))
+        .filter(|r| !on_disk.contains(&r.to_lowercase())).collect();
+    if let Some(first) = lost.first() {
+        let by = link_paths.first().map_or(String::new(), |l| repr(&name_of(l)));
+        warnings.push(("missing", format!("{}: {by} names {} stack files that are missing (e.g. {}): a stack file's \
+                                           place is read from its own metadata, so they are left out",
+                                          repr(&text(&root)), lost.len(), repr(&format!("raw/{first}")))));
     }
-    let keys: Vec<(i64, String, String)> = by_image.iter()
-        .filter(|(_, ms)| ms.iter().any(|m| !groups[m].files.is_empty())).map(|(k, _)| k.clone()).collect();
+    // the tree: the first file of the experiment opens it; the others are added as read
+    let first_path = groups[0].files.values().next().unwrap().clone();
+    let tree = tree_of(&first_path).map_err(|e| corrupt(format!("{}: {}", repr(&text(&first_path)), e.message)))?;
+    for g in groups.iter_mut() {
+        identify(&tree, g)?;
+    }
+    let mut by_image: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+    for (i, g) in groups.iter().enumerate() {
+        by_image.entry(g.key()).or_default().push(i);
+    }
+    let mut keys: Vec<Key> = by_image.keys().cloned().collect();
+    // a stack's grid tiles row by row, as their tile index counts them
+    keys.sort_by_key(|k| (k.0, k.1.map(|(x, y)| (y, x)), k.2.clone(), k.3.clone()));
     let mut stacks: Vec<i64> = keys.iter().map(|k| k.0).collect();
     stacks.sort();
     stacks.dedup();
-    let mut views: Vec<(String, String)> = keys.iter().map(|k| (k.1.clone(), k.2.clone())).collect();
+    // per stack its grid positions, row by row
+    let tiles_of = |stack: i64| -> Vec<Option<(i64, i64)>> {
+        let mut t: Vec<Option<(i64, i64)>> = keys.iter().filter(|k| k.0 == stack).map(|k| k.1).collect();
+        t.sort_by_key(|g| g.map(|(x, y)| (y, x)));
+        t.dedup();
+        t
+    };
+    let tiled = stacks.iter().any(|&s| tiles_of(s).len() > 1);
+    let mut views: Vec<(String, String)> = keys.iter().map(|k| (k.2.clone(), k.3.clone())).collect();
     views.sort();
     views.dedup();
-    if mosaic && stacks.len() > 1 {
-        return Err(unsupported(format!("{}: tiles='mosaic': a Luxendo experiment does not say how its stacks are placed",
-                                       repr(&text(&root)))));
+    if mosaic && tiled {
+        return Err(unsupported(format!("{}: tiles='mosaic' is not built for Luxendo grid tiles yet: open them with tiles='separate' \
+                                        and place them by metadata.position or coordinate_transformations", repr(&text(&root)))));
     }
     let name = name_of(&root);
     let mut images = Vec::new();
     let (mut missing, mut total, mut example): (usize, usize, Option<String>) = (0, 0, None);
     for key in &keys {
-        let mut members: Vec<&Group> = by_image[key].iter().map(|m| &groups[m]).collect();
-        let on_disk: Vec<&Group> = members.iter().copied().filter(|g| !g.files.is_empty()).collect();
+        let mut members: Vec<&Group> = by_image[key].iter().map(|&m| &groups[m]).collect();
+        members.sort_by_key(|g| (g.channel(), g.folder.to_lowercase()));
+        let on_disk: Vec<&Group> = members.clone();
         let mut shapes: Vec<(Vec<u64>, String)> = Vec::new();
         for g in &on_disk {
             let s = (g.shape.clone(), g.dtype.clone());
@@ -626,26 +749,11 @@ pub fn open(tree_of: &dyn Fn(&Path) -> Result<Tree>, path: &str, mosaic: bool, a
                 s.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", "), super::imaris::dtype_str(d))).collect();
             shown.sort();
             return Err(unsupported(format!("{}: the channels of stack {}, objective {}, camera {} differ in size or type: [{}]",
-                                           repr(&text(&root)), key.0, repr(&key.1), repr(&key.2),
+                                           repr(&text(&root)), stack_shown(key.0, key.1), repr(&key.2), repr(&key.3),
                                            shown.iter().map(|s| repr(s)).collect::<Vec<_>>().join(", "))));
         }
         let (shape, dtype) = shapes.pop().unwrap();
-        members.sort_by(|a, b| {
-            let ka = (match &a.identity.channel { Some(V::Int(c)) => *c, _ => 1 << 30 }, a.folder.to_lowercase());
-            let kb = (match &b.identity.channel { Some(V::Int(c)) => *c, _ => 1 << 30 }, b.folder.to_lowercase());
-            ka.cmp(&kb)
-        });
-        let mut seen: HashMap<i64, String> = HashMap::new();
-        for g in &members {
-            if let Some(V::Int(c)) = &g.identity.channel {
-                if let Some(f) = seen.get(c) {
-                    return Err(unsupported(format!("{}: channel {c} twice for stack {}, objective {}, camera {}: raw/{f} and raw/{}",
-                                                   repr(&text(&root)), key.0, repr(&key.1), repr(&key.2), g.folder)));
-                }
-                seen.insert(*c, g.folder.clone());
-            }
-        }
-        let mut times: Vec<i64> = members.iter().flat_map(|g| g.files.keys().copied().chain(g.expected.iter().copied())).collect();
+        let mut times: Vec<i64> = members.iter().flat_map(|g| g.files.keys().copied()).collect();
         times.sort();
         let (t0, t1) = (times[0], times[times.len() - 1]);
         let grid: Vec<Vec<Option<PathBuf>>> = (t0..=t1).map(|t| members.iter().map(|g| g.files.get(&t).cloned()).collect()).collect();
@@ -654,7 +762,9 @@ pub fn open(tree_of: &dyn Fn(&Path) -> Result<Tree>, path: &str, mosaic: bool, a
                 if p.is_none() {
                     missing += 1;
                     if example.is_none() {
-                        example = Some(format!("raw/{}/{}", g.folder, g.name(t as i64 + t0)));
+                        example = Some(format!("stack {}, channel {}, objective {}, camera {}, time point {}",
+                                               stack_shown(key.0, key.1), g.channel(), repr(&key.2), repr(&key.3),
+                                               t as i64 + t0));
                     }
                 }
             }
@@ -664,15 +774,16 @@ pub fn open(tree_of: &dyn Fn(&Path) -> Result<Tree>, path: &str, mosaic: bool, a
             .filter(|n| on_disk.iter().all(|g| g.levels.iter().any(|(m, _)| m == n))).collect();
         let size_of = |n: &str| -> u64 { on_disk[0].levels.iter().find(|(m, _)| m == n).map_or(0, |(_, s)| s.iter().product()) };
         level_names.sort_by_key(|n| std::cmp::Reverse(size_of(n)));
-        let mut index: Vec<(&'static str, i64)> = vec![("series", 0)];
-        if stacks.len() > 1 {
-            index.push(("tile", stacks.iter().position(|s| *s == key.0).unwrap() as i64));
+        let mut index: Vec<(&'static str, i64)> = vec![("series", stacks.iter().position(|s| *s == key.0).unwrap() as i64)];
+        if tiled {
+            index.push(("tile", tiles_of(key.0).iter().position(|g| *g == key.1).unwrap() as i64));
         }
         if views.len() > 1 {
-            index.push(("view", views.iter().position(|v| v.0 == key.1 && v.1 == key.2).unwrap() as i64));
+            index.push(("view", views.iter().position(|v| v.0 == key.2 && v.1 == key.3).unwrap() as i64));
         }
         let ident = &on_disk[0].identity;
-        let tag = format!("st:{} obj:{} cam:{}", ident.stack.as_ref().map_or(String::new(), V::s),
+        let shown_stack = match &ident.stack { Some(V::Int(s)) => stack_shown(*s, ident.grid), other => other.as_ref().map_or(String::new(), V::s) };
+        let tag = format!("st:{} obj:{} cam:{}", shown_stack,
                           ident.objective.as_ref().map_or(String::new(), V::s), ident.camera.as_ref().map_or(String::new(), V::s));
         let label = if keys.len() == 1 { name.clone() } else { format!("{name} {tag}") };
         let firsts: Vec<(&i64, &PathBuf)> = on_disk[0].files.iter().collect();
@@ -691,11 +802,33 @@ pub fn open(tree_of: &dyn Fn(&Path) -> Result<Tree>, path: &str, mosaic: bool, a
             Some(m) => m.channels.first().cloned().unwrap_or_default(),
             None => Channel { name: g.identity.channel_description.clone(), ..Default::default() },
         }).collect();
-        let meta = Metadata { pixel_sizes: sizes, channels, ..Default::default() };
+        let mut meta = Metadata { pixel_sizes: sizes, channels, ..Default::default() };
+        // where the stack lies: its first channel's affine (the others should agree)
+        let stage = on_disk[0].stage;
+        let differs = |a: &M4, b: &M4| (0..3).any(|r| (0..4).any(|c| (a[r][c] - b[r][c]).abs() > SAME_SCALE * a[r][c].abs().max(1.0)));
+        if let Some(g) = stage.and_then(|a| on_disk.iter().find(|g| g.stage.is_some_and(|b| differs(&a, &b)))) {
+            warnings.push(("composite", format!("{}: the channels of stack {}, objective {}, camera {} are placed differently \
+                                                 (raw/{} and raw/{}): the first one's place is used", repr(&text(&root)),
+                                                stack_shown(key.0, key.1), repr(&key.2), repr(&key.3), on_disk[0].folder, g.folder)));
+        }
+        let mut edge = None;
+        match stage.and_then(|a| placement(&a, &meta.pixel_sizes)) {
+            Some(Ok(position)) => {
+                meta.position = position;
+                meta.coordinate_system = Some(0);
+            }
+            Some(Err(m)) => edge = Some(m),
+            None => {}
+        }
         let places: Vec<Vec<(&'static str, String, String)>> = members.iter().map(|g| {
-            ["stack", "channel", "objective", "camera"].iter().filter_map(|k| {
+            let mut place: Vec<(&'static str, String, String)> = ["stack", "channel", "objective", "camera"].iter().filter_map(|k| {
                 g.identity.get(k).map(|v| (*k, v.s(), v.repr()))
-            }).collect()
+            }).collect();
+            if let Some((x, y)) = g.identity.grid {
+                let at = format!("x{x:02}-y{y:02}");
+                place.insert(1, ("grid", at.clone(), repr(&at)));
+            }
+            place
         }).collect();
         let start = images.len();
         let all: Vec<String> = std::iter::once("Data".to_string()).chain(level_names.iter().cloned()).collect();
@@ -715,7 +848,7 @@ pub fn open(tree_of: &dyn Fn(&Path) -> Result<Tree>, path: &str, mosaic: bool, a
                 index: level_index, read_unit: chunks.map(|c| [1, 1].into_iter().chain(c).collect()),
                 source: Source::Files(Cells { grid: grid.clone(), level: level.clone(), t0, places: places.clone() }),
                 metadata: (r == 0).then(|| meta.clone()), pyramid: Vec::new(), listed: all_levels || r == 0,
-                notes: Vec::new(),
+                notes: Vec::new(), edge: (r == 0).then_some(edge).flatten(),
             });
             images.last_mut().unwrap().label = Some(tag.clone());
         }
@@ -725,9 +858,9 @@ pub fn open(tree_of: &dyn Fn(&Path) -> Result<Tree>, path: &str, mosaic: bool, a
         }
     }
     if missing > 0 {
-        let source = if order.iter().any(|k| !groups[k].expected.is_empty()) { "a link file" } else { "the time numbering" };
-        warnings.push(("missing", format!("{}: {missing} of {total} stack files are missing (e.g. {}, by {source}): read as zeros",
-                                          repr(&text(&root)), repr(example.as_deref().unwrap_or("")))));
+        warnings.push(("missing", format!("{}: {missing} of {total} stack files are missing ({}; the other files' \
+                                           time points and channels say it should be there): read as zeros",
+                                          repr(&text(&root)), example.as_deref().unwrap_or(""))));
     }
     Ok((tree, images, link_paths, root))
 }
@@ -742,7 +875,11 @@ pub fn check(tree: &Tree, file: usize, cells: &Cells, t: usize, c: usize, base: 
     let tv = t as i64 + cells.t0;
     place.push(("time_point", tv.to_string(), tv.to_string()));
     for (key, value, value_repr) in &place {
-        let said = if *key == "time_point" { tp.clone() } else { st.get(key).cloned() };
+        let said = match *key {
+            "time_point" => tp.clone(),
+            "grid" => st.grid.map(|(x, y)| V::Str(format!("x{x:02}-y{y:02}"))),
+            _ => st.get(key).cloned(),
+        };
         if let Some(s) = said {
             if s.s().to_lowercase() != value.to_lowercase() {
                 return Err(corrupt(format!("{p}: its metadata says {key} {}, its place in the experiment {value_repr}", s.repr())));
