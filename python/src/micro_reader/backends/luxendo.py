@@ -22,8 +22,11 @@ The spec fixes the places, not the names::
   into it) says: ``stack`` (with its grid position), ``channel``, ``objective``,
   ``camera`` and ``time_point``.  Folder and file names are never read for it (Bugra,
   2026-12-14): every file's JSON is read when the experiment opens.  A file whose JSON
-  lacks its stack, channel, camera or time point is refused, and so are two files at
-  one place.  One image per stack, grid position, objective and camera, ``tczyx`` --
+  lacks its stack, channel, camera or time point is refused.  Of two files at one place,
+  the one whose JSON stamps its acquisition later is read and one ``CompositeWarning``
+  counts the others: a stack acquired again, which Luxendo saves beside the first as
+  ``<name>_R_<n>.lux.h5``.  Without a time stamp on each, or with the same one, they are
+  refused; names never decide it.  One image per stack, grid position, objective and camera, ``tczyx`` --
   ``t`` the JSON's time point, ``c`` the channels by Luxendo channel number.  A time
   point and channel the other files say should be there but no file gives reads as
   zeros (one ``MissingImagesWarning``).  Every file's JSON is checked again when it is
@@ -564,11 +567,10 @@ def _time_step(paths: list, t0_t1: tuple):
                     info = _info(h5)
             except OSError:
                 return None
-        try:
-            stamp = info["acquisition"][0]["time_stamps"][0]
-            stamps.append(datetime.datetime.fromisoformat(stamp))
-        except (KeyError, IndexError, TypeError, ValueError):
+        stamp = _first_stamp(info)
+        if stamp is None:
             return None
+        stamps.append(stamp)
     steps = t0_t1[1] - t0_t1[0]
     if len(stamps) != 2 or steps <= 0:
         return None
@@ -598,6 +600,21 @@ class _ExperimentFile(File):
         super().close()
         self._files.close()
         self._reader.close()
+
+
+def _first_stamp(info: dict) -> Optional[datetime.datetime]:
+    """When a stack file's acquisition began: its JSON's first time stamp (UTC where it
+    names no zone, as the Rust route reads it), or None.  The microscope writes it as
+    ``processingInformation.acquisition[0].time_stamps[0]``; a top-level ``acquisition`` is
+    read where that has none."""
+    for acquisition in ((info.get("processingInformation") or {}).get("acquisition"),
+                        info.get("acquisition")):
+        try:
+            stamp = datetime.datetime.fromisoformat(acquisition[0]["time_stamps"][0])
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+            continue
+        return stamp if stamp.tzinfo else stamp.replace(tzinfo=datetime.timezone.utc)
+    return None
 
 
 def _scan(raw: str) -> list:
@@ -642,6 +659,8 @@ def open_python(path: str, tiles: str = "separate", resolutions: str = "base") -
     # every file's place is what its own JSON says (stack, grid position, channel,
     # objective, camera, time point), never its folder's or file's name
     groups: dict = {}
+    retaken = []                    # (the file left out, its group, its time point)
+    stamp_of = {}                   # each file's first time stamp: it orders the takes
     for folder, path in found:
         try:
             with h5py.File(path, "r") as h5:
@@ -649,15 +668,33 @@ def open_python(path: str, tiles: str = "separate", resolutions: str = "base") -
         except OSError as exc:
             raise CorruptFileError(f"{path!r}: {exc}") from exc
         t, identity = _place(path, info)
+        stamp_of[path] = stamp = _first_stamp(info)
         group = _Group(folder, identity)
         group = groups.setdefault(group.key() + (group.channel(),), group)
         if t in group.files:
+            # a stack acquired again (Luxendo saves it beside the first as _R_<n>): the take
+            # its JSON stamps later is read, never what the names say
+            other = group.files[t]
+            earlier = stamp_of[other]
+            if earlier is not None and stamp is not None and earlier != stamp:
+                kept, left = (path, other) if stamp > earlier else (other, path)
+                group.files[t] = kept
+                retaken.append((left, group, t))
+                continue
+            why = ("the same acquisition time stamp" if earlier is not None and stamp is not None
+                   else "no acquisition time stamp to tell which was acquired later")
             key = group.key()
             raise UnsupportedFormatError(
                 f"{root!r}: channel {group.channel()} twice for stack {_shown(key[0], key[1])}, "
                 f"objective {key[2]!r}, camera {key[3]!r}, time point {t}: "
-                f"{shown(group.files[t])} and {shown(path)}")
+                f"{shown(other)} and {shown(path)} (their metadata give {why})")
         group.files[t] = path
+    if retaken:
+        left, group, t = retaken[0]
+        warnings.warn(CompositeWarning(
+            f"{root!r}: {len(retaken)} stack files are left out: a file at the same place was "
+            f"acquired later (by its metadata's time stamp) and is read instead (e.g. "
+            f"{shown(group.files[t])!r} for {shown(left)!r})"), stacklevel=3)
     # the link files say which files should exist; one raw/ lacks has no JSON to say its
     # place, so it is only counted
     expected, links = _expected(root)

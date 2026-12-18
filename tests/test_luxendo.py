@@ -199,6 +199,50 @@ def test_two_files_at_one_place_are_refused(tmp_path):
         micro_reader.open(root)
 
 
+def test_a_stack_acquired_again_reads_the_take_acquired_last(tmp_path):
+    """A stack acquired again is saved beside the first as ``<name>_R_<n>.lux.h5``, its
+    JSON giving the same place (as on a MuVi SPIM, 2026-05-29: each take stamped about two
+    minutes after the one before). Of files at one place, the one whose JSON stamps its
+    acquisition last is read, whatever the names say (here ``_R_1``, stamped after
+    ``_R_2``), and one CompositeWarning counts the files left out."""
+    root = tmp_path / "exp"
+    data = experiment(root, channels=((2, "RFP"),), n_t=2)[(0, "long")]   # t 1: 18:13:30
+    folder = root / "raw" / _folder(0, 2, "RFP")
+    takes = {}
+    for n, stamp in ((1, "2025-03-17T18:20:00.000+01:00"), (2, "2025-03-17T18:15:00.000+01:00")):
+        takes[n] = np.full(SHAPE, n, np.uint16)
+        write_luxendo(folder / f"Cam_long_00001_R_{n}.lux.h5", takes[n], levels=(), channel=2,
+                      time_point=1, description="RFP", sidecar=True, stamp=stamp)
+    with pytest.warns(CompositeWarning,
+                      match=r"2 stack files are left out: a file at the same place was acquired later "
+                            r"\(by its metadata's time stamp\) and is read instead "
+                            r"\(e\.g\. 'raw/.*Cam_long_00001_R_1\.lux\.h5' for 'raw/.*Cam_long_00001\.lux\.h5'\)"):
+        f = micro_reader.open(root)
+    data[1, 0] = takes[1]
+    with f:
+        assert f.images[0].shape == (2, 1, *SHAPE)
+        np.testing.assert_array_equal(f.images[0][...], data)
+
+
+@pytest.mark.parametrize("stamp, why", [
+    (None, "no acquisition time stamp to tell which was acquired later"),
+    # the first take's instant, written in another time zone
+    ("2025-03-17T17:13:30.000+00:00", "the same acquisition time stamp")])
+def test_files_at_one_place_without_a_later_stamp_are_refused(tmp_path, stamp, why):
+    """Without a time stamp on each file, or with the same instant, nothing says which was
+    acquired later: two files at one place are refused, even when the names look like
+    takes."""
+    root = tmp_path / "exp"
+    experiment(root, channels=((2, "RFP"),), n_t=2)
+    folder = root / "raw" / _folder(0, 2, "RFP")
+    write_luxendo(folder / "Cam_long_00001_R_1.lux.h5", np.zeros(SHAPE, np.uint16), levels=(), channel=2,
+                  time_point=1, description="RFP", stamp=stamp)
+    with pytest.raises(UnsupportedFormatError,
+                       match=rf"channel 2 twice for stack 0.*time point 1: raw/.*Cam_long_00001\.lux\.h5 and "
+                             rf"raw/.*Cam_long_00001_R_1\.lux\.h5 \(their metadata give {why}\)"):
+        micro_reader.open(root)
+
+
 def test_a_file_that_does_not_fit_its_place(tmp_path):
     """Each file's JSON is checked again when it is first read: a file that changed
     after the experiment was opened raises naming it."""
@@ -332,7 +376,7 @@ def test_metadata_without_a_place_is_refused(tmp_path, key):
     with h5py.File(path, "r+") as h5:
         meta = json.loads(h5["metadata"][()])
         del meta["processingInformation"][key]
-        meta["acquisition"][0].pop(key)
+        meta["processingInformation"]["acquisition"][0].pop(key)
         del h5["metadata"]
         h5["metadata"] = json.dumps(meta)
     path.with_name(path.name[:-len(".lux.h5")] + ".json").write_text(json.dumps(meta), encoding="utf-8")
