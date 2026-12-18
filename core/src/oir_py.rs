@@ -339,8 +339,8 @@ impl VsiModel {
 
     /// Per image: stack, ets_path, name, own_name, size (rows, cols), slots {dimension:
     /// slot}, extents (t, c, z), levels, components, dtype, background, tile, facts
-    /// ({"scale", "origin", "unit", "steps" {dimension: (value, unit)}, "channels" [(name,
-    /// wavelength, colour)]} or None).
+    /// ({"scale", "origin", "unit", "z" (value, unit) or None, "steps" {dimension: (value,
+    /// unit)}, "channels" [(name, wavelength, colour)]} or None).
     fn images<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyList>> {
         let out = pyo3::types::PyList::empty(py);
         for im in &self.v.images {
@@ -369,6 +369,10 @@ impl VsiModel {
                     e.set_item("scale", f.scale.clone())?;
                     e.set_item("origin", f.origin.clone())?;
                     e.set_item("unit", vsi_value(py, &f.unit)?)?;
+                    match &f.z {
+                        Some((v, u)) => e.set_item("z", (vsi_value(py, v)?, vsi_value(py, u)?))?,
+                        None => e.set_item("z", py.None())?,
+                    }
                     let steps = PyDict::new(py);
                     for (k, v, u) in &f.steps {
                         steps.set_item(k, (vsi_value(py, v)?, vsi_value(py, u)?))?;

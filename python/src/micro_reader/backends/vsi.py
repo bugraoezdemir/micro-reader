@@ -36,7 +36,10 @@ channel names (``CHANNEL_NAME``), emission wavelengths and display colours
 per channel, or the stack's own ``CHANNEL_NAME`` for a single channel.  No
 position: the stack's ``RWC_FRAME_ORIGIN`` (x, y in ``RWC_FRAME_UNIT``, as
 slideio gives it) is kept as recorded in ``Metadata.stage_position`` -- how
-the stage's directions relate to the image axes is not checked yet.
+the stage's directions relate to the image axes is not checked yet -- with
+z, where a frame records the stage z (tag 2014 in its frame properties, 2006;
+``VALUE`` in ``UNITS``): the first frame's that does. cellSens records it for
+multi-tile acquisitions.
 
 A bare ``.ets`` (its ``.vsi`` missing) is read alone when it is a 2-D
 pyramid; with more dimensions it raises -- only the ``.vsi`` says which
@@ -71,6 +74,8 @@ STEP, EXTERNAL_FILE, IMAGE_BOUNDARY, PIXEL_IFD = 2013, 2018, 2053, 2016
 STACK_NAME, STACK_TYPE, FRAME_SCALE, FRAME_UNIT = 2030, 2074, 2019, 2020
 #: RWC_FRAME_ORIGIN in the stack properties (in a frame the same tag is EXTERNAL_FILE)
 FRAME_ORIGIN = 2018
+#: a frame's properties, and the stage z in them (slideio does not name it)
+FRAME_PROPERTIES, FRAME_Z = 2006, 2014
 CHANNEL_NAME, CHANNEL_WAVELENGTH, DISPLAY_COLOR, DISPLAY_LUT = 2419, 2417, 2008, 2004
 UNITS, VALUE = 268435456, 268435458
 #: DIMENSION_INDEX -> dimension
@@ -266,6 +271,10 @@ class _VsiImage(Image):
         sizes = _xy(facts["scale"], unit)
         # the stack's RWC_FRAME_ORIGIN, as recorded: the stage's directions are not checked
         stage = _xy(facts["origin"], unit, signed=True)
+        # the stage z of the first frame that records one (multi-tile acquisitions), as recorded
+        z = _length(*facts["z"], signed=True) if facts.get("z") else None
+        if z is not None:
+            stage["z"] = z
         steps = facts["steps"]
         if "z" in steps and self.shape[2] > 1:
             q = _length(*steps["z"])
@@ -291,9 +300,32 @@ class _VsiImage(Image):
         return None if self._volume is None else _volume_facts(self._volume, self.shape[1])
 
 
+def _below(node, tag: int):
+    """Every node with *tag* below *node*, depth first, in file order."""
+    for c in node.children:
+        if c.tag == tag:
+            yield c
+        yield from _below(c, tag)
+
+
+def _frame_z(volume_node):
+    """The stage z of a volume: the first ``FRAME_Z`` in the frame properties of its first
+    frame that records a number there, (value, unit), or None. cellSens records it for
+    multi-tile acquisitions; a single-tile one has none."""
+    for frame in _below(volume_node, FRAME_PROPERTIES):
+        z = next(_below(frame, FRAME_Z), None)
+        value = z.child(VALUE) if z is not None else None
+        unit = z.child(UNITS) if z is not None else None
+        if value is not None and unit is not None and isinstance(value.value, (int, float)) \
+                and not isinstance(value.value, bool):
+            return value.value, unit.value
+    return None
+
+
 def _volume_facts(volume, n_c: int) -> dict:
-    """{"scale", "origin", "unit", "steps" {dimension: (value, unit)}, "channels" [(name, emission
-    wavelength, colour)]} of a volume (``VsiModel`` gives the same)."""
+    """{"scale", "origin", "unit", "z" (value, unit) or None, "steps" {dimension: (value,
+    unit)}, "channels" [(name, emission wavelength, colour)]} of a volume (``VsiModel`` gives
+    the same)."""
     props = volume.props
     scale = props.child(FRAME_SCALE) if props else None
     origin = props.child(FRAME_ORIGIN) if props else None
@@ -318,7 +350,7 @@ def _volume_facts(volume, n_c: int) -> dict:
         channels.append((name, wave.value if wave is not None else None, color))
     return {"scale": scale.value if scale is not None else None,
             "origin": origin.value if origin is not None else None,
-            "unit": unit.value if unit else None,
+            "unit": unit.value if unit else None, "z": _frame_z(volume.node),
             "steps": dict(volume.steps), "channels": channels}
 
 

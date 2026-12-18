@@ -7,7 +7,10 @@
 - **Stage coordinates kept as recorded for VSI, Viventis and Harmony stitched images**
   (issue #40, point 9), in `Metadata.stage_position`: they have no position and no
   coordinate system, because the formats don't say which point of the image they give.
-  - VSI: the stack's `RWC_FRAME_ORIGIN` (x, y).
+  - VSI: the stack's `RWC_FRAME_ORIGIN` (x, y), and z where a frame records the stage z
+    (tag 2014 in its frame properties, `VALUE` in `UNITS`): the first frame's that does.
+    cellSens records it for multi-tile acquisitions; slideio gives it only in its raw
+    metadata, unnamed.
   - Viventis: the position's x, y and z from the acquisition's
     `Settings/STAGE_PositionSettings.json`, found by the name before `_Settings` in the
     image's `Name` in the companion OME-XML (`Position 2_Settings 2`), not in the folder
