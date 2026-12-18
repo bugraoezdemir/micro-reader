@@ -12,9 +12,10 @@
 //! objective, camera and time point; folder and file names are never read for it (Bugra,
 //! 2026-12-14). One image per stack, grid position, objective and camera, `tczyx` (t the
 //! JSON's time point, c the channels by Luxendo channel number). A file whose JSON lacks
-//! its place is refused, and so are two files at one place, unless they are takes of one
-//! stack file (a stack acquired again is saved beside it as `<name>_R_<n>.lux.h5`, in the
-//! same folder): the latest take is read and a warning counts the others. Link files say
+//! its place is refused. Of two files at one place, the one whose JSON stamps its
+//! acquisition later is read and a warning counts the others: a stack acquired again, which
+//! Luxendo saves beside the first as `<name>_R_<n>.lux.h5`. Without a time stamp on each,
+//! or with the same one, they are refused; names never decide it. Link files say
 //! what should exist: a file one names that raw/ lacks is counted in a warning (it has no
 //! JSON to place it). Each file's JSON and Data
 //! are checked against its place again when it is first read.
@@ -416,44 +417,33 @@ fn stack_files(raw: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// A stack file's name without its `_R_<n>` and its take: `Cam_long_00000_R_2.lux.h5` is
-/// take 2 of `Cam_long_00000`, `Cam_long_00000.lux.h5` take 0. The microscope saves a
-/// stack acquired again beside the first, with the next `_R_<n>`.
-fn take_of(path: &Path) -> (String, u64) {
-    let name = name_of(path);
-    let stem = &name[..name.len().saturating_sub(SUFFIX.len())];
-    if let Some(at) = stem.rfind("_R_") {
-        let n = &stem[at + 3..];
-        if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(n) = n.parse() {
-                return (stem[..at].to_string(), n);
-            }
-        }
-    }
-    (stem.to_string(), 0)
-}
-
-/// Of two files whose JSON give the same place: the later take, when they are takes of one
-/// stack file (one folder, one name but for `_R_<n>`, different takes); else None.
-fn later_take<'a>(a: &'a Path, b: &'a Path) -> Option<(&'a Path, &'a Path)> {
-    let ((name_a, take_a), (name_b, take_b)) = (take_of(a), take_of(b));
-    (a.parent() == b.parent() && name_a == name_b && take_a != take_b)
-        .then_some(if take_a > take_b { (a, b) } else { (b, a) })
+/// When a stack file's acquisition began: its JSON's first time stamp, in microseconds
+/// (UTC). The microscope writes it as `processingInformation.acquisition[0].time_stamps[0]`;
+/// a top-level `acquisition` is read where that has none.
+fn first_stamp(info: &serde_json::Map<String, serde_json::Value>) -> Option<i64> {
+    let stamp = |a: Option<&serde_json::Value>| -> Option<i64> {
+        iso_micros(a?.get(0)?.get("time_stamps")?.get(0)?.as_str()?)
+    };
+    stamp(info.get("processingInformation").and_then(|p| p.get("acquisition"))).or_else(|| stamp(info.get("acquisition")))
 }
 
 /// The most threads reading the stack files' JSON at once.
 const PLACE_THREADS: usize = 16;
 
-/// One file's place: its time point (None: not stated) and its identity.
-type Place = Result<(Option<V>, Identity)>;
+/// One file's place: its time point (None: not stated), its identity, and when its
+/// acquisition began ([`first_stamp`]).
+type Place = Result<(Option<V>, Identity, Option<i64>)>;
 
 /// What each file's own JSON (the `metadata` dataset the microscope writes into it)
-/// says of its place: (time point, identity). Read in parallel: an experiment holds a
-/// file per stack, grid position, channel, camera and time point, often thousands.
+/// says of its place: (time point, identity, first time stamp). Read in parallel: an
+/// experiment holds a file per stack, grid position, channel, camera and time point, often
+/// thousands.
 fn places(paths: &[PathBuf]) -> Vec<Place> {
     let one = |path: &PathBuf| -> Place {
         let tree = Tree::open(path).map_err(|e| corrupt(format!("{}: {}", repr(&text(path)), e.message)))?;
-        Ok(stated(&info(&tree, 0)))
+        let info = info(&tree, 0);
+        let (time_point, identity) = stated(&info);
+        Ok((time_point, identity, first_stamp(&info)))
     };
     let n = std::thread::available_parallelism().map_or(4, |n| n.get()).min(PLACE_THREADS).min(paths.len()).max(1);
     let mut out: Vec<Option<Place>> = (0..paths.len()).map(|_| None).collect();
@@ -654,8 +644,7 @@ fn time_step(tree: &Tree, paths: [&PathBuf; 2], span: (i64, i64)) -> Option<f64>
                 info(tree, file)
             }
         };
-        let stamp = info.get("acquisition")?.get(0)?.get("time_stamps")?.get(0)?.as_str()?;
-        stamps.push(iso_micros(stamp)?);
+        stamps.push(first_stamp(&info)?);
     }
     let steps = span.1 - span.0;
     if stamps.len() != 2 || steps <= 0 {
@@ -683,8 +672,11 @@ pub fn open(tree_of: &dyn Fn(&Path) -> Result<Tree>, path: &str, mosaic: bool, a
     let mut group_at: HashMap<(Key, i64), usize> = HashMap::new();
     // (the file left out, its group, its time point) per take a later one replaces
     let mut retaken: Vec<(PathBuf, usize, i64)> = Vec::new();
+    // each file's first time stamp, which orders the takes of a stack acquired again
+    let mut stamp_of: HashMap<PathBuf, Option<i64>> = HashMap::new();
     for ((folder, path), said) in found.iter().zip(places(&paths)) {
-        let (time_point, mut ident) = said?;
+        let (time_point, mut ident, stamp) = said?;
+        stamp_of.insert(path.clone(), stamp);
         let p = repr(&text(path));
         let t = match time_point { Some(V::Int(t)) => Some(t), _ => None };
         for (key, given) in [("stack", ident.stack.is_some()), ("channel", ident.channel.is_some()),
@@ -710,22 +702,28 @@ pub fn open(tree_of: &dyn Fn(&Path) -> Result<Tree>, path: &str, mosaic: bool, a
             }
         };
         if let Some(other) = groups[i].files.insert(t, path.clone()) {
-            // a stack acquired again: the latest take is read, the name only orders the takes
-            if let Some((kept, left)) = later_take(&other, path) {
-                let (kept, left) = (kept.to_path_buf(), left.to_path_buf());
-                groups[i].files.insert(t, kept);
-                retaken.push((left, i, t));
-                continue;
-            }
+            // a stack acquired again (Luxendo saves it beside the first as `_R_<n>`): the take
+            // its JSON stamps later is read, never what the names say
+            let why = match (stamp_of[&other], stamp) {
+                (Some(a), Some(b)) if a != b => {
+                    let (kept, left) = if b > a { (path.clone(), other) } else { (other, path.clone()) };
+                    groups[i].files.insert(t, kept);
+                    retaken.push((left, i, t));
+                    continue;
+                }
+                (Some(_), Some(_)) => "the same acquisition time stamp",
+                _ => "no acquisition time stamp to tell which was acquired later",
+            };
             let (g, key) = (&groups[i], groups[i].key());
-            return Err(unsupported(format!("{}: channel {} twice for stack {}, objective {}, camera {}, time point {t}: {} and {}",
+            return Err(unsupported(format!("{}: channel {} twice for stack {}, objective {}, camera {}, time point {t}: {} and {} \
+                                            (their metadata give {why})",
                                            repr(&text(&root)), g.channel(), stack_shown(key.0, key.1), repr(&key.2),
                                            repr(&key.3), shown_path(&other), shown_path(path))));
         }
     }
     if let Some((left, i, t)) = retaken.first() {
-        warnings.push(("composite", format!("{}: {} stack files are left out: a later take of the same stack \
-                                             (*_R_<n>{SUFFIX}) is read instead (e.g. {} for {})",
+        warnings.push(("composite", format!("{}: {} stack files are left out: a file at the same place was acquired \
+                                             later (by its metadata's time stamp) and is read instead (e.g. {} for {})",
                                             repr(&text(&root)), retaken.len(), repr(&shown_path(&groups[*i].files[t])),
                                             repr(&shown_path(left)))));
     }
@@ -949,25 +947,23 @@ pub fn check(tree: &Tree, file: usize, cells: &Cells, t: usize, c: usize, base: 
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_take_is_the_number_after_r() {
-        let take = |n: &str| take_of(&Path::new("raw").join("s").join(n));
-        assert_eq!(take("Cam_long_00001.lux.h5"), ("Cam_long_00001".into(), 0));
-        assert_eq!(take("Cam_long_00001_R_10.lux.h5"), ("Cam_long_00001".into(), 10));
-        assert_eq!(take("Cam_long_00001_R_.lux.h5"), ("Cam_long_00001_R_".into(), 0));
-        assert_eq!(take("Cam_R_2_long_R_x.lux.h5"), ("Cam_R_2_long_R_x".into(), 0));
+    fn json(text: &str) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::from_str::<serde_json::Value>(text).unwrap().as_object().unwrap().clone()
     }
 
     #[test]
-    fn only_takes_of_one_file_are_retakes() {
-        let at = |folder: &str, n: &str| Path::new("raw").join(folder).join(n);
-        let (a, b) = (at("s", "Cam_long_00001_R_2.lux.h5"), at("s", "Cam_long_00001_R_10.lux.h5"));
-        assert_eq!(later_take(&a, &b), Some((b.as_path(), a.as_path())));
-        assert_eq!(later_take(&b, &a), Some((b.as_path(), a.as_path())));
-        let first = at("s", "Cam_long_00001.lux.h5");
-        assert_eq!(later_take(&first, &a), Some((a.as_path(), first.as_path())));
-        assert_eq!(later_take(&a, &at("t", "Cam_long_00001_R_10.lux.h5")), None);
-        assert_eq!(later_take(&a, &at("s", "Cam_long_00007_R_10.lux.h5")), None);
-        assert_eq!(later_take(&a, &a), None);
+    fn the_first_stamp_is_read_where_the_microscope_writes_it() {
+        // as on a MuVi SPIM (2026-05-29): only under processingInformation, local time
+        let muvi = json(r#"{"processingInformation": {"acquisition": [{"time_stamps":
+            ["2026-05-29T11:12:30.581+02:00", "2026-05-29T11:12:30.668+02:00"]}]}}"#);
+        assert_eq!(first_stamp(&muvi), iso_micros("2026-05-29T09:12:30.581Z"));
+        // a top-level acquisition, where processingInformation has none
+        let top = json(r#"{"processingInformation": {}, "acquisition": [{"time_stamps": ["2025-03-17T18:13:00.000+01:00"]}]}"#);
+        assert_eq!(first_stamp(&top), iso_micros("2025-03-17T18:13:00.000+01:00"));
+        assert!(first_stamp(&top).is_some());
+        for none in [r#"{}"#, r#"{"processingInformation": {"acquisition": [{"time_stamps": []}]}}"#,
+                     r#"{"processingInformation": {"acquisition": [{"time_stamps": ["not a time"]}]}}"#] {
+            assert_eq!(first_stamp(&json(none)), None, "{none}");
+        }
     }
 }

@@ -20,11 +20,13 @@
   lacked was filled in from the folder name. Now:
   - Every file's JSON is read when the experiment opens, in parallel on the Rust route.
   - A file whose JSON does not give its stack, channel, camera or time point is
-    refused, and so are two files whose JSON gives the same place, unless they are
-    takes of one stack file. A stack acquired again is saved beside the first, in the
-    same folder, as `<name>_R_<n>.lux.h5`. The take with the highest `n` is read (the
-    first take has no `_R_<n>`), and one `CompositeWarning` counts the files left out.
-    The name only orders the takes: the place is still the JSON's.
+    refused.
+  - Of two files whose JSON give the same place, the one whose JSON stamps its
+    acquisition later is read (`processingInformation.acquisition[0].time_stamps[0]`),
+    and one `CompositeWarning` counts the files left out. This is a stack acquired again,
+    which Luxendo saves beside the first as `<name>_R_<n>.lux.h5`, each take stamped
+    later (on a MuVi SPIM, about two minutes apart). Without a time stamp on each file,
+    or with the same one, the files are refused; names never decide it.
   - A file a link file names but raw/ lacks is left out and counted in a
     `MissingImagesWarning`, because there is no JSON to place it. Before, it was read
     as zeros at the place its name gave.
@@ -103,6 +105,12 @@
   and so do images with resolution levels.
 
 ### Fixed
+
+- **Luxendo: the time step from the stacks' time stamps on real files.** The microscope
+  writes them in `processingInformation.acquisition`, where the reader did not look: it
+  read only a top-level `acquisition`, which the experiments of issue #40 and later MuVi
+  SPIM ones do not have, so they got no time step from their stamps. Both places are
+  read now, `processingInformation` first.
 
 - **Concurrent reads under a small decoding budget no longer hang** (micro-glancer on a
   Columbus plate, 2026-12-15). The read engine reserved memory for a whole batch on the
