@@ -416,16 +416,19 @@ fn stack_files(raw: &Path) -> Vec<(String, PathBuf)> {
 /// The most threads reading the stack files' JSON at once.
 const PLACE_THREADS: usize = 16;
 
+/// One file's place: its time point (None: not stated) and its identity.
+type Place = Result<(Option<V>, Identity)>;
+
 /// What each file's own JSON (the `metadata` dataset the microscope writes into it)
 /// says of its place: (time point, identity). Read in parallel: an experiment holds a
 /// file per stack, grid position, channel, camera and time point, often thousands.
-fn places(paths: &[PathBuf]) -> Vec<Result<(Option<V>, Identity)>> {
-    let one = |path: &PathBuf| -> Result<(Option<V>, Identity)> {
+fn places(paths: &[PathBuf]) -> Vec<Place> {
+    let one = |path: &PathBuf| -> Place {
         let tree = Tree::open(path).map_err(|e| corrupt(format!("{}: {}", repr(&text(path)), e.message)))?;
         Ok(stated(&info(&tree, 0)))
     };
     let n = std::thread::available_parallelism().map_or(4, |n| n.get()).min(PLACE_THREADS).min(paths.len()).max(1);
-    let mut out: Vec<Option<Result<(Option<V>, Identity)>>> = (0..paths.len()).map(|_| None).collect();
+    let mut out: Vec<Option<Place>> = (0..paths.len()).map(|_| None).collect();
     std::thread::scope(|scope| {
         let one = &one;
         let workers: Vec<_> = (0..n).map(|k| scope.spawn(move || {
