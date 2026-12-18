@@ -12,8 +12,11 @@
 //! objective, camera and time point; folder and file names are never read for it (Bugra,
 //! 2026-12-14). One image per stack, grid position, objective and camera, `tczyx` (t the
 //! JSON's time point, c the channels by Luxendo channel number). A file whose JSON lacks
-//! its place is refused. Link files say what should exist: a file one names that raw/
-//! lacks is counted in a warning (it has no JSON to place it). Each file's JSON and Data
+//! its place is refused, and so are two files at one place, unless they are takes of one
+//! stack file (a stack acquired again is saved beside it as `<name>_R_<n>.lux.h5`, in the
+//! same folder): the latest take is read and a warning counts the others. Link files say
+//! what should exist: a file one names that raw/ lacks is counted in a warning (it has no
+//! JSON to place it). Each file's JSON and Data
 //! are checked against its place again when it is first read.
 //!
 //! A stack scanned as a grid of tiles names each tile `<stack>-x<column>-y<row>`
@@ -413,6 +416,31 @@ fn stack_files(raw: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// A stack file's name without its `_R_<n>` and its take: `Cam_long_00000_R_2.lux.h5` is
+/// take 2 of `Cam_long_00000`, `Cam_long_00000.lux.h5` take 0. The microscope saves a
+/// stack acquired again beside the first, with the next `_R_<n>`.
+fn take_of(path: &Path) -> (String, u64) {
+    let name = name_of(path);
+    let stem = &name[..name.len().saturating_sub(SUFFIX.len())];
+    if let Some(at) = stem.rfind("_R_") {
+        let n = &stem[at + 3..];
+        if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n) = n.parse() {
+                return (stem[..at].to_string(), n);
+            }
+        }
+    }
+    (stem.to_string(), 0)
+}
+
+/// Of two files whose JSON give the same place: the later take, when they are takes of one
+/// stack file (one folder, one name but for `_R_<n>`, different takes); else None.
+fn later_take<'a>(a: &'a Path, b: &'a Path) -> Option<(&'a Path, &'a Path)> {
+    let ((name_a, take_a), (name_b, take_b)) = (take_of(a), take_of(b));
+    (a.parent() == b.parent() && name_a == name_b && take_a != take_b)
+        .then_some(if take_a > take_b { (a, b) } else { (b, a) })
+}
+
 /// The most threads reading the stack files' JSON at once.
 const PLACE_THREADS: usize = 16;
 
@@ -650,6 +678,8 @@ pub fn open(tree_of: &dyn Fn(&Path) -> Result<Tree>, path: &str, mosaic: bool, a
     let paths: Vec<PathBuf> = found.iter().map(|f| f.1.clone()).collect();
     let mut groups: Vec<Group> = Vec::new();
     let mut group_at: HashMap<(Key, i64), usize> = HashMap::new();
+    // (the file left out, its group, its time point) per take a later one replaces
+    let mut retaken: Vec<(PathBuf, usize, i64)> = Vec::new();
     for ((folder, path), said) in found.iter().zip(places(&paths)) {
         let (time_point, mut ident) = said?;
         let p = repr(&text(path));
@@ -677,11 +707,24 @@ pub fn open(tree_of: &dyn Fn(&Path) -> Result<Tree>, path: &str, mosaic: bool, a
             }
         };
         if let Some(other) = groups[i].files.insert(t, path.clone()) {
+            // a stack acquired again: the latest take is read, the name only orders the takes
+            if let Some((kept, left)) = later_take(&other, path) {
+                let (kept, left) = (kept.to_path_buf(), left.to_path_buf());
+                groups[i].files.insert(t, kept);
+                retaken.push((left, i, t));
+                continue;
+            }
             let (g, key) = (&groups[i], groups[i].key());
             return Err(unsupported(format!("{}: channel {} twice for stack {}, objective {}, camera {}, time point {t}: {} and {}",
                                            repr(&text(&root)), g.channel(), stack_shown(key.0, key.1), repr(&key.2),
                                            repr(&key.3), shown_path(&other), shown_path(path))));
         }
+    }
+    if let Some((left, i, t)) = retaken.first() {
+        warnings.push(("composite", format!("{}: {} stack files are left out: a later take of the same stack \
+                                             (*_R_<n>{SUFFIX}) is read instead (e.g. {} for {})",
+                                            repr(&text(&root)), retaken.len(), repr(&shown_path(&groups[*i].files[t])),
+                                            repr(&shown_path(left)))));
     }
     // the link files say which files should exist; one raw/ lacks has no JSON to say
     // its place, so it is only counted
@@ -897,4 +940,31 @@ pub fn check(tree: &Tree, file: usize, cells: &Cells, t: usize, c: usize, base: 
                                    super::imaris::dtype_str(dtype))));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_take_is_the_number_after_r() {
+        let take = |n: &str| take_of(&Path::new("raw").join("s").join(n));
+        assert_eq!(take("Cam_long_00001.lux.h5"), ("Cam_long_00001".into(), 0));
+        assert_eq!(take("Cam_long_00001_R_10.lux.h5"), ("Cam_long_00001".into(), 10));
+        assert_eq!(take("Cam_long_00001_R_.lux.h5"), ("Cam_long_00001_R_".into(), 0));
+        assert_eq!(take("Cam_R_2_long_R_x.lux.h5"), ("Cam_R_2_long_R_x".into(), 0));
+    }
+
+    #[test]
+    fn only_takes_of_one_file_are_retakes() {
+        let at = |folder: &str, n: &str| Path::new("raw").join(folder).join(n);
+        let (a, b) = (at("s", "Cam_long_00001_R_2.lux.h5"), at("s", "Cam_long_00001_R_10.lux.h5"));
+        assert_eq!(later_take(&a, &b), Some((b.as_path(), a.as_path())));
+        assert_eq!(later_take(&b, &a), Some((b.as_path(), a.as_path())));
+        let first = at("s", "Cam_long_00001.lux.h5");
+        assert_eq!(later_take(&first, &a), Some((a.as_path(), first.as_path())));
+        assert_eq!(later_take(&a, &at("t", "Cam_long_00001_R_10.lux.h5")), None);
+        assert_eq!(later_take(&a, &at("s", "Cam_long_00007_R_10.lux.h5")), None);
+        assert_eq!(later_take(&a, &a), None);
+    }
 }

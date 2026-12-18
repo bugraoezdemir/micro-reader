@@ -198,6 +198,44 @@ def test_two_files_at_one_place_are_refused(tmp_path):
         micro_reader.open(root)
 
 
+def test_a_stack_acquired_again_reads_its_latest_take(tmp_path):
+    """A stack acquired again is saved beside the first as ``<name>_R_<n>.lux.h5``, its
+    JSON giving the same place: the latest take is read (``_R_10`` after ``_R_2``: the
+    number, not the name's order), and one CompositeWarning counts the takes left out."""
+    root = tmp_path / "exp"
+    data = experiment(root, channels=((2, "RFP"),), n_t=2)[(0, "long")]
+    folder = root / "raw" / _folder(0, 2, "RFP")
+    takes = {}
+    for n in (2, 10):
+        takes[n] = np.full(SHAPE, n, np.uint16)
+        write_luxendo(folder / f"Cam_long_00001_R_{n}.lux.h5", takes[n], levels=(), channel=2,
+                      time_point=1, description="RFP", sidecar=True)
+    with pytest.warns(CompositeWarning,
+                      match=r"2 stack files are left out: a later take of the same stack "
+                            r"\(\*_R_<n>\.lux\.h5\) is read instead \(e\.g\. 'raw/.*Cam_long_00001_R_10\.lux\.h5' "
+                            r"for 'raw/.*Cam_long_00001\.lux\.h5'\)"):
+        f = micro_reader.open(root)
+    data[1, 0] = takes[10]
+    with f:
+        assert f.images[0].shape == (2, 1, *SHAPE)
+        np.testing.assert_array_equal(f.images[0][...], data)
+
+
+@pytest.mark.parametrize("where", ["other folder", "other name"])
+def test_a_take_of_another_file_at_one_place_is_refused(tmp_path, where):
+    """Only takes of one stack file are retakes: one folder, one name but for ``_R_<n>``.
+    A ``_R_<n>`` file elsewhere, or of another name, at a place a file holds is refused."""
+    root = tmp_path / "exp"
+    experiment(root, channels=((2, "RFP"),), n_t=2)
+    folder = root / "raw" / (_folder(0, 2, "RFP") + "_copy" if where == "other folder" else _folder(0, 2, "RFP"))
+    folder.mkdir(exist_ok=True)
+    name = "Cam_long_00001_R_1" if where == "other folder" else "Cam_long_00007_R_1"
+    write_luxendo(folder / f"{name}.lux.h5", np.zeros(SHAPE, np.uint16), levels=(), channel=2,
+                  time_point=1, description="RFP")
+    with pytest.raises(UnsupportedFormatError, match=r"channel 2 twice for stack 0.*time point 1"):
+        micro_reader.open(root)
+
+
 def test_a_file_that_does_not_fit_its_place(tmp_path):
     """Each file's JSON is checked again when it is first read: a file that changed
     after the experiment was opened raises naming it."""

@@ -23,7 +23,10 @@ The spec fixes the places, not the names::
   ``camera`` and ``time_point``.  Folder and file names are never read for it (Bugra,
   2026-12-14): every file's JSON is read when the experiment opens.  A file whose JSON
   lacks its stack, channel, camera or time point is refused, and so are two files at
-  one place.  One image per stack, grid position, objective and camera, ``tczyx`` --
+  one place, unless they are takes of one stack file: a stack acquired again is saved
+  beside it, in the same folder, as ``<name>_R_<n>.lux.h5``.  The latest take is read
+  and one ``CompositeWarning`` counts the others; the names only order the takes, the
+  place is still the JSON's.  One image per stack, grid position, objective and camera, ``tczyx`` --
   ``t`` the JSON's time point, ``c`` the channels by Luxendo channel number.  A time
   point and channel the other files say should be there but no file gives reads as
   zeros (one ``MissingImagesWarning``).  Every file's JSON is checked again when it is
@@ -600,6 +603,29 @@ class _ExperimentFile(File):
         self._reader.close()
 
 
+_TAKE = re.compile(r"^(.*)_R_(\d+)$")
+
+
+def _take(path: str) -> tuple:
+    """A stack file's name without its ``_R_<n>`` and its take: ``Cam_long_00000_R_2.lux.h5``
+    is take 2 of ``Cam_long_00000``, ``Cam_long_00000.lux.h5`` take 0.  The microscope saves
+    a stack acquired again beside the first, with the next ``_R_<n>``."""
+    name = os.path.basename(path)
+    stem = name[:len(name) - len(SUFFIX)]
+    match = _TAKE.match(stem)
+    return (match.group(1), int(match.group(2))) if match else (stem, 0)
+
+
+def _later_take(a: str, b: str) -> Optional[tuple]:
+    """Of two files whose JSON give the same place: (the later take, the other), when they
+    are takes of one stack file (one folder, one name but for ``_R_<n>``, different takes);
+    else None."""
+    (name_a, take_a), (name_b, take_b) = _take(a), _take(b)
+    if os.path.dirname(a) != os.path.dirname(b) or name_a != name_b or take_a == take_b:
+        return None
+    return (a, b) if take_a > take_b else (b, a)
+
+
 def _scan(raw: str) -> list:
     """Every ``.lux.h5`` file in raw/'s folders: [(its folder, its path)]. Where a file
     lies only finds it; its place is what its own JSON says."""
@@ -642,6 +668,7 @@ def open_python(path: str, tiles: str = "separate", resolutions: str = "base") -
     # every file's place is what its own JSON says (stack, grid position, channel,
     # objective, camera, time point), never its folder's or file's name
     groups: dict = {}
+    retaken = []                    # (the file left out, its group, its time point)
     for folder, path in found:
         try:
             with h5py.File(path, "r") as h5:
@@ -652,12 +679,24 @@ def open_python(path: str, tiles: str = "separate", resolutions: str = "base") -
         group = _Group(folder, identity)
         group = groups.setdefault(group.key() + (group.channel(),), group)
         if t in group.files:
+            # a stack acquired again: the latest take is read, the name only orders the takes
+            later = _later_take(group.files[t], path)
+            if later is not None:
+                group.files[t] = later[0]
+                retaken.append((later[1], group, t))
+                continue
             key = group.key()
             raise UnsupportedFormatError(
                 f"{root!r}: channel {group.channel()} twice for stack {_shown(key[0], key[1])}, "
                 f"objective {key[2]!r}, camera {key[3]!r}, time point {t}: "
                 f"{shown(group.files[t])} and {shown(path)}")
         group.files[t] = path
+    if retaken:
+        left, group, t = retaken[0]
+        warnings.warn(CompositeWarning(
+            f"{root!r}: {len(retaken)} stack files are left out: a later take of the same stack "
+            f"(*_R_<n>{SUFFIX}) is read instead (e.g. {shown(group.files[t])!r} for "
+            f"{shown(left)!r})"), stacklevel=3)
     # the link files say which files should exist; one raw/ lacks has no JSON to say its
     # place, so it is only counted
     expected, links = _expected(root)

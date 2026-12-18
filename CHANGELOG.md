@@ -20,7 +20,11 @@
   lacked was filled in from the folder name. Now:
   - Every file's JSON is read when the experiment opens, in parallel on the Rust route.
   - A file whose JSON does not give its stack, channel, camera or time point is
-    refused, and so are two files whose JSON gives the same place.
+    refused, and so are two files whose JSON gives the same place, unless they are
+    takes of one stack file. A stack acquired again is saved beside the first, in the
+    same folder, as `<name>_R_<n>.lux.h5`. The take with the highest `n` is read (the
+    first take has no `_R_<n>`), and one `CompositeWarning` counts the files left out.
+    The name only orders the takes: the place is still the JSON's.
   - A file a link file names but raw/ lacks is left out and counted in a
     `MissingImagesWarning`, because there is no JSON to place it. Before, it was read
     as zeros at the place its name gave.
