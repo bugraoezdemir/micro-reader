@@ -2,6 +2,7 @@
 experiment; pixels from raw/, link files say what should exist."""
 from __future__ import annotations
 
+import gc
 import os
 import shutil
 import warnings
@@ -520,14 +521,20 @@ def test_open_files_are_bounded(tmp_path, monkeypatch, request):
         assert open_members(f, lambda f: len(f._files._open)) <= 2
 
 
-def _h5_handles() -> int:
-    """The HDF5 files this process holds open now (Linux)."""
+def _h5_handles(root) -> int:
+    """The HDF5 files under *root* this process holds open now (Linux). Only *root*'s:
+    files of earlier tests that the garbage collector has not closed yet come and go
+    while a test runs (Python 3.14 on CI, pure-Python route). Collected first, so that
+    h5py objects nothing refers to any more are not counted."""
+    gc.collect()
+    root = os.path.join(os.path.realpath(root), "")
     n = 0
     for fd in os.listdir("/proc/self/fd"):
         try:
-            n += os.readlink(f"/proc/self/fd/{fd}").endswith(".h5")
+            target = os.readlink(f"/proc/self/fd/{fd}")
         except OSError:
-            pass
+            continue
+        n += target.startswith(root) and target.endswith(".h5")
     return n
 
 
@@ -540,17 +547,17 @@ def test_the_process_holds_no_more_hdf5_files_than_the_limit(tmp_path, monkeypat
     limit_open_members(request, monkeypatch, 2, luxendo, "OPEN_FILES", "set_open_hdf5_files")
     root = tmp_path / "exp"
     data = experiment(root, n_t=4)[(0, "long")]                  # 8 files
-    before = _h5_handles()
+    assert _h5_handles(root) == 0
     with micro_reader.open(root) as f:
-        assert _h5_handles() == before                            # opened: nothing kept open
+        assert _h5_handles(root) == 0                             # opened: nothing kept open
         image = f.images[0]
         for t in range(4):
             for c in range(2):
                 np.testing.assert_array_equal(image.read(t=t, c=c), data[t, c])
-                assert _h5_handles() - before <= 2
+                assert _h5_handles(root) <= 2
         np.testing.assert_array_equal(image[...], data)
-        assert _h5_handles() - before <= 2
-    assert _h5_handles() == before
+        assert _h5_handles(root) <= 2
+    assert _h5_handles(root) == 0
 
 
 def test_reading_after_close(tmp_path):
