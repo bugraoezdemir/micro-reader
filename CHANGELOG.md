@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 (2026-12-23)
+
+Released with micro-reader-core 0.2.3; micro-reader-codecs is unchanged (0.0.8). Requires
+micro-reader-core `>=0.2.3,<0.3` (was `>=0.2.2,<0.3`): `Image.plane_positions()` and
+`micro_reader_core.open_hdf5_files()` are new there. A minor release, because of the
+breaking changes below: a Luxendo stack is now a `series` (it was a `tile`), and a CZI tile
+whose stage moved between timepoints now reads at another size (see Changed).
 
 ### Breaking changes
 
