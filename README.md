@@ -196,7 +196,7 @@ The benchmarks below show typical reading times for several microscopy formats.
 
 The [Formats](https://bugraoezdemir.github.io/micro-reader/formats/) page describes format-specific features and metadata support.
 
-The following formats are not yet supported: DICOM whole-slide images, 3DHISTECH MRXS, Hamamatsu VMS, Zeiss ZVI, Becker & Hickl SDT, PicoQuant PTU, Imaris 3 files stored as TIFF, and ICS 1.0 files with Unix-compressed pixels.
+The following formats are not yet supported: Zeiss ZVI, Imaris 3 files stored as TIFF, and ICS 1.0 files with Unix-compressed pixels.
 
 ## Benchmarks
 

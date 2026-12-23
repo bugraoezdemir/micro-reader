@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "micro-reader-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "micro-reader",
  "micro-reader-codecs",
