@@ -7,7 +7,9 @@
 #      codecs/ changed since the previous release its version (codecs/Cargo.toml)
 #      must have been bumped, and if core/, reader/ or codecs/ changed (core
 #      links the reader crate, the read engine, and the codecs crate) core's
-#      version (core/Cargo.toml) too;
+#      version (core/Cargo.toml) too; and when micro-reader's minor version
+#      changed with core, core's minor changed as well, and micro-reader's
+#      micro-reader-core requirement stops before core's next minor;
 #   3. micro-reader-codecs and micro-reader-core are published -- each skipped
 #      when its version is already on PyPI (unchanged);
 #   4. then micro-reader, which depends on both.
@@ -61,6 +63,51 @@ jobs:
           before=$(git show "$previous:core/Cargo.toml" | python3 -c "import sys, tomllib; print(tomllib.loads(sys.stdin.read())['package']['version'])")
           test "$now" != "$before" \
             || { echo "::error::core/, reader/ or codecs/ changed since $previous but core's version is still $now: bump core/Cargo.toml"; exit 1; }
+      # An older micro-reader accepts every core of its pin's minor line (>=0.2.2,<0.3), and on the default Rust
+      # route the core decides what is read. So a core released with a new micro-reader minor (a breaking
+      # release) must be a new core minor too, or `pip install -U micro-reader-core` gives the older micro-reader
+      # the new behaviour (micro-reader 0.7.x on core 0.2.3, 2026-12-23). Decided by Bugra 2026-12-23.
+      - name: core's minor version moves with micro-reader's, and micro-reader's pin stops before core's next minor
+        run: |
+          previous=$(git tag --list 'v*' --sort=-v:refname | grep -vx "${{ github.event.release.tag_name }}" | head -n1)
+          export PREVIOUS="$previous"
+          if [ -n "$previous" ] && git cat-file -e "$previous:core/Cargo.toml" 2>/dev/null \
+             && ! git diff --quiet "$previous" HEAD -- core/ reader/ codecs/; then export CORE_CHANGED=1; fi
+          python3 - <<'PY'
+          import os, re, subprocess, sys, tomllib
+
+          def minor(v):
+              return tuple(int(x) for x in v.split(".")[:2])
+
+          def at(rev, path):
+              return tomllib.loads(subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True,
+                                                  text=True, check=True).stdout)
+
+          mr = tomllib.load(open("python/pyproject.toml", "rb"))["project"]
+          core = tomllib.load(open("core/Cargo.toml", "rb"))["package"]["version"]
+          # the pin's upper bound must be core's next minor: <0.3 for core 0.2.x
+          pin = next(d for d in mr["dependencies"] if re.match(r"micro-reader-core\b", d))
+          below = re.search(r"<\s*([0-9.]+)", pin)
+          want = f"{minor(core)[0]}.{minor(core)[1] + 1}"
+          if below is None or minor(below.group(1) + ".0") != minor(want + ".0"):
+              sys.exit(f"::error::micro-reader's requirement {pin!r} must stop before core's next minor (<{want}), "
+                       f"core is {core}")
+          prev = os.environ.get("PREVIOUS")
+          if not prev or not os.environ.get("CORE_CHANGED"):
+              print(f"core unchanged since {prev or 'the start'} or no previous release: nothing more to check")
+              sys.exit(0)
+          mr_before = at(prev, "python/pyproject.toml")["project"]["version"]
+          core_before = at(prev, "core/Cargo.toml")["package"]["version"]
+          if minor(mr["version"]) == minor(mr_before):
+              print(f"micro-reader {mr_before} -> {mr['version']} keeps its minor: core {core_before} -> {core} may too")
+              sys.exit(0)
+          if minor(core) == minor(core_before):
+              nxt = f"{minor(core)[0]}.{minor(core)[1] + 1}"
+              sys.exit(f"::error::micro-reader {mr_before} -> {mr['version']} is a new minor and core changed, but core "
+                       f"{core_before} -> {core} keeps its minor: release core {nxt}.0 and pin micro-reader-core>={nxt}.0,"
+                       f"<{nxt.split('.')[0]}.{int(nxt.split('.')[1]) + 1} (and CORE_MIN / CORE_BELOW in _core_guard.py)")
+          print(f"micro-reader {mr_before} -> {mr['version']} and core {core_before} -> {core}: both new minors")
+          PY
 
   ci:
     needs: checks

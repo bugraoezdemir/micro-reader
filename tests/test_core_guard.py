@@ -29,6 +29,18 @@ def test_the_bounds_are_pyprojects():
     assert core == [f"micro-reader-core>={_core_guard.CORE_MIN},<{_core_guard.CORE_BELOW}"], core
 
 
+def test_the_requirement_stops_before_cores_next_minor():
+    """micro-reader accepts its own core's minor line only (core 0.2.x: <0.3): a core of the next minor carries
+    another micro-reader minor's behaviour, which the default Rust route would give this micro-reader. release.yml
+    also checks that a new micro-reader minor comes with a new core minor (Bugra, 2026-12-23)."""
+    with open(ROOT / "core" / "Cargo.toml", "rb") as f:
+        major, minor = (int(x) for x in tomllib.load(f)["package"]["version"].split(".")[:2])
+    assert _core_guard.CORE_BELOW == f"{major}.{minor + 1}", \
+        f"core is {major}.{minor}.x: the requirement must stop at <{major}.{minor + 1}, not <{_core_guard.CORE_BELOW}"
+    assert tuple(int(x) for x in _core_guard.CORE_MIN.split(".")[:2]) == (major, minor), \
+        f"CORE_MIN {_core_guard.CORE_MIN} is not on core's minor line {major}.{minor}"
+
+
 def test_the_installed_core_passes():
     assert _core_guard.refusal(micro_reader_core.__version__) is None
 
